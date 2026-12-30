@@ -412,9 +412,12 @@ fn after_group(tokens: &[Token<'_>], start: usize) -> Option<usize> {
     };
     let mut depth = 0;
     for (offset, token) in tokens[start..].iter().enumerate() {
+        let prev = (start + offset)
+            .checked_sub(1)
+            .map_or("", |k| tokens[k].text);
         if token.text == open {
             depth += 1;
-        } else if token.text == close {
+        } else if token.text == close && !(open == "<" && prev == "-") {
             depth -= 1;
             if depth == 0 {
                 return Some(start + offset + 1);
@@ -489,6 +492,7 @@ struct Declaration<'a> {
     name: &'a str,
     line: usize,
     has_body: bool,
+    is_member: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -496,12 +500,227 @@ struct Call<'a> {
     name: &'a str,
     qualifier: Option<&'a str>,
     line: usize,
+    is_bare: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ImportAlias<'a> {
+    target: &'a str,
+    qualifier: Option<&'a str>,
 }
 
 #[derive(Default)]
 struct References<'a> {
     declarations: Vec<Declaration<'a>>,
     calls: Vec<Call<'a>>,
+    aliases: HashMap<&'a str, ImportAlias<'a>>,
+}
+
+fn clean_qualifier<'a>(lang: &str, ident: &'a str) -> Option<&'a str> {
+    if !is_ident(ident) {
+        return None;
+    }
+    if lang == "rust" && matches!(ident, "crate" | "self" | "super") {
+        return None;
+    }
+    Some(ident)
+}
+
+/// Extracts same-file import aliases (`from .mod import a as b`, `import { a as b }`, `use m::a as b;`)
+/// so callees resolve to the imported symbol instead of a same-named private helper (`FP-1_ImportAliasShadowing`).
+fn extract_import_aliases<'a>(
+    tokens: &[Token<'a>],
+    lang: &str,
+) -> HashMap<&'a str, ImportAlias<'a>> {
+    let mut aliases = HashMap::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let prev = i.checked_sub(1).map_or("", |j| tokens[j].text);
+        match (lang, tokens[i].text) {
+            ("python", "from")
+                if i == 0 || tokens[i - 1].line != tokens[i].line || matches!(prev, ";" | ":") =>
+            {
+                let start_line = tokens[i].line;
+                let mut j = i + 1;
+                let mut qualifier = None;
+                while j < tokens.len() && tokens[j].line == start_line && tokens[j].text != "import"
+                {
+                    if is_ident(tokens[j].text) {
+                        qualifier = Some(tokens[j].text);
+                    }
+                    j += 1;
+                }
+                if word(tokens, j) == "import" {
+                    let import_line = tokens[j].line;
+                    j += 1;
+                    let parenthesized = word(tokens, j) == "(";
+                    if parenthesized {
+                        j += 1;
+                    }
+                    while j < tokens.len() {
+                        if parenthesized {
+                            if tokens[j].text == ")" {
+                                j += 1;
+                                break;
+                            }
+                        } else if tokens[j].line != import_line || tokens[j].text == ";" {
+                            break;
+                        }
+                        if is_ident(tokens[j].text)
+                            && word(tokens, j + 1) == "as"
+                            && is_ident(word(tokens, j + 2))
+                        {
+                            let orig = tokens[j].text;
+                            let alias = tokens[j + 2].text;
+                            if alias != orig {
+                                aliases.insert(
+                                    alias,
+                                    ImportAlias {
+                                        target: orig,
+                                        qualifier,
+                                    },
+                                );
+                            }
+                            j += 3;
+                            continue;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            (l, "import")
+                if web_language(l)
+                    && !matches!(prev, "." | "?.")
+                    && !matches!(word(tokens, i + 1), "(" | ".") =>
+            {
+                let mut j = i + 1;
+                if word(tokens, j) == "type"
+                    && word(tokens, j + 1) == "{"
+                    && let Some(after_brace) = after_group(tokens, j + 1)
+                {
+                    i = after_brace + usize::from(word(tokens, after_brace) == "from");
+                    continue;
+                }
+                // Optional default import followed by comma before `{`.
+                if is_ident(word(tokens, j)) && word(tokens, j + 1) == "," {
+                    j += 2;
+                }
+                if word(tokens, j) == "{" {
+                    let close = after_group(tokens, j);
+                    if let Some(after_brace) = close
+                        && word(tokens, after_brace) == "from"
+                    {
+                        let end_brace = after_brace - 1;
+                        j += 1;
+                        while j < end_brace {
+                            if tokens[j].text == "type" {
+                                let n1 = word(tokens, j + 1);
+                                let n2 = word(tokens, j + 2);
+                                if (is_ident(n1) && n1 != "as") || (n1 == "as" && n2 == "as") {
+                                    j += 2;
+                                    if word(tokens, j) == "as" && is_ident(word(tokens, j + 1)) {
+                                        j += 2;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if is_ident(tokens[j].text)
+                                && tokens[j].text != "default"
+                                && word(tokens, j + 1) == "as"
+                                && is_ident(word(tokens, j + 2))
+                            {
+                                let orig = tokens[j].text;
+                                let alias = tokens[j + 2].text;
+                                if alias != orig {
+                                    aliases.insert(
+                                        alias,
+                                        ImportAlias {
+                                            target: orig,
+                                            qualifier: None,
+                                        },
+                                    );
+                                }
+                                j += 3;
+                                continue;
+                            }
+                            j += 1;
+                        }
+                        i = after_brace + 1;
+                        continue;
+                    }
+                }
+            }
+            ("rust", "use") if matches!(prev, "" | ";" | "{" | "}" | "pub" | ")" | "]") => {
+                let mut j = i + 1;
+                let mut group_stack: Vec<Option<&'a str>> = Vec::new();
+                let mut seg_qual: Option<&'a str> = None;
+                while j < tokens.len() && tokens[j].text != ";" {
+                    match tokens[j].text {
+                        "{" => {
+                            group_stack.push(seg_qual);
+                            j += 1;
+                        }
+                        "}" => {
+                            group_stack.pop();
+                            seg_qual = group_stack.last().copied().flatten();
+                            j += 1;
+                        }
+                        "," => {
+                            seg_qual = group_stack.last().copied().flatten();
+                            j += 1;
+                        }
+                        "::" => {
+                            j += 1;
+                        }
+                        tok if is_ident(tok) => {
+                            if word(tokens, j + 1) == "::" {
+                                if let Some(q) = clean_qualifier("rust", tok) {
+                                    seg_qual = Some(q);
+                                }
+                                j += 2;
+                            } else if word(tokens, j + 1) == "as" && is_ident(word(tokens, j + 2)) {
+                                let alias = tokens[j + 2].text;
+                                if tok != "self" && alias != "_" && alias != tok {
+                                    aliases.insert(
+                                        alias,
+                                        ImportAlias {
+                                            target: tok,
+                                            qualifier: seg_qual,
+                                        },
+                                    );
+                                }
+                                j += 3;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        _ => j += 1,
+                    }
+                }
+                i = (j + 1).min(tokens.len());
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    aliases
+}
+
+fn resolve_call_alias<'a>(
+    call: Call<'a>,
+    refs: &References<'a>,
+    same_file_decls: &HashSet<&'a str>,
+) -> (Option<&'a str>, &'a str) {
+    if call.is_bare
+        && !same_file_decls.contains(call.name)
+        && let Some(alias) = refs.aliases.get(call.name)
+    {
+        return (alias.qualifier, alias.target);
+    }
+    (call.qualifier, call.name)
 }
 
 // In `impl<T> Trait for module::Type<T>`, index the implementing type, not the trait.
@@ -526,36 +745,185 @@ fn impl_target(tokens: &[Token<'_>], mut i: usize) -> Option<usize> {
     None
 }
 
+fn py_indent(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+#[derive(Default)]
+struct ScopeTracker {
+    depth: usize,
+    paren_depth: usize,
+    bracket_depth: usize,
+    class_depths: Vec<usize>,
+    // Each entry tracks (depth, paren_depth, bracket_depth, angle_depth) at header start.
+    pending_classes: Vec<(usize, usize, usize, usize)>,
+    py_class_indents: Vec<usize>,
+}
+
+impl ScopeTracker {
+    fn prune_pending(&mut self) {
+        while self.pending_classes.last().is_some_and(|&(d, p, b, _)| {
+            d > self.depth || p > self.paren_depth || b > self.bracket_depth
+        }) {
+            self.pending_classes.pop();
+        }
+    }
+
+    fn step(&mut self, tokens: &[Token<'_>], i: usize, lang: &str, lines: &[String]) {
+        let Token { text, line } = tokens[i];
+        let prev = i.checked_sub(1).map_or("", |j| tokens[j].text);
+        let next = word(tokens, i + 1);
+        if lang == "python" {
+            if (i == 0 || tokens[i - 1].line != line)
+                && self.paren_depth == 0
+                && self.bracket_depth == 0
+            {
+                let indent = py_indent(&lines[line]);
+                while self.py_class_indents.last().is_some_and(|&ci| indent <= ci) {
+                    self.py_class_indents.pop();
+                }
+            }
+            match text {
+                "(" => self.paren_depth += 1,
+                ")" => self.paren_depth = self.paren_depth.saturating_sub(1),
+                "[" | "{" => self.bracket_depth += 1,
+                "]" | "}" => self.bracket_depth = self.bracket_depth.saturating_sub(1),
+                "class" if !matches!(prev, ".") => {
+                    self.py_class_indents.push(py_indent(&lines[line]));
+                }
+                _ => {}
+            }
+        } else if web_language(lang) || lang == "go" || lang == "rust" {
+            match text {
+                "(" => self.paren_depth += 1,
+                ")" => {
+                    self.paren_depth = self.paren_depth.saturating_sub(1);
+                    self.prune_pending();
+                }
+                "[" => self.bracket_depth += 1,
+                "]" => {
+                    self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                    self.prune_pending();
+                }
+                "<" if lang == "rust" || web_language(lang) => {
+                    if let Some(top) = self.pending_classes.last_mut()
+                        && top.0 == self.depth
+                        && top.1 == self.paren_depth
+                        && top.2 == self.bracket_depth
+                    {
+                        top.3 += 1;
+                    }
+                }
+                ">" if (lang == "rust" || web_language(lang)) && prev != "-" => {
+                    if let Some(top) = self.pending_classes.last_mut()
+                        && top.0 == self.depth
+                        && top.1 == self.paren_depth
+                        && top.2 == self.bracket_depth
+                    {
+                        top.3 = top.3.saturating_sub(1);
+                    }
+                }
+                "{" => {
+                    let opens_class = self.pending_classes.last().is_some_and(|&(d, p, b, a)| {
+                        d == self.depth
+                            && p == self.paren_depth
+                            && b == self.bracket_depth
+                            && a == 0
+                    });
+                    if opens_class {
+                        self.pending_classes.pop();
+                    }
+                    self.depth += 1;
+                    if opens_class {
+                        self.class_depths.push(self.depth);
+                    }
+                }
+                "}" => {
+                    if self.class_depths.last() == Some(&self.depth) {
+                        self.class_depths.pop();
+                    }
+                    self.depth = self.depth.saturating_sub(1);
+                    self.prune_pending();
+                }
+                ";" => {
+                    if self.pending_classes.last().is_some_and(|&(d, p, b, _)| {
+                        d == self.depth && p == self.paren_depth && b == self.bracket_depth
+                    }) {
+                        self.pending_classes.pop();
+                    }
+                }
+                "class"
+                    if web_language(lang)
+                        && !matches!(prev, "." | "?.")
+                        && (next == "{" || is_ident(next)) =>
+                {
+                    self.pending_classes.push((
+                        self.depth,
+                        self.paren_depth,
+                        self.bracket_depth,
+                        0,
+                    ));
+                }
+                "interface"
+                    if (lang == "go" && next == "{")
+                        || (lang == "typescript"
+                            && !matches!(prev, "." | "?.")
+                            && is_ident(next)) =>
+                {
+                    self.pending_classes.push((
+                        self.depth,
+                        self.paren_depth,
+                        self.bracket_depth,
+                        0,
+                    ));
+                }
+                "impl"
+                    if lang == "rust"
+                        && matches!(prev, "" | "{" | "}" | "]" | ";" | "unsafe" | "default") =>
+                {
+                    self.pending_classes.push((
+                        self.depth,
+                        self.paren_depth,
+                        self.bracket_depth,
+                        0,
+                    ));
+                }
+                "trait"
+                    if lang == "rust"
+                        && matches!(
+                            prev,
+                            "" | "{" | "}" | "]" | ";" | "pub" | ")" | "unsafe" | "auto"
+                        ) =>
+                {
+                    self.pending_classes.push((
+                        self.depth,
+                        self.paren_depth,
+                        self.bracket_depth,
+                        0,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn analyze(file: &SourceFile) -> References<'_> {
     let lang = file.lang;
     let tokens = tokenize(&file.lines, lang);
-    let mut refs = References::default();
-    let mut depth = 0usize;
-    let mut class_depths = Vec::new();
-    let mut pending_class = false;
+    let mut refs = References {
+        aliases: extract_import_aliases(&tokens, lang),
+        ..References::default()
+    };
+    let mut scope = ScopeTracker::default();
     let mut i = 0;
     while i < tokens.len() {
         let Token { text, line } = tokens[i];
         let prev = i.checked_sub(1).map_or("", |j| tokens[j].text);
-        if web_language(lang) || lang == "go" {
-            match text {
-                "{" => {
-                    depth += 1;
-                    if pending_class {
-                        class_depths.push(depth);
-                        pending_class = false;
-                    }
-                }
-                "}" => {
-                    if class_depths.last() == Some(&depth) {
-                        class_depths.pop();
-                    }
-                    depth = depth.saturating_sub(1);
-                }
-                "class" | "interface" if !matches!(prev, "." | "?.") => pending_class = true,
-                _ => {}
-            }
-        }
+        scope.step(&tokens, i, lang, &file.lines);
         let next = word(&tokens, i + 1);
         if web_language(lang)
             && matches!(prev, "const" | "let" | "var")
@@ -567,6 +935,7 @@ fn analyze(file: &SourceFile) -> References<'_> {
                 name: text,
                 line,
                 has_body: true,
+                is_member: false,
             });
         }
         let decl = match (lang, text) {
@@ -580,16 +949,28 @@ fn analyze(file: &SourceFile) -> References<'_> {
                 after_group(&tokens, i + 1).filter(|&j| word(&tokens, j + 1) == "(")
             }
             ("go", "func") => Some(i + 1),
-            ("python" | "typescript" | "javascript", "class") => Some(i + 1),
+            ("python" | "typescript" | "javascript", "class") if !matches!(prev, "." | "?.") => {
+                Some(i + 1)
+            }
             ("typescript" | "javascript", "function") => Some(i + 1 + usize::from(next == "*")),
             _ => None,
         };
         if let Some(j) = decl.filter(|&j| is_ident(word(&tokens, j))) {
+            let is_member = match (lang, text) {
+                ("rust", "fn") => scope.class_depths.last() == Some(&scope.depth),
+                ("python", "def") => !scope.py_class_indents.is_empty(),
+                ("go", "func") => next == "(",
+                _ => false,
+            };
             refs.declarations.push(Declaration {
                 name: tokens[j].text,
                 line,
                 has_body: matches!(text, "impl" | "class") || has_body(&tokens, j, lang),
+                is_member,
             });
+            for k in (i + 1)..=j {
+                scope.step(&tokens, k, lang, &file.lines);
+            }
             i = j + 1;
             continue;
         }
@@ -602,7 +983,8 @@ fn analyze(file: &SourceFile) -> References<'_> {
             && let Some(open) = parameters(&tokens, i, lang)
         {
             // Keep calls in method bodies, even when written on the declaration line.
-            let member = class_depths.last() == Some(&depth)
+            let member = (web_language(lang) || lang == "go")
+                && scope.class_depths.last() == Some(&scope.depth)
                 && !matches!(prev, "." | "?." | "=" | "new" | ":" | "return" | "@" | "(");
             let object_method = web_language(lang)
                 && matches!(prev, "{" | "," | "async" | "get" | "set" | "*")
@@ -613,8 +995,10 @@ fn analyze(file: &SourceFile) -> References<'_> {
                     name: text,
                     line,
                     has_body: lang != "go" && has_body(&tokens, i, lang),
+                    is_member: true,
                 });
             } else {
+                let is_bare = !matches!(prev, "." | "?." | "::");
                 let qualifier = (i >= 2
                     && (prev == "::" || (lang != "rust" && matches!(prev, "." | "?.")))
                     && is_ident(tokens[i - 2].text))
@@ -623,6 +1007,7 @@ fn analyze(file: &SourceFile) -> References<'_> {
                     name: text,
                     qualifier,
                     line,
+                    is_bare,
                 });
             }
         }
@@ -640,6 +1025,7 @@ fn add_symbols(
         name,
         line,
         has_body,
+        ..
     } in &refs.declarations
     {
         let end = (line + 16).min(file.lines.len());
@@ -673,9 +1059,16 @@ fn add_call_sites(
     symbols: &HashMap<String, Vec<SymbolDef>>,
     sites: &mut CallSites,
 ) {
-    for call in &refs.calls {
-        if symbols.contains_key(call.name) {
-            let entry = sites.entry(call.name.to_string()).or_default();
+    let same_file_decls: HashSet<&str> = refs
+        .declarations
+        .iter()
+        .filter(|d| !d.is_member)
+        .map(|d| d.name)
+        .collect();
+    for &call in &refs.calls {
+        let (_, resolved_name) = resolve_call_alias(call, refs, &same_file_decls);
+        if symbols.contains_key(resolved_name) {
+            let entry = sites.entry(resolved_name.to_string()).or_default();
             if entry.len() < 12 && entry.last().map(|&(fi, _)| fi) != Some(file_idx) {
                 entry.push((file_idx, call.line));
             }
@@ -715,12 +1108,27 @@ fn resolve_callees<'a>(
     window: std::ops::Range<usize>,
     symbols: &'a HashMap<String, Vec<SymbolDef>>,
 ) -> Vec<&'a str> {
+    let same_file_decls: HashSet<&str> = refs
+        .declarations
+        .iter()
+        .filter(|d| !d.is_member)
+        .map(|d| d.name)
+        .collect();
     let mut seen = HashSet::new();
     let mut calls: Vec<_> = refs
         .calls
         .iter()
         .skip(refs.calls.partition_point(|c| c.line < window.start))
         .take_while(|c| c.line < window.end)
+        .map(|&c| {
+            let (qualifier, name) = resolve_call_alias(c, refs, &same_file_decls);
+            Call {
+                name,
+                qualifier,
+                line: c.line,
+                is_bare: c.is_bare,
+            }
+        })
         .filter(|c| {
             file.lang != "rust"
                 || (c.name.len() >= 3
@@ -1469,5 +1877,489 @@ mod tests {
         assert_eq!(files.len(), 1, "{files:?}");
         assert_eq!(files[0].rel_path, "src/api/router.ts");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolves_import_aliases_across_python_ts_and_rust() {
+        // Python: Tinche/aiofiles FP-1_ImportAliasShadowing (`from .threadpool import open as _open`)
+        let mut init_lines: Vec<String> = vec![
+            "def open(file):".into(),
+            "    return AiofilesContextManager(_open(file))".into(),
+        ];
+        init_lines.extend((0..20).map(|_| String::new()));
+        init_lines.push("async def _open(file):".into());
+        init_lines.push("    return wrap(file)".into());
+        let py_files = vec![
+            SourceFile {
+                rel_path: "src/aiofiles/threadpool/__init__.py".into(),
+                lang: "python",
+                lines: init_lines,
+            },
+            SourceFile {
+                rel_path: "src/aiofiles/pathlib.py".into(),
+                lang: "python",
+                lines: vec![
+                    "from .threadpool import open as _open".into(),
+                    "class Path:".into(),
+                    "    def open(self):".into(),
+                    "        return _open(self._path)".into(),
+                ],
+            },
+        ];
+        let py_syms = build_symbol_index(&py_files);
+        let py_refs = analyze(&py_files[1]);
+        let py_blocks = resolve_callees(&py_files[1], &py_refs, 0..4, &py_syms);
+        assert_eq!(py_blocks.len(), 1, "{py_blocks:?}");
+        assert!(
+            py_blocks[0].starts_with("// src/aiofiles/threadpool/__init__.py:L1-"),
+            "expected aliased def open at L1, got {py_blocks:?}"
+        );
+        assert!(
+            !py_blocks[0].contains("async def _open"),
+            "must not inject shadowed private _open: {py_blocks:?}"
+        );
+
+        // TypeScript: named import alias + dynamic import() must not falsely alias TS `as` casts
+        let ts_file = SourceFile {
+            rel_path: "src/consumer.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "import DefaultMod, { realHelper as _helper } from './mod';".into(),
+                "export async function run() {".into(),
+                "  const m = await import('./dyn');".into(),
+                "  if (m) { const x = rawVal as FakeAlias; }".into(),
+                "  return _helper();".into(),
+                "}".into(),
+            ],
+        };
+        let ts_refs = analyze(&ts_file);
+        assert_eq!(
+            ts_refs.aliases.get("_helper").map(|a| a.target),
+            Some("realHelper")
+        );
+        assert!(!ts_refs.aliases.contains_key("FakeAlias"));
+
+        // Rust: nested brace-grouped `use` restores outer qualifier after inner `}`
+        let rs_file = SourceFile {
+            rel_path: "src/caller.rs".into(),
+            lang: "rust",
+            lines: vec![
+                "use crate::outer::{inner::{foo as _foo}, bar as _bar, self as _outer_mod};".into(),
+                "fn run() { _foo(); _bar(); }".into(),
+            ],
+        };
+        let rs_refs = analyze(&rs_file);
+        let foo_alias = rs_refs.aliases.get("_foo").expect("_foo alias");
+        assert_eq!(
+            (foo_alias.qualifier, foo_alias.target),
+            (Some("inner"), "foo")
+        );
+        let bar_alias = rs_refs.aliases.get("_bar").expect("_bar alias");
+        assert_eq!(
+            (bar_alias.qualifier, bar_alias.target),
+            (Some("outer"), "bar")
+        );
+        assert!(!rs_refs.aliases.contains_key("_outer_mod"));
+    }
+
+    #[test]
+    fn import_alias_respects_bare_calls_member_methods_ts_types_and_py_same_line() {
+        // 1. Non-bare calls (Rust `.` method, Rust `::<T>::` path, Python `super().`, JS chained/indexed)
+        // must never be rewritten through import aliases.
+        let rs_method_files = vec![
+            SourceFile {
+                rel_path: "src/lowlevel.rs".into(),
+                lang: "rust",
+                lines: vec!["pub fn raw_open() { let _ = 1; }".into()],
+            },
+            SourceFile {
+                rel_path: "src/store.rs".into(),
+                lang: "rust",
+                lines: vec![
+                    "pub struct Store;".into(),
+                    "impl Store {".into(),
+                    "    pub fn open_handle(&self) { let _ = 2; }".into(),
+                    "}".into(),
+                ],
+            },
+            SourceFile {
+                rel_path: "src/use_store.rs".into(),
+                lang: "rust",
+                lines: vec![
+                    "use crate::lowlevel::raw_open as open_handle;".into(),
+                    "use crate::lowlevel::raw_open as _foo;".into(),
+                    "fn load(store: &Store) { store.open_handle(); Foo::<u8>::_foo(); }".into(),
+                ],
+            },
+        ];
+        let rs_syms = build_symbol_index(&rs_method_files);
+        let rs_refs = analyze(&rs_method_files[2]);
+        let rs_blocks = resolve_callees(&rs_method_files[2], &rs_refs, 0..3, &rs_syms);
+        assert!(
+            rs_blocks.iter().any(|b| b.contains("src/store.rs")),
+            "store.open_handle() should resolve to Store::open_handle, got {rs_blocks:?}"
+        );
+        assert!(
+            !rs_blocks.iter().any(|b| b.contains("src/lowlevel.rs")),
+            "non-bare store.open_handle() / Foo::<u8>::_foo() must not alias to raw_open: {rs_blocks:?}"
+        );
+        let rs_sites = build_callsite_index(&rs_method_files, &rs_syms);
+        assert!(
+            !rs_sites.contains_key("raw_open"),
+            "non-bare calls must not register call sites under aliased raw_open: {rs_sites:?}"
+        );
+
+        let py_chain_files = vec![
+            SourceFile {
+                rel_path: "src/threadpool.py".into(),
+                lang: "python",
+                lines: vec!["def open(p): return p".into()],
+            },
+            SourceFile {
+                rel_path: "src/sub.py".into(),
+                lang: "python",
+                lines: vec![
+                    "from .threadpool import open as _open".into(),
+                    "class Child(Base):".into(),
+                    "    def run(self, items):".into(),
+                    "        return super()._open(), items[0]._open()".into(),
+                ],
+            },
+        ];
+        let py_chain_syms = build_symbol_index(&py_chain_files);
+        let py_chain_refs = analyze(&py_chain_files[1]);
+        let py_chain_blocks =
+            resolve_callees(&py_chain_files[1], &py_chain_refs, 0..4, &py_chain_syms);
+        assert!(
+            py_chain_blocks.is_empty(),
+            "super()._open() / items[0]._open() must not alias to threadpool.open: {py_chain_blocks:?}"
+        );
+
+        // 2. Class / impl / object methods must not shadow module-level import aliases,
+        // while same-file top-level functions still shadow them.
+        let py_member_files = vec![
+            SourceFile {
+                rel_path: "src/threadpool.py".into(),
+                lang: "python",
+                lines: vec!["def open(p): return p".into()],
+            },
+            SourceFile {
+                rel_path: "src/path.py".into(),
+                lang: "python",
+                lines: vec![
+                    "from .threadpool import open as _open".into(),
+                    "class Path: def _open(self): return _open(self._path)".into(),
+                ],
+            },
+        ];
+        let py_member_syms = build_symbol_index(&py_member_files);
+        let py_member_refs = analyze(&py_member_files[1]);
+        let py_member_blocks =
+            resolve_callees(&py_member_files[1], &py_member_refs, 0..2, &py_member_syms);
+        assert!(
+            py_member_blocks
+                .iter()
+                .any(|b| b.contains("src/threadpool.py")),
+            "Python class method def _open must not block import alias _open -> open: {py_member_blocks:?}"
+        );
+
+        let ts_member_files = vec![
+            SourceFile {
+                rel_path: "src/mod.ts".into(),
+                lang: "typescript",
+                lines: vec!["export function realHelper() { return 42; }".into()],
+            },
+            SourceFile {
+                rel_path: "src/adapter.ts".into(),
+                lang: "typescript",
+                lines: vec![
+                    "import { realHelper as _helper } from './mod';".into(),
+                    "const adapter = { _helper() { return 1; } };".into(),
+                    "export function run() { return _helper(); }".into(),
+                ],
+            },
+        ];
+        let ts_member_syms = build_symbol_index(&ts_member_files);
+        let ts_member_refs = analyze(&ts_member_files[1]);
+        let ts_member_blocks =
+            resolve_callees(&ts_member_files[1], &ts_member_refs, 0..3, &ts_member_syms);
+        assert!(
+            ts_member_blocks.iter().any(|b| b.contains("src/mod.ts")),
+            "JS/TS object method _helper() must not block import alias _helper -> realHelper: {ts_member_blocks:?}"
+        );
+
+        let rs_impl_files = vec![
+            SourceFile {
+                rel_path: "src/backend.rs".into(),
+                lang: "rust",
+                lines: vec!["pub fn real_open() { let _ = 1; }".into()],
+            },
+            SourceFile {
+                rel_path: "src/path.rs".into(),
+                lang: "rust",
+                lines: vec![
+                    "use crate::backend::real_open as _open;".into(),
+                    "impl Path { fn _open(&self) { _open(); } }".into(),
+                ],
+            },
+        ];
+        let rs_impl_syms = build_symbol_index(&rs_impl_files);
+        let rs_impl_refs = analyze(&rs_impl_files[1]);
+        let rs_impl_blocks = resolve_callees(&rs_impl_files[1], &rs_impl_refs, 0..2, &rs_impl_syms);
+        assert!(
+            rs_impl_blocks.iter().any(|b| b.contains("src/backend.rs")),
+            "Rust impl fn _open must not block import alias _open -> real_open: {rs_impl_blocks:?}"
+        );
+
+        // 3. TS `type` keyword handling: valid value alias `type as getType`, default import named `type`,
+        // and skipping type-only imports (`import type { ... }` / `import { type X as y }`).
+        let ts_type_file = SourceFile {
+            rel_path: "src/types_consumer.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "import { type as getType } from './schema';".into(),
+                "import type, { realHelper as _helper } from './mod';".into(),
+                "import type { Config as cfgAlias } from './types';".into(),
+                "import { type Opts as optsAlias, type as as asAlias, realFn as _fn } from './mix';"
+                    .into(),
+            ],
+        };
+        let ts_type_refs = analyze(&ts_type_file);
+        assert_eq!(
+            ts_type_refs.aliases.get("getType").map(|a| a.target),
+            Some("type")
+        );
+        assert_eq!(
+            ts_type_refs.aliases.get("_helper").map(|a| a.target),
+            Some("realHelper")
+        );
+        assert_eq!(
+            ts_type_refs.aliases.get("_fn").map(|a| a.target),
+            Some("realFn")
+        );
+        assert!(!ts_type_refs.aliases.contains_key("cfgAlias"));
+        assert!(!ts_type_refs.aliases.contains_key("optsAlias"));
+        assert!(!ts_type_refs.aliases.contains_key("asAlias"));
+
+        // 4. Python same-line `from` after `;` and `:`.
+        let py_inline_file = SourceFile {
+            rel_path: "src/compat.py".into(),
+            lang: "python",
+            lines: vec![
+                "from .a import foo as _foo; from .b import bar as _bar".into(),
+                "try: from .fast import open as _open".into(),
+                "except ImportError: from .slow import load as _load".into(),
+            ],
+        };
+        let py_inline_refs = analyze(&py_inline_file);
+        assert_eq!(
+            py_inline_refs.aliases.get("_foo").map(|a| a.target),
+            Some("foo")
+        );
+        assert_eq!(
+            py_inline_refs.aliases.get("_bar").map(|a| a.target),
+            Some("bar")
+        );
+        assert_eq!(
+            py_inline_refs.aliases.get("_open").map(|a| a.target),
+            Some("open")
+        );
+        assert_eq!(
+            py_inline_refs.aliases.get("_load").map(|a| a.target),
+            Some("load")
+        );
+
+        // 5. Inline interface{}/class{} inside parens, Rust macro-wrapped impl, and generic <...>
+        // braces must not leak or prematurely consume pending class headers.
+        let go_iface_file = SourceFile {
+            rel_path: "pkg/handler.go".into(),
+            lang: "go",
+            lines: vec![
+                "func foo(x interface{}) { bar(x) }".into(),
+                "func get() (interface{}, error) { baz(); return nil, nil }".into(),
+            ],
+        };
+        let go_refs = analyze(&go_iface_file);
+        assert!(
+            go_refs.calls.iter().any(|c| c.name == "bar")
+                && go_refs.calls.iter().any(|c| c.name == "baz"),
+            "Go interface{{}} in params/returns must not turn body calls into member decls"
+        );
+        assert!(
+            !go_refs
+                .declarations
+                .iter()
+                .any(|d| matches!(d.name, "bar" | "baz")),
+            "bar/baz must not be indexed as declarations"
+        );
+
+        let js_param_class_file = SourceFile {
+            rel_path: "src/make.js".into(),
+            lang: "javascript",
+            lines: vec!["function make(Base = class {}) { helper(); }".into()],
+        };
+        let js_refs = analyze(&js_param_class_file);
+        assert!(
+            js_refs.calls.iter().any(|c| c.name == "helper"),
+            "JS default-param class{{}} must not swallow body calls"
+        );
+        assert!(!js_refs.declarations.iter().any(|d| d.name == "helper"));
+
+        let rs_nested_files = vec![
+            SourceFile {
+                rel_path: "src/backend.rs".into(),
+                lang: "rust",
+                lines: vec!["pub fn real_open() { let _ = 1; }".into()],
+            },
+            SourceFile {
+                rel_path: "src/const_gen.rs".into(),
+                lang: "rust",
+                lines: vec![
+                    "use crate::backend::real_open as _open;".into(),
+                    "impl Buffer<{ 16 }> { fn _open(&self) { _open(); } }".into(),
+                    "foo!({ impl Bar { fn _open(&self) { _open(); } } });".into(),
+                ],
+            },
+        ];
+        let rs_nested_syms = build_symbol_index(&rs_nested_files);
+        let rs_nested_refs = analyze(&rs_nested_files[1]);
+        assert!(
+            rs_nested_refs
+                .declarations
+                .iter()
+                .filter(|d| d.name == "_open")
+                .all(|d| d.is_member),
+            "both const-generic impl and macro-wrapped impl methods must have is_member=true"
+        );
+        let rs_nested_blocks =
+            resolve_callees(&rs_nested_files[1], &rs_nested_refs, 0..3, &rs_nested_syms);
+        assert!(
+            rs_nested_blocks
+                .iter()
+                .any(|b| b.contains("src/backend.rs")),
+            "bare _open() inside const-generic / macro impl must resolve to real_open: {rs_nested_blocks:?}"
+        );
+
+        let ts_generic_files = vec![
+            SourceFile {
+                rel_path: "src/mod.ts".into(),
+                lang: "typescript",
+                lines: vec!["export function realHelper() { return 42; }".into()],
+            },
+            SourceFile {
+                rel_path: "src/foo.ts".into(),
+                lang: "typescript",
+                lines: vec![
+                    "import { realHelper as _helper } from './mod';".into(),
+                    "class Foo<T extends { id: string }> {".into(),
+                    "  public _helper() { return _helper(); }".into(),
+                    "  public run() { return 1; }".into(),
+                    "}".into(),
+                ],
+            },
+        ];
+        let ts_generic_syms = build_symbol_index(&ts_generic_files);
+        let ts_generic_refs = analyze(&ts_generic_files[1]);
+        assert!(
+            ts_generic_refs
+                .declarations
+                .iter()
+                .any(|d| d.name == "_helper" && d.is_member)
+                && ts_generic_refs
+                    .declarations
+                    .iter()
+                    .any(|d| d.name == "run" && d.is_member),
+            "TS generic constraint {{ id: string }} must not consume class header"
+        );
+        assert!(
+            !ts_generic_refs.calls.iter().any(|c| c.name == "run"),
+            "public run() must be a member declaration, not a call"
+        );
+        let ts_generic_blocks = resolve_callees(
+            &ts_generic_files[1],
+            &ts_generic_refs,
+            0..5,
+            &ts_generic_syms,
+        );
+        assert!(
+            ts_generic_blocks.iter().any(|b| b.contains("src/mod.ts")),
+            "bare _helper() inside generic class must resolve to realHelper: {ts_generic_blocks:?}"
+        );
+
+        // 6. Go `class` identifier, JS/TS `class:`/`interface:` object keys, and Rust impl targets
+        // containing tuple parens or `fn() -> T` return arrows must preserve exact scope depths.
+        let go_class_ident = SourceFile {
+            rel_path: "pkg/class_ident.go".into(),
+            lang: "go",
+            lines: vec![
+                "func handle(x string) {".into(),
+                "  class := parse(x)".into(),
+                "  if class != \"\" { process(class) }".into(),
+                "  if x != \"\" { validate(x) }".into(),
+                "}".into(),
+            ],
+        };
+        let go_class_refs = analyze(&go_class_ident);
+        for name in ["parse", "process", "validate"] {
+            assert!(
+                go_class_refs.calls.iter().any(|c| c.name == name),
+                "Go `class` identifier must not poison call `{name}` into member decl"
+            );
+            assert!(!go_class_refs.declarations.iter().any(|d| d.name == name));
+        }
+
+        let js_obj_keys = SourceFile {
+            rel_path: "src/obj.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "const a = { class: 'btn', onClick() { helper(); } };".into(),
+                "const b = { interface: 'eth0', start() { bind(); } };".into(),
+            ],
+        };
+        let js_obj_refs = analyze(&js_obj_keys);
+        assert!(js_obj_refs.calls.iter().any(|c| c.name == "helper"));
+        assert!(js_obj_refs.calls.iter().any(|c| c.name == "bind"));
+        assert!(
+            !js_obj_refs
+                .declarations
+                .iter()
+                .any(|d| matches!(d.name, "helper" | "bind"))
+        );
+
+        let rs_arrow_tuple_files = vec![
+            SourceFile {
+                rel_path: "src/backend.rs".into(),
+                lang: "rust",
+                lines: vec!["pub fn real_open() { let _ = 1; }".into()],
+            },
+            SourceFile {
+                rel_path: "src/tricky_impl.rs".into(),
+                lang: "rust",
+                lines: vec![
+                    "use crate::backend::real_open as _open;".into(),
+                    "foo!({ impl Trait for (mod_a::Item, u8) { fn _open(&self) { _open(); } } });"
+                        .into(),
+                    "impl Buffer<fn() -> mod_a::Ret, { 16 }> { fn _open(&self) { _open(); } }"
+                        .into(),
+                ],
+            },
+        ];
+        let rs_at_syms = build_symbol_index(&rs_arrow_tuple_files);
+        let rs_at_refs = analyze(&rs_arrow_tuple_files[1]);
+        assert_eq!(
+            rs_at_refs
+                .declarations
+                .iter()
+                .filter(|d| d.name == "_open" && d.is_member)
+                .count(),
+            2,
+            "tuple-target macro impl and fn()-arrow generic impl must both mark fn _open as is_member=true"
+        );
+        let rs_at_blocks =
+            resolve_callees(&rs_arrow_tuple_files[1], &rs_at_refs, 0..3, &rs_at_syms);
+        assert!(
+            rs_at_blocks.iter().any(|b| b.contains("src/backend.rs")),
+            "bare _open() must resolve to real_open: {rs_at_blocks:?}"
+        );
     }
 }
