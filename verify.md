@@ -13,6 +13,9 @@ cargo build --release
 ```bash
 ./target/release/deepbug --version
 ./target/release/deepbug doctor
+./target/release/deepbug prove .
+./target/release/deepbug entropy . --top 10
+./target/release/deepbug calibrate --signals "glm-5.4:1:9,deepseek:1:8" --formal proven
 ./target/release/deepbug policy-gate .
 ./target/release/deepbug bench data/telemetry.jsonl
 ```
