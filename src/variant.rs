@@ -272,7 +272,8 @@ pub fn build_falsify_packet(
          G6-ConcreteTrigger: Minimal reproducible failing unit test exists.\n\
          G7-BlameHistory: Not an intentional upstream PR/regression fix (Chesterton's Fence, e.g. bat#3336).\n\
          G8-EndToEndUserImpact: Public callers do NOT immediately .unwrap()/discard the changed Result/behavior (e.g. insta#992 where macros/add_redaction still unwrap Selector::parse).\n\
-         Return ONLY JSON: {{\"verdict\":\"CONFIRMED_BUG\"|\"FALSE_POSITIVE\",\"failed_gate\":\"NONE|G1|G2|G3|G4|G5|G6|G7|G8\",\"confidence\":1-10,\"reason\":\"one sentence\"}}\n\n\
+         All required target code, callers, and git history are ALREADY included inline below — do NOT call any tools or emit tool XML.\n\
+         Return ONLY raw JSON (no markdown fences, no tool calls): {{\"verdict\":\"CONFIRMED_BUG\"|\"FALSE_POSITIVE\",\"failed_gate\":\"NONE|G1|G2|G3|G4|G5|G6|G7|G8\",\"confidence\":1-10,\"reason\":\"one sentence\"}}\n\n\
          CLAIM: {claim}\n\n{}\n\n=== G7 BLAME HISTORY ===\n{}\n\n=== REPO CALLERS OF `{symbol}` (count={}) ===\n{}",
         target_snip.join("\n"),
         history_note,

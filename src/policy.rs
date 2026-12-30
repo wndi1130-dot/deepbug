@@ -598,10 +598,21 @@ fn is_dedicated_ai_policy_path(display_rel: &str) -> bool {
     lower.contains("ai_policy") || lower.contains("llm_policy") || lower.contains("ai_usage_policy")
 }
 
-fn is_partial_unmaintained_line(lower: &str, needle: &str) -> bool {
+fn is_partial_unmaintained_line(lower: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "is no longer maintained",
+        "is no longer actively maintained",
+    ];
     let mut search_from = 0;
     let mut saw_match = false;
-    while let Some(rel_idx) = lower[search_from..].find(needle) {
+    loop {
+        let next_hit = NEEDLES
+            .iter()
+            .filter_map(|n| lower[search_from..].find(n).map(|rel| (rel, n.len())))
+            .min_by_key(|&(rel, _)| rel);
+        let Some((rel_idx, needle_len)) = next_hit else {
+            break;
+        };
         saw_match = true;
         let match_idx = search_from + rel_idx;
         let prefix = &lower[search_from..match_idx];
@@ -642,7 +653,7 @@ fn is_partial_unmaintained_line(lower: &str, needle: &str) -> bool {
         if !prev_is_relative && !has_partial_scope {
             return false;
         }
-        search_from = match_idx + needle.len();
+        search_from = match_idx + needle_len;
     }
     saw_match
 }
@@ -680,7 +691,7 @@ fn scan_policy_content(
                 if matches!(
                     *pat,
                     "is no longer maintained" | "is no longer actively maintained"
-                ) && is_partial_unmaintained_line(&lower, pat)
+                ) && is_partial_unmaintained_line(&lower)
                 {
                     continue;
                 }
@@ -1571,5 +1582,27 @@ mod tests {
         .unwrap();
         assert_eq!(audit_repo(&whole_act).eligibility, Eligibility::HardBlocked);
         let _ = fs::remove_dir_all(&whole_act);
+
+        // Mixed same-line partial + whole-repo unmaintained phrases must not leak partial scope
+        let mixed_unm = tmp_dir("mixed-unmaintained-phrases");
+        fs::write(
+            mixed_unm.join("CONTRIBUTING.md"),
+            "The 1.x branch is no longer maintained, and this repository is no longer actively maintained.\n",
+        )
+        .unwrap();
+        assert_eq!(audit_repo(&mixed_unm).eligibility, Eligibility::HardBlocked);
+        let _ = fs::remove_dir_all(&mixed_unm);
+
+        let mixed_partial = tmp_dir("mixed-both-partial");
+        fs::write(
+            mixed_partial.join("CONTRIBUTING.md"),
+            "The 1.x branch is no longer maintained, and the legacy plugin is no longer actively maintained.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            audit_repo(&mixed_partial).eligibility,
+            Eligibility::WideOpen
+        );
+        let _ = fs::remove_dir_all(&mixed_partial);
     }
 }

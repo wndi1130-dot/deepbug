@@ -423,6 +423,7 @@ fn after_group(tokens: &[Token<'_>], start: usize) -> Option<usize> {
         _ => return None,
     };
     let mut depth = 0;
+    let mut brace_depth = 0usize;
     for (offset, token) in tokens[start..].iter().enumerate() {
         let prev = (start + offset)
             .checked_sub(1)
@@ -434,8 +435,14 @@ fn after_group(tokens: &[Token<'_>], start: usize) -> Option<usize> {
             if depth == 0 {
                 return Some(start + offset + 1);
             }
-        } else if open == "<" && token.text == ";" {
-            break;
+        } else if open == "<" {
+            if token.text == "{" {
+                brace_depth += 1;
+            } else if token.text == "}" {
+                brace_depth = brace_depth.saturating_sub(1);
+            } else if token.text == ";" && brace_depth == 0 {
+                break;
+            }
         }
     }
     None
@@ -569,7 +576,10 @@ fn extract_import_aliases<'a>(
                 let mut qualifier = None;
                 while j < tokens.len() {
                     j = skip_py_continuation(tokens, j, &mut cur_line);
-                    if j >= tokens.len() || tokens[j].line != cur_line || tokens[j].text == "import"
+                    if j >= tokens.len()
+                        || tokens[j].line != cur_line
+                        || tokens[j].text == "import"
+                        || tokens[j].text == ";"
                     {
                         break;
                     }
@@ -603,13 +613,21 @@ fn extract_import_aliases<'a>(
                         if is_ident(tokens[j].text) {
                             let mut c1 = cur_line;
                             let k1 = if parenthesized {
-                                j + 1
+                                let mut k = j + 1;
+                                while tokens.get(k).is_some_and(|t| t.text == "\\") {
+                                    k += 1;
+                                }
+                                k
                             } else {
                                 skip_py_continuation(tokens, j + 1, &mut c1)
                             };
                             let mut c2 = c1;
                             let k2 = if parenthesized {
-                                k1 + 1
+                                let mut k = k1 + 1;
+                                while tokens.get(k).is_some_and(|t| t.text == "\\") {
+                                    k += 1;
+                                }
+                                k
                             } else {
                                 skip_py_continuation(tokens, k1 + 1, &mut c2)
                             };
@@ -1332,6 +1350,83 @@ fn language_hint(lang: &str) -> &'static str {
     }
 }
 
+const RAW_BASELINE_PROMPT: &str = r#"You are a code reviewer auditing a source file for bugs.
+If clean, return {"findings": []}. Return ONLY strict JSON (no markdown fences):
+{"findings":[{"file":"rel/path","lines":"L10-L20","symbol":"fn_name","severity":"high|medium","confidence":1-10,"category":"panic|utf8_slice|deadlock|logic|parsing|encoding|edge_case|data_loss","summary":"one-line root cause","trigger":"minimal concrete input","expected_vs_actual":"expected X, actual Y","fix_sketch":"minimal surgical fix"}]}"#;
+
+/// Load compact durable repository contract / threat-model excerpts (SECURITY.md, PRODUCT.md,
+/// DESIGN.md, verify.md) safely confined inside `repo_dir` (`@bcherny` Tip #8).
+pub fn load_repo_contract_context(repo_dir: &Path) -> String {
+    const CONTRACT_FILES: &[&str] = &[
+        "SECURITY.md",
+        "docs/SECURITY.md",
+        ".github/SECURITY.md",
+        "PRODUCT.md",
+        "docs/PRODUCT.md",
+        "DESIGN.md",
+        "verify.md",
+    ];
+    let Ok(canon_root) = fs::canonicalize(repo_dir) else {
+        return String::new();
+    };
+    let mut sections = Vec::new();
+    let mut total_chars = 0usize;
+    for &rel in CONTRACT_FILES {
+        if total_chars >= 1200 {
+            break;
+        }
+        let path = repo_dir.join(rel);
+        let Ok(canon_file) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&canon_file) else {
+            continue;
+        };
+        let mut excerpt = String::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("<!--") || trimmed.starts_with("```") {
+                continue;
+            }
+            if !excerpt.is_empty() {
+                excerpt.push('\n');
+            }
+            excerpt.push_str(trimmed);
+            if excerpt.chars().count() >= 360 {
+                break;
+            }
+        }
+        let budget = 1200usize.saturating_sub(total_chars).min(380);
+        if budget == 0 || excerpt.is_empty() {
+            continue;
+        }
+        let clipped: String = excerpt.chars().take(budget).collect();
+        total_chars += clipped.chars().count();
+        sections.push(format!("--- {rel} ---\n{clipped}"));
+    }
+    sections.join("\n")
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SliceOptions {
+    pub max_shards: usize,
+    pub raw_baseline: bool,
+    pub inject_contracts: bool,
+}
+
+impl Default for SliceOptions {
+    fn default() -> Self {
+        Self {
+            max_shards: 30,
+            raw_baseline: false,
+            inject_contracts: true,
+        }
+    }
+}
+
 pub struct SliceStats {
     pub files_indexed: usize,
     pub symbols_indexed: usize,
@@ -1346,6 +1441,25 @@ pub fn generate_shards(
     out_jsonl: &Path,
     max_shards: usize,
 ) -> Result<SliceStats, String> {
+    generate_shards_with_options(
+        repo_dir,
+        slug,
+        out_jsonl,
+        SliceOptions {
+            max_shards,
+            raw_baseline: false,
+            inject_contracts: true,
+        },
+    )
+}
+
+pub fn generate_shards_with_options(
+    repo_dir: &Path,
+    slug: &str,
+    out_jsonl: &Path,
+    opts: SliceOptions,
+) -> Result<SliceStats, String> {
+    let max_shards = opts.max_shards;
     let mut files = Vec::new();
     walk_sources(repo_dir, repo_dir, &mut files);
     // Reuse the same scan for definitions, reverse lookups and overlapping shard windows.
@@ -1365,7 +1479,16 @@ pub fn generate_shards(
             &mut index.sites,
         );
     }
-    let recent_fixes = recent_bugfix_commits(repo_dir);
+    let recent_fixes = if opts.raw_baseline {
+        Vec::new()
+    } else {
+        recent_bugfix_commits(repo_dir)
+    };
+    let contract_ctx = if !opts.raw_baseline && opts.inject_contracts {
+        load_repo_contract_context(repo_dir)
+    } else {
+        String::new()
+    };
 
     let mut raw_chunks = Vec::new();
     for (file_idx, file) in files.iter().enumerate() {
@@ -1418,67 +1541,85 @@ pub fn generate_shards(
             numbered.push(format!("{:4}: {}", start_line + off, l));
         }
 
-        let refs = &references[file_idx];
-        let index = &indexes[language_family(lang)];
-        let callee_blocks = resolve_callees(file, refs, start..end_line, &index.symbols);
-        if !callee_blocks.is_empty() {
-            with_callees += 1;
-        }
-
-        let mut seen = HashSet::new();
-        let defined_here: Vec<String> = refs
-            .declarations
-            .iter()
-            .skip(refs.declarations.partition_point(|d| d.line < start))
-            .take_while(|d| d.line < end_line)
-            .filter(|d| index.sites.contains_key(d.name))
-            .filter(|d| lang != "rust" || !IGNORE_COMMON_CALLEES.contains(&d.name))
-            .filter(|d| seen.insert(d.name))
-            .take(6)
-            .map(|d| d.name.to_string())
-            .collect();
-        let call_sites = find_external_call_sites(
-            &defined_here,
-            rel_path,
-            start_line,
-            end_line,
-            &files,
-            &index.sites,
-            4,
-        );
-        if !call_sites.is_empty() {
-            with_callsites += 1;
-        }
-
         let mut prompt = String::new();
-        prompt.push_str(SYSTEM_PROMPT_V2);
-        prompt.push_str(&format!(
-            "\n\nRepository: {slug} ({lang})\n{}\nShard {}/{}\n",
-            language_hint(lang),
-            idx + 1,
-            selected.len()
-        ));
-        if !recent_fixes.is_empty() {
-            prompt.push_str("\n=== RECENT MERGED BUGFIXES IN THIS REPO (SZZ STYLE SIGNAL) ===\n");
-            for c in &recent_fixes {
-                prompt.push_str(c);
+        if opts.raw_baseline {
+            prompt.push_str(RAW_BASELINE_PROMPT);
+            prompt.push_str(&format!(
+                "\n\nRepository: {slug} ({lang})\nShard {}/{}\n\n",
+                idx + 1,
+                selected.len()
+            ));
+            prompt.push_str(&numbered.join("\n"));
+        } else {
+            let refs = &references[file_idx];
+            let index = &indexes[language_family(lang)];
+            let callee_blocks = resolve_callees(file, refs, start..end_line, &index.symbols);
+            if !callee_blocks.is_empty() {
+                with_callees += 1;
+            }
+
+            let mut seen = HashSet::new();
+            let defined_here: Vec<String> = refs
+                .declarations
+                .iter()
+                .skip(refs.declarations.partition_point(|d| d.line < start))
+                .take_while(|d| d.line < end_line)
+                .filter(|d| index.sites.contains_key(d.name))
+                .filter(|d| lang != "rust" || !IGNORE_COMMON_CALLEES.contains(&d.name))
+                .filter(|d| seen.insert(d.name))
+                .take(6)
+                .map(|d| d.name.to_string())
+                .collect();
+            let call_sites = find_external_call_sites(
+                &defined_here,
+                rel_path,
+                start_line,
+                end_line,
+                &files,
+                &index.sites,
+                4,
+            );
+            if !call_sites.is_empty() {
+                with_callsites += 1;
+            }
+
+            prompt.push_str(SYSTEM_PROMPT_V2);
+            prompt.push_str(&format!(
+                "\n\nRepository: {slug} ({lang})\n{}\nShard {}/{}\n",
+                language_hint(lang),
+                idx + 1,
+                selected.len()
+            ));
+            if !contract_ctx.is_empty() {
+                prompt.push_str(
+                    "\n=== REPO SECURITY / CONTRACT CONTEXT (RESPECT THREAT MODEL & NON-GOALS) ===\n",
+                );
+                prompt.push_str(&contract_ctx);
                 prompt.push('\n');
             }
-        }
-        prompt.push('\n');
-        prompt.push_str(&numbered.join("\n"));
-        if !callee_blocks.is_empty() {
-            prompt.push_str("\n\n=== RESOLVED LOCAL CALLEES (CHECK BEFORE CLAIMING BUG) ===\n");
-            for b in callee_blocks {
-                prompt.push_str(b);
-                prompt.push_str("\n---\n");
+            if !recent_fixes.is_empty() {
+                prompt
+                    .push_str("\n=== RECENT MERGED BUGFIXES IN THIS REPO (SZZ STYLE SIGNAL) ===\n");
+                for c in &recent_fixes {
+                    prompt.push_str(c);
+                    prompt.push('\n');
+                }
             }
-        }
-        if !call_sites.is_empty() {
-            prompt.push_str("\n\n=== CALL SITES OF FUNCTIONS DEFINED ABOVE ===\n");
-            for s in &call_sites {
-                prompt.push_str(s);
-                prompt.push_str("\n---\n");
+            prompt.push('\n');
+            prompt.push_str(&numbered.join("\n"));
+            if !callee_blocks.is_empty() {
+                prompt.push_str("\n\n=== RESOLVED LOCAL CALLEES (CHECK BEFORE CLAIMING BUG) ===\n");
+                for b in callee_blocks {
+                    prompt.push_str(b);
+                    prompt.push_str("\n---\n");
+                }
+            }
+            if !call_sites.is_empty() {
+                prompt.push_str("\n\n=== CALL SITES OF FUNCTIONS DEFINED ABOVE ===\n");
+                for s in &call_sites {
+                    prompt.push_str(s);
+                    prompt.push_str("\n---\n");
+                }
             }
         }
 
@@ -2522,5 +2663,107 @@ mod tests {
             !ts_type_refs.calls.iter().any(|c| c.name == "run"),
             "`public run()` inside `class<T>` must be a member declaration, not a call"
         );
+    }
+
+    #[test]
+    fn v3_regressions_py_semicolon_paren_backslash_ts_generic_and_contracts() {
+        // 1. Python `raise ... \n from err; import helper as _helper` must not misparse `from err import helper`
+        let py_semi = SourceFile {
+            rel_path: "src/semi.py".into(),
+            lang: "python",
+            lines: vec![
+                "raise ValueError('bad') \\".into(),
+                "from err; import helper as _helper".into(),
+                "from .threadpool import (".into(),
+                "    open \\".into(),
+                "    as _open,".into(),
+                "    close as \\".into(),
+                "    _close,".into(),
+                ")".into(),
+            ],
+        };
+        let py_refs = analyze(&py_semi);
+        assert!(
+            !py_refs.aliases.contains_key("_helper"),
+            "semicolon must stop Python `from` header before standalone `import`"
+        );
+        assert_eq!(
+            py_refs
+                .aliases
+                .get("_open")
+                .map(|a| (a.qualifier, a.target)),
+            Some((Some("threadpool"), "open"))
+        );
+        assert_eq!(
+            py_refs
+                .aliases
+                .get("_close")
+                .map(|a| (a.qualifier, a.target)),
+            Some((Some("threadpool"), "close"))
+        );
+
+        // 2. TypeScript method named `class` with semicolon inside generic object constraint
+        let ts_gen = SourceFile {
+            rel_path: "src/gen.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "class Foo {".into(),
+                "  class<T extends { a: number; b: string }>(x: T) {".into(),
+                "    return helper(x);".into(),
+                "  }".into(),
+                "}".into(),
+            ],
+        };
+        let ts_refs = analyze(&ts_gen);
+        assert!(
+            ts_refs.calls.iter().any(|c| c.name == "helper"),
+            "helper(x) inside TS method `class<T extends {{ a: number; b: string }}>` must remain a call"
+        );
+
+        // 3. Durable repo contract context injection vs raw baseline ablation mode
+        let root = repo(
+            "contracts",
+            &[
+                (
+                    "SECURITY.md",
+                    "# Security\nOut of scope: local CLI symlink denial-of-service.\n",
+                ),
+                (
+                    "src/app.py",
+                    "def run(x):\n    return helper(x)\ndef helper(y):\n    return y + 1\n",
+                ),
+            ],
+        );
+        let enriched = root.join("enriched.jsonl");
+        let raw_out = root.join("raw.jsonl");
+        generate_shards_with_options(
+            &root,
+            "org/contracts",
+            &enriched,
+            SliceOptions {
+                max_shards: 5,
+                raw_baseline: false,
+                inject_contracts: true,
+            },
+        )
+        .unwrap();
+        generate_shards_with_options(
+            &root,
+            "org/contracts",
+            &raw_out,
+            SliceOptions {
+                max_shards: 5,
+                raw_baseline: true,
+                inject_contracts: true,
+            },
+        )
+        .unwrap();
+        let enr_txt = fs::read_to_string(&enriched).unwrap();
+        let raw_txt = fs::read_to_string(&raw_out).unwrap();
+        assert!(enr_txt.contains("REPO SECURITY / CONTRACT CONTEXT"));
+        assert!(enr_txt.contains("Out of scope: local CLI symlink"));
+        assert!(!raw_txt.contains("REPO SECURITY / CONTRACT CONTEXT"));
+        assert!(!raw_txt.contains("RESOLVED LOCAL CALLEES"));
+        let _ = fs::remove_dir_all(&root);
     }
 }
