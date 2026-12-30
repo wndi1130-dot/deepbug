@@ -167,7 +167,7 @@ fn parse_pr_list_json(text: &str) -> Vec<String> {
     titles
 }
 
-fn resolve_canonical_slug(slug: &str) -> String {
+pub fn resolve_canonical_slug(slug: &str) -> String {
     let Ok(out) = Command::new("gh")
         .args([
             "repo",
@@ -351,7 +351,7 @@ fn fetch_candidate_dupe_prs(slug: &str, query: &str) -> Vec<String> {
     parse_pr_list_json(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn fetch_remote_policy_docs(slug: &str, policy_rep: &mut policy::PolicyReport) {
+pub fn fetch_remote_policy_docs(slug: &str, policy_rep: &mut policy::PolicyReport) {
     const REMOTE_CANDIDATES: &[&str] = &[
         "CONTRIBUTING.md",
         "docs/CONTRIBUTING.md",
@@ -389,6 +389,89 @@ fn fetch_remote_policy_docs(slug: &str, policy_rep: &mut policy::PolicyReport) {
             policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
         ) {
             break;
+        }
+    }
+}
+
+/// Extract matching policy filenames from a GitHub `/contents` JSON array listing.
+fn matching_org_policy_files(listing_json: &str) -> Vec<String> {
+    const TARGETS: &[&str] = &[
+        "contributing.md",
+        "contributing.rst",
+        "ai_policy.md",
+        "llm_policy.md",
+        "ai_usage_policy.md",
+        "agents.md",
+        "claude.md",
+    ];
+    let mut found = Vec::new();
+    let mut rest = listing_json;
+    while let Some(pos) = rest.find("\"name\":") {
+        let slice = &rest[pos..];
+        if let Some(name) = json::extract_str_field(slice, "name") {
+            let lower = name.to_ascii_lowercase();
+            if TARGETS.contains(&lower.as_str())
+                && !found.iter().any(|f: &String| f.eq_ignore_ascii_case(&name))
+            {
+                found.push(name);
+            }
+        }
+        rest = &rest[pos + "\"name\":".len()..];
+    }
+    found
+}
+
+/// Inspects organization-level `<owner>/.github` community health files (e.g. `pallets/.github/CONTRIBUTING.md`)
+/// so repos that inherit org-wide AI policies without a local `CONTRIBUTING.md` are caught before any swarm runs.
+pub fn fetch_org_policy_docs(slug: &str, policy_rep: &mut policy::PolicyReport) {
+    let Some((owner, _)) = slug.split_once('/') else {
+        return;
+    };
+    if owner.is_empty()
+        || !owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return;
+    }
+
+    for dir_prefix in ["", ".github/"] {
+        let list_ep = if dir_prefix.is_empty() {
+            format!("repos/{owner}/.github/contents")
+        } else {
+            format!("repos/{owner}/.github/contents/.github")
+        };
+        let Ok(list_out) = Command::new("gh").args(["api", &list_ep]).output() else {
+            return;
+        };
+        if !list_out.status.success() || list_out.stdout.is_empty() {
+            if dir_prefix.is_empty() {
+                // Org has no `.github` repository at all — skip nested lookup.
+                return;
+            }
+            continue;
+        }
+        let listing = String::from_utf8_lossy(&list_out.stdout);
+        for fname in matching_org_policy_files(&listing) {
+            let rel = format!("{dir_prefix}{fname}");
+            let ep = format!("repos/{owner}/.github/contents/{rel}");
+            let Ok(out) = Command::new("gh")
+                .args(["api", &ep, "-H", "Accept: application/vnd.github.raw+json"])
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() || out.stdout.is_empty() {
+                continue;
+            }
+            let content = String::from_utf8_lossy(&out.stdout);
+            policy::audit_remote_doc(policy_rep, &format!("org:{owner}/.github/{rel}"), &content);
+            if matches!(
+                policy_rep.eligibility,
+                policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+            ) {
+                return;
+            }
         }
     }
 }
@@ -433,13 +516,20 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     // Stage 0: Policy & Anti-Slop Eligibility Gate
     let mut policy_rep = policy::audit_repo(&cfg.repo_dir);
     if cfg.check_github
-        && policy_rep.is_sparse_checkout
         && !matches!(
             policy_rep.eligibility,
             policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
         )
     {
-        fetch_remote_policy_docs(&effective_slug, &mut policy_rep);
+        if policy_rep.is_sparse_checkout {
+            fetch_remote_policy_docs(&effective_slug, &mut policy_rep);
+        }
+        if !matches!(
+            policy_rep.eligibility,
+            policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+        ) {
+            fetch_org_policy_docs(&effective_slug, &mut policy_rep);
+        }
     }
     let policy_json = policy::report_to_json(&policy_rep);
     let policy_path = cfg.out_dir.join("policy.json");
@@ -797,5 +887,12 @@ mod tests {
         assert!(err.contains("0 shards generated"));
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn org_policy_listing_parser_filters_case_insensitively_and_dedups() {
+        let listing = r#"[{"name":"CODE_OF_CONDUCT.md"},{"name":"CONTRIBUTING.md"},{"name":"contributing.md"},{"name":"AI_POLICY.md"},{"name":"FUNDING.yml"},{"name":"AGENTS.md"}]"#;
+        let files = matching_org_policy_files(listing);
+        assert_eq!(files, vec!["CONTRIBUTING.md", "AI_POLICY.md", "AGENTS.md"]);
     }
 }

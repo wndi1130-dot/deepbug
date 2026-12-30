@@ -1,6 +1,6 @@
 [package]
 name = "deepbug"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 description = "Zero-unsafe, zero-dependency multi-language neuro-symbolic OSS bug-hunting orchestrator, policy gate, and SARIF 2.1.0 reporter"
 repository = "https://github.com/wndi1130-dot/deepbug"

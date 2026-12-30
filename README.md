@@ -1,10 +1,10 @@
-# `deepbug` v2.2.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
+# `deepbug` v2.3.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
 
 > **Zero-unsafe (`#![forbid(unsafe_code)]`), zero-external-dependency pure Rust `std` orchestrator** for governance-safe, execution-grounded bug hunting across **Rust, TypeScript/JavaScript, Python, and Go**.
-> Empirically hardened across **58 consecutive 100%-OK `deepbug hunt` runs (`4,226 / 4,226` shards = 100.0% completion, 0.00% shard failure)** producing **32 Tier-0 flagship PRs (57 total OSS PRs)** and **36 zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
+> Empirically hardened across **74 consecutive 100%-OK `deepbug hunt` runs (`5,258 / 5,258` shards = 100.0% completion, 0.00% shard failure)** producing **37 Tier-0 flagship PRs (62 total OSS PRs)** and **52 zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
 
 - **Benchmark Survey & FP Taxonomy**: [`docs/BENCHMARKS_AND_SURVEY.md`](docs/BENCHMARKS_AND_SURVEY.md)
-- **Empirical Telemetry Dataset (139 logged events across 77+ repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
+- **Empirical Telemetry Dataset (170+ logged events across 90+ repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
 
 ---
 
@@ -21,12 +21,12 @@ Single-model "dump a file into an LLM and find bugs" scripts fail in Tier-0 open
 ## End-to-End Architecture (Stages 0 → 6)
 
 ```text
-Stage 0: `deepbug policy-gate` (v2.2.0)
+Stage 0: `deepbug policy-gate` (v2.3.0)
          Windows 1-line git symlink resolver + Markdown emphasis/link normalization (`*`, `` ` ``, `[`, `]`)
-         + 1-hop relative `.md`/`.mdx` policy link crawler (`canon_root`-bounded)
-         + `CONTRIBUTING.rst` + org-wide policy redirect hint (`check_org_wide_policy_repo`)
-         + sparse-checkout remote `docs/CONTRIBUTING.md` fallback (`gh api` in `hunt`)
-         + anti-honeypot / vouch / auto-close / GPG signing / `pr_template_headings` / `test_hints` extractor
+         + 1-hop relative & root-relative `.md`/`.mdx` policy link crawler (`canon_root`-bounded)
+         + org-level `<owner>/.github` community health policy scan (`CONTRIBUTING.md`, `AI_POLICY.md`, `AGENTS.md`) via canonical slug
+         + sparse-checkout remote `docs/CONTRIBUTING.md` fallback (`gh api` in `hunt` and `policy-gate --slug`)
+         + anti-honeypot / vouch / auto-close / human-opened / GPG signing / `pr_template_headings` / `test_hints` extractor
          -> HARD_BLOCKED / HUMAN_DESC_ONLY aborts before spending a single token
    │
 Stage 1: `deepbug slice` (O(1) inverted callsite index + concrete `impl` body prioritization)
@@ -87,7 +87,7 @@ Subcommands:
 
 | Command | Purpose |
 |---|---|
-| `deepbug policy-gate <repo_dir> [...]` | Audit `CONTRIBUTING.md`, `AI_POLICY.md`, `AGENTS.md`, `CLAUDE.md`, PR templates (resolves Windows 1-line git symlinks). |
+| `deepbug policy-gate <repo_dir> [...] [--slug <owner/repo>]` | Audit local `CONTRIBUTING.md`, `AI_POLICY.md`, `AGENTS.md`, `CLAUDE.md`, PR templates (resolves Windows 1-line git symlinks) plus optional `--slug` canonical org-level `<owner>/.github` policy check. |
 | `deepbug slice <repo_dir> --slug <owner/repo> --out <tasks.jsonl> [--max-shards N]` | Build O(1) callsite & symbol index, emit enriched neuro-symbolic JSONL swarm shards. |
 | `deepbug variant <repo_dir> --needle <str> [--peer-dir <subpath>] [--safeguard <str>]` | Window-scoped (`-5..+20` lines) sibling bug & safeguard consistency scanner. |
 | `deepbug falsify-packet <repo_dir> --file <rel> --line <N> --symbol <sym> --claim <txt> [--keep-comments]` | Generate 8-Gate adversarial verification packet (Alibi D4 comment-stripped by default + caller enumeration + shallow-clone `G7` warning). |
@@ -128,17 +128,22 @@ Every false-positive class below was caught live on Tier-0 repos and turned into
 | Wave 10–17 (`20 Tier-0 Repos`, ★736k+) | `deepbug hunt` (`GLM-5.4 max 16k` × `DeepSeek 1214 high 8k`) | **1,182** | **1,182/1,182 (100.0%)** | `37–60s` | **0 FP on `zoxide`/`tokio`** | **20-for-20 streak · 14/14 open PRs zero-shot rediscovered · 28+ verified zero-days · 21 Tier-0 PRs shipped** |
 | Wave 18–21 Multi-Lang (`7 Tier-0 Repos`, ★345k+: `vector`, `bat`, `tokio`, `hono`, `fastapi`, `prometheus`, `vite`) | `deepbug v2.0.0` (Rust + TS + Python + Go) | **640** | **640/640 (100.0%)** | `30–116s` | **100% precision on `fastapi`/`vite`; 0 FP on `tokio`** | **27 healthy runs (`1,822/1,822`) · 16 total zero-shot PR rediscoveries (`prometheus#21050`, `vite#24449`) · 5 more Tier-0 PRs (`qdrant#12453`, `helix#16619`, `deno#37472`, `bat#4391`, `ast-grep#3257`) · 3 verified Go zero-days** |
 | Wave 23–30 Multi-Lang (`31 Tier-0 Repos`: `tokenizers`, `tantivy`, `aichat`, `ouch`, `shiki`, `typer`, `starlette`, `sqlmodel`, `date-fns`, `h3`, `just`, `serde`, `tokio`, `valibot`, `zod`, `httpx`, `fastmcp`, `msgspec`, `uvicorn`, `immer`, `rayon`, `aiohttp`, `effect`, `marked`, `loguru`, `tree-sitter`, `image`, `cargo-deny`, `click`, `fastapi`, `bat`) | `deepbug v2.1.0 -> v2.2.0` (Rust + TS + Python) | **2,404** | **2,404/2,404 (100.0%)** | `11–66s` | **0 FP on `tokio`/`effect`/`loguru`; 0 policy violations** | **58 consecutive 100%-OK runs (`4,226/4,226` shards, 0.00% failure!) · 34 total zero-shot PR rediscoveries (`cargo-deny` ×5, `valibot#1858`, `h3#1759`, `fastapi#16385`, `sqlmodel#2090`, `date-fns#4750`) · +5 Tier-0 PRs (`tokenizers#2951`, `aichat#1573`, `aichat#1574`, `tantivy#3404`, `shiki#1416`)** |
+| Wave 31–35 Multi-Lang (`16 Tier-0 Repos`: `urllib3`, `ofetch`, `tracing`, `httpx`, `uvicorn`, `fastify`, `typebox`, `ufo`, `serde_json`, `tower`, `express`, `ky`, `http`, `rayon`, `axios`, `koa`) | `deepbug v2.2.0 -> v2.3.0` (Rust + TS/JS + Python) | **1,032** | **1,032/1,032 (100.0%)** | `26–60s` | **0 FP on `typebox`/`serde_json`/`koa`; 100% precision on `ofetch`/`ufo`/`tower`** | **74 consecutive 100%-OK runs (`5,258/5,258` shards, 0.00% failure!) · 52 total zero-shot PR rediscoveries (`ofetch` 3/3, `ufo` 3/3, `tower` 2/2, `urllib3` ×3, `express#7637`) · +6 Tier-0 PRs (`ouch#1188`, `tantivy#3405`, `urllib3#5547`, `aichat#1575`, `tracing#3751`, `http#911`)** |
 | Stage 3 Falsifier | Vertex `gemini-3-flash-preview` (6-Gate) | 9 HTTP 200 | **9/9 (100%)** | `~2–6s` | — | **100% accuracy (5/5 TP, 3/3 FP killed, 1/1 patched)** at ~$0.01/finding |
 
 ---
 
-## Tier-0 Flagship PRs Produced with `deepbug` (31 PRs, All Gated by Neon XHigh `P0=0, P1=0`)
+## Tier-0 Flagship PRs Produced with `deepbug` (37 PRs, All Gated by Neon XHigh `P0=0, P1=0`)
 
 - **MERGED**: [`nushell/nushell#20381`](https://github.com/nushell/nushell/pull/20381) (★41.5k): `nu-explore/explore_config` UTF-8 char count fix — live-PTY verified & **merged into `main`** by core maintainer `fdncred` (15/15 CI green).
+- [`urllib3/urllib3#5547`](https://github.com/urllib3/urllib3/pull/5547) (★42.0k): HTTP/2 `inject_into_urllib3`/`extract_from_urllib3` idempotency & `None` state corruption fix (**36/36 executed CI jobs PASS**, 100% branch cov, `mypy` 0, `black` 0, Neon XHigh `0`).
+- [`tokio-rs/tracing#3751`](https://github.com/tokio-rs/tracing/pull/3751) (★21.0k): `tracing-mock` `MockSubscriber` 3-mutex (`expected` -> `spans` -> `current`) ABBA deadlock fix (Fail-First `<1ms` deadlock -> 137/137 PASS, Neon XHigh `0`).
+- [`hyperium/http#911`](https://github.com/hyperium/http/pull/911): `src/uri/scheme.rs` rejecting non-RFC-3986 `b'~'` in `SCHEME_CHARS` (Fail-First -> 150 unit + integration + 229 doctests PASS, Neon XHigh `0`).
+- [`quickwit-oss/tantivy#3404`](https://github.com/quickwit-oss/tantivy/pull/3404) & [`#3405`](https://github.com/quickwit-oss/tantivy/pull/3405) (★16.7k): `top_hits` `from > hits.len()` `Vec::drain` panic + JSON numerical fastfield range-query out-of-range/fractional/`NaN`/f64-rounding boundaries (**both Codex Bot `has_any_findings=false`**, Neon XHigh v3 `0`).
+- [`ouch-org/ouch#1188`](https://github.com/ouch-org/ouch/pull/1188) (★4.0k): `rar_volumes` UTF-8 char-boundary panic fix (**17/17 executed CI jobs PASS**, 53/53 PASS, Neon XHigh `P0=0, P1=0`).
 - [`huggingface/tokenizers#2951`](https://github.com/huggingface/tokenizers/pull/2951) (★11.5k): `Sequence::is_deepseek` rejecting trailing non-None children (`tk-encode` 230/230 + `fancy-regex`, clippy 0, Neon XHigh `0`).
-- [`quickwit-oss/tantivy#3404`](https://github.com/quickwit-oss/tantivy/pull/3404) (★16.7k): `top_hits` aggregation clamping `from` to `hits.len()` preventing `Vec::drain` panic (8/8 PASS, Neon XHigh `0`).
-- [`shikijs/shiki#1416`](https://github.com/shikijs/shiki/pull/1416) (★14.0k): `GrammarState.getScopes()` guarding nullish `stack` before `stack.parent` dereference (Vitest + ESLint 0, Neon XHigh `0`).
-- [`sigoden/aichat#1573`](https://github.com/sigoden/aichat/pull/1573) & [`#1574`](https://github.com/sigoden/aichat/pull/1574) (★10.7k): REPL `split_args_text` UTF-8 byte offsets + Claude & Bedrock streaming tool-call state reset after emit (variant-amplified across both clients; 23/23 PASS, Neon XHigh `0`).
+- [`shikijs/shiki#1416`](https://github.com/shikijs/shiki/pull/1416) (★14.0k): `GrammarState.getScopes()` guarding nullish `stack` before `stack.parent` dereference (**10/10 CI ALL GREEN**, Vitest + ESLint 0, Neon XHigh `0`).
+- [`sigoden/aichat#1573`](https://github.com/sigoden/aichat/pull/1573), [`#1574`](https://github.com/sigoden/aichat/pull/1574) & [`#1575`](https://github.com/sigoden/aichat/pull/1575) (★10.7k): REPL `split_args_text` UTF-8 byte offsets + Claude & Bedrock streaming tool-call state reset + OpenAI/Azure OpenAI `api_base` trailing-slash normalization (variant-amplified; 23/23 PASS, Neon XHigh `0`).
 - [`denoland/deno#37471`](https://github.com/denoland/deno/pull/37471) & [`#37472`](https://github.com/denoland/deno/pull/37472) (★109.1k): `yarn_lockfile_import.rs` `npm:` alias target package name resolution + `node_resolver` `legacy_main_resolve` types fallback `package_root` containment check (Neon P2 nested `sub/package.json` `"main": ".."` preserved; AI disclosure included).
 - [`sharkdp/bat#4391`](https://github.com/sharkdp/bat/pull/4391) (★55.0k): `src/printer.rs:906` `cursor_max.saturating_sub(deco.width + 1)` preventing debug panic & release `usize::MAX` wraparound OOM with `--highlight-line` (**25/25 CI ALL GREEN**, Neon XHigh `0`).
 - [`helix-editor/helix#16617`](https://github.com/helix-editor/helix/pull/16617) & [`#16619`](https://github.com/helix-editor/helix/pull/16619) (★47.5k): `ClipboardProvider::Custom::get_contents` `yank_primary` fix + `surround.rs:75` `Range::point(0)` underflow panic & pre-cursor pair fix (Neon P2 caught; compiled `rust.dll` grammar for Fail-First proof).

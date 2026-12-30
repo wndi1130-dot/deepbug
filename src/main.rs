@@ -11,7 +11,7 @@ fn print_usage() {
     eprintln!(
         "deepbug {} — Multi-Language Neuro-Symbolic OSS Bug Hunter\n\
          USAGE:\n\
-         \x20 deepbug policy-gate <repo_dir> [<repo_dir2> ...]\n\
+         \x20 deepbug policy-gate <repo_dir> [<repo_dir2> ...] [--slug <owner/repo>]\n\
          \x20 deepbug slice <repo_dir> --slug <owner/repo> --out <tasks.jsonl> [--max-shards N]\n\
          \x20 deepbug variant <repo_dir> --needle <str> [--peer-dir <subpath>] [--safeguard <str>]\n\
          \x20 deepbug falsify-packet <repo_dir> --file <rel_path> --line <N> --symbol <name> --claim <text> [--keep-comments]\n\
@@ -46,8 +46,52 @@ fn main() -> ExitCode {
                 print_usage();
                 return ExitCode::from(2);
             }
-            for dir in &args[2..] {
-                let rep = policy::audit_repo(&PathBuf::from(dir));
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            let mut slug: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--slug" if i + 1 < args.len() => {
+                        slug = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        eprintln!("unknown flag: {other}");
+                        return ExitCode::from(2);
+                    }
+                    dir => {
+                        dirs.push(PathBuf::from(dir));
+                        i += 1;
+                    }
+                }
+            }
+            if dirs.is_empty() {
+                print_usage();
+                return ExitCode::from(2);
+            }
+            if slug.is_some() && dirs.len() > 1 {
+                eprintln!("error: --slug can only be used with a single <repo_dir>");
+                return ExitCode::from(2);
+            }
+            for dir in &dirs {
+                let mut rep = policy::audit_repo(dir);
+                if let Some(ref s) = slug
+                    && !matches!(
+                        rep.eligibility,
+                        policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+                    )
+                {
+                    let effective_slug = hunt::resolve_canonical_slug(s);
+                    if rep.is_sparse_checkout {
+                        hunt::fetch_remote_policy_docs(&effective_slug, &mut rep);
+                    }
+                    if !matches!(
+                        rep.eligibility,
+                        policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+                    ) {
+                        hunt::fetch_org_policy_docs(&effective_slug, &mut rep);
+                    }
+                }
                 println!("{}", policy::report_to_json(&rep));
             }
             ExitCode::SUCCESS
