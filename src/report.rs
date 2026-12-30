@@ -157,7 +157,7 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
                    <span class=\"badge badge-neutral\">votes: {} · conf: {}</span></div>\
                  </div>\
                  <p class=\"summary\">{}</p>\
-                 <p class=\"reason\"><strong>8-Gate Alibi D4 Falsifier:</strong> {} (callers: {}, {}ms)</p>\
+                 <p class=\"reason\"><strong>8-Gate Alibi D4 Falsifier:</strong> {} (callers: {}, formal: {}, P(bug)={:.2}, H={:.2}b, EVOI={}, {}ms)</p>\
                  {variant_html}\
                  <div class=\"actions\">\
                    <button type=\"button\" class=\"copy-btn\" data-copy=\"{}\">Copy as Issue / PR Comment</button>\
@@ -173,6 +173,10 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
                 html_escape(&e.summary),
                 html_escape(&e.reason),
                 e.caller_count,
+                html_escape(&e.formal_status),
+                e.posterior_prob,
+                e.epistemic_entropy_bits,
+                html_escape(&e.evoi_action),
                 e.latency_ms,
                 html_escape(&copy_md),
             ));

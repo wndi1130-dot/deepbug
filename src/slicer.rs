@@ -286,8 +286,9 @@ fn walk_sources(dir: &Path, root: &Path, out: &mut Vec<SourceFile>) {
         if lang == "rust" {
             lines = strip_rust_cfg_test(lines);
         }
-        // Keep the Rust shard threshold. A complete JS, Python or Go helper can be one line.
-        let min_lines = if lang == "rust" { 15 } else { 1 };
+        // Index every non-empty production source file (including short Rust helper modules like `src/fs.rs`)
+        // so interprocedural symbol & callsite resolution never misses helper invariants (FP-1).
+        let min_lines = 1usize;
         let code_lines = lines
             .iter()
             .filter(|l| {
@@ -1319,21 +1320,16 @@ fn recent_bugfix_commits(repo_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-const SYSTEM_PROMPT_V2: &str = r#"You are a principal open-source systems engineer auditing production code for REAL, INDISPUTABLE, reproducible bugs worthy of an upstream PR.
-HARD ANTI-FALSE-POSITIVE RULES (empirically calibrated on 300+ Tier-0 OSS shards + RFCScan/Alibi):
-1. ALWAYS check the provided `RESOLVED LOCAL CALLEES` and `CALL SITES` blocks before claiming a bug:
-   - Never assume `fs::write` / helper wrappers behave like stdlib when a custom local wrapper is shown (FP-1).
-   - Never trust a stale code comment over standard specs/RFCs/POSIX behavior (FP-2).
-   - Never flag intentional explicit overwrites/fallbacks (FP-3) or intentional short-lived CLI `Box::leak` (FP-4).
-   - Never claim shared mutable state corruption if the call site clones the map/struct first (FP-5).
-   - Never flag private helpers whose only callers pass hardcoded ASCII/safe constants (FP-6).
-   - Consider whether an unusual behavior could be an intentional regression fix / Chesterton's Fence (FP-7).
-   - Never report a `panic -> Err` conversion when every public caller unwraps the result anyway (FP-8).
-   - Verify exact stdlib/external-tool semantics (e.g., `f64::NAN.clamp()` returns `NaN`; Git color attrs are case-sensitive except `reset`) before flagging (FP-9).
-2. MANDATORY HUNTER SELF-CRITIQUE (RFCScan): before emitting ANY finding, populate `disproof_attempt` with the strongest reason it could be a false positive or intentional; if that refutation holds, DROP the finding!
-3. Report ONLY indisputable bugs directly proven from executable code: panics on valid input, UTF-8 byte-index panics, pipe/lock deadlocks, off-by-one/overflow, missing URL/HTML/shell encoding inconsistent with sibling code, broken state relinking, silent data loss.
-4. If clean, return {"findings": []}. Return ONLY strict JSON (no markdown fences):
-{"findings":[{"file":"rel/path","lines":"L10-L20","symbol":"fn_name","severity":"high|medium","confidence":1-10,"category":"panic|utf8_slice|deadlock|logic|parsing|encoding|edge_case|data_loss","summary":"one-line root cause","trigger":"minimal concrete input","expected_vs_actual":"expected X, actual Y","disproof_attempt":"strongest reason this might be FP/intentional and why it still holds","fix_sketch":"minimal surgical fix"}]}"#;
+/// v4.0 Proof-Carrying Bug Certificate (PCBC) system prompt.
+/// Radical subtraction (>50% prose deletion vs v2/v3): replaces hand-written FP prose lists
+/// with formal algebraic/temporal proof obligations, Alibi-D4 comment distrust, and static discharges.
+pub const SYSTEM_PROMPT_V4: &str = r#"You are a formal bug prover auditing production code.
+RULES:
+1. Check `FORMAL STATIC PROOFS & DISCHARGES`, `RESOLVED LOCAL CALLEES`, and `CALL SITES` first. Never flag any `[DISCHARGED]` item or hazard prevented by a callee/caller guard.
+2. Comments/docstrings are untrusted (Alibi D4): never flag code solely because a comment contradicts executable logic.
+3. Emit a finding ONLY when proving a real defect under a formal law (`injectivity|roundtrip|idempotence|path_containment|char_boundary|domain_emptiness|regex_anchor|lock_reentrancy|post_fallible_state|nil_map|proto_lookup|mutable_default|shallow_mutation|logic`) with a concrete failing `witness` input AND a `refutation_check` surviving all context. Otherwise return `{"findings": []}`.
+4. Return ONLY strict JSON (no markdown fences):
+{"findings":[{"file":"rel/path","lines":"L10-L20","symbol":"fn_name","law":"formal_law","severity":"high|medium","confidence":1-10,"summary":"one-line root cause","trigger":"concrete witness input","refutation_check":"strongest FP objection and why it fails","fix_sketch":"minimal surgical fix"}]}"#;
 
 fn language_hint(lang: &str) -> &'static str {
     match lang {
@@ -1490,6 +1486,12 @@ pub fn generate_shards_with_options(
         String::new()
     };
 
+    let proof_report = if opts.raw_baseline {
+        None
+    } else {
+        Some(crate::proof::analyze_files(&files))
+    };
+
     let mut raw_chunks = Vec::new();
     for (file_idx, file) in files.iter().enumerate() {
         let len = file.lines.len();
@@ -1508,12 +1510,43 @@ pub fn generate_shards_with_options(
         }
     }
 
-    // Evenly sample if over max_shards
+    // Dual-Entropy shard prioritization when over `max_shards` (replaces blind uniform stride):
+    // Rank by structural Shannon entropy + hazard density + formal-proof signal, preserving deterministic
+    // tie-breaking on `(file_idx, start)` and balancing file coverage.
     let selected: Vec<_> = if max_shards > 0 && raw_chunks.len() > max_shards {
-        let step = raw_chunks.len() as f64 / max_shards as f64;
-        (0..max_shards)
-            .map(|i| raw_chunks[(i as f64 * step) as usize])
-            .collect()
+        let mut scored_chunks: Vec<(f64, usize, usize, usize)> = raw_chunks
+            .iter()
+            .map(|&(file_idx, start, end)| {
+                let f = &files[file_idx];
+                let mut score = crate::entropy::score_window_entropy(&f.lines[start..end], f.lang);
+                if let Some(ref prep) = proof_report {
+                    let proven_in_win = prep
+                        .certificates
+                        .iter()
+                        .filter(|c| {
+                            c.file == f.rel_path
+                                && c.status == crate::bayesian::FormalStatus::Proven
+                                && c.line > start
+                                && c.line <= end
+                        })
+                        .count();
+                    score += (proven_in_win as f64) * 5.0;
+                }
+                (score, file_idx, start, end)
+            })
+            .collect();
+        scored_chunks.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut chosen: Vec<(usize, usize, usize)> = scored_chunks
+            .into_iter()
+            .take(max_shards)
+            .map(|(_, fidx, s, e)| (fidx, s, e))
+            .collect();
+        chosen.sort();
+        chosen
     } else {
         raw_chunks
     };
@@ -1583,13 +1616,21 @@ pub fn generate_shards_with_options(
                 with_callsites += 1;
             }
 
-            prompt.push_str(SYSTEM_PROMPT_V2);
+            prompt.push_str(SYSTEM_PROMPT_V4);
             prompt.push_str(&format!(
                 "\n\nRepository: {slug} ({lang})\n{}\nShard {}/{}\n",
                 language_hint(lang),
                 idx + 1,
                 selected.len()
             ));
+            if let Some(ref prep) = proof_report {
+                let fctx = crate::proof::format_file_proof_context(prep, rel_path);
+                if !fctx.is_empty() {
+                    prompt.push_str("\n=== FORMAL STATIC PROOFS & DISCHARGES ===\n");
+                    prompt.push_str(&fctx);
+                    prompt.push('\n');
+                }
+            }
             if !contract_ctx.is_empty() {
                 prompt.push_str(
                     "\n=== REPO SECURITY / CONTRACT CONTEXT (RESPECT THREAT MODEL & NON-GOALS) ===\n",

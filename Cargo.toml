@@ -1,8 +1,8 @@
 [package]
 name = "deepbug"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2024"
-description = "Zero-unsafe, zero-dependency autonomous neuro-symbolic OSS bug hunter for open-weight models (Ollama/vLLM/DeepSeek/GLM/Qwen/OpenRouter) with immutable F->P verification, 8-Gate falsifier, SARIF 2.1.0, and HTML evidence reports"
+description = "Zero-unsafe, zero-dependency neuro-symbolic OSS bug hunter with pure-Rust formal proof certificates (PCBC/RME), finite-state temporal automata, dual-entropy hotspot ranking, and correlated Bayesian EVOI calibration"
 repository = "https://github.com/wndi1130-dot/deepbug"
 readme = "README.md"
 keywords = ["bug-hunting", "static-analysis", "sarif", "open-weight", "verification"]

@@ -18,7 +18,11 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::autopilot::DecisionTrail;
+use crate::bayesian::{
+    self, CorrelationMatrix, DetectorSignal, EvoiAction, EvoiPolicy, FormalStatus,
+};
 use crate::hunt::{self, ConsensusCandidate};
+use crate::proof;
 use crate::provider::{self, ProviderConfig};
 use crate::{json, pipeline, variant};
 
@@ -54,6 +58,10 @@ pub struct FalsifyEntry {
     pub reason: String,
     pub caller_count: usize,
     pub variant_note: String,
+    pub formal_status: String,
+    pub posterior_prob: f64,
+    pub epistemic_entropy_bits: f64,
+    pub evoi_action: String,
     pub latency_ms: u64,
 }
 
@@ -259,6 +267,9 @@ pub fn falsify_candidates(
     };
 
     let trail = opts.trail_path.as_deref().map(DecisionTrail::new);
+    let proof_report = proof::analyze_repo(&opts.repo_dir);
+    let corr_matrix = CorrelationMatrix::empirical_default();
+    let evoi_policy = EvoiPolicy::default();
     let mut entries = Vec::new();
     let mut confirmed = 0usize;
     let mut killed_fp = 0usize;
@@ -298,6 +309,75 @@ pub fn falsify_candidates(
                 reason: err,
                 caller_count: 0,
                 variant_note: String::new(),
+                formal_status: FormalStatus::Discharged.as_str().into(),
+                posterior_prob: 0.0,
+                epistemic_entropy_bits: 0.0,
+                evoi_action: EvoiAction::AutoPruneFp.as_str().into(),
+                latency_ms: lat,
+            });
+            continue;
+        }
+
+        // Formal Proof + Correlated Bayesian EVOI calibration
+        let fstatus = proof::lookup_formal_status(&proof_report, &c.file, line);
+        let mut synth_signals = Vec::new();
+        for v_idx in 0..c.votes.clamp(1, 3) {
+            let label = match v_idx {
+                0 => "glm-5.4",
+                1 => "deepseek",
+                _ => "vertex-gemini",
+            };
+            synth_signals.push(DetectorSignal::with_confidence(
+                bayesian::default_profile_for_label(label),
+                true,
+                c.max_conf,
+            ));
+        }
+        let cal = bayesian::calibrate_posterior(&synth_signals, fstatus, &corr_matrix, evoi_policy);
+
+        // Deterministic Gate G-PROOF-DISCHARGE: mathematical negative-control proof kills FP at 0 tokens
+        if fstatus == FormalStatus::Discharged && c.votes < 2 {
+            let discharge_msg = proof_report
+                .certificates
+                .iter()
+                .find(|cert| {
+                    cert.file == c.file
+                        && cert.status == FormalStatus::Discharged
+                        && (cert.line.abs_diff(line) <= 15 || line <= 1)
+                })
+                .map(|cert| format!("{} ({})", cert.summary, cert.discharge_reason))
+                .unwrap_or_else(|| "mathematically discharged by formal static verifier".into());
+            killed_fp += 1;
+            *kills_by_gate.entry("G-PROOF-DISCHARGE".into()).or_insert(0) += 1;
+            let lat = started.elapsed().as_millis() as u64;
+            if let Some(ref t) = trail {
+                let _ = t.append(
+                    "stage3_falsify",
+                    "KILLED_FP",
+                    &discharge_msg,
+                    &format!("{}:L{line} ({symbol})", c.file),
+                    "G-PROOF-DISCHARGE",
+                    lat,
+                );
+            }
+            entries.push(FalsifyEntry {
+                file: c.file.clone(),
+                line,
+                symbol,
+                votes: c.votes,
+                max_conf: c.max_conf,
+                shard: c.shard.clone(),
+                summary: c.summary.clone(),
+                verdict: FalsifyVerdict::KilledFp,
+                failed_gate: "G-PROOF-DISCHARGE".into(),
+                confidence: 10,
+                reason: discharge_msg,
+                caller_count: 0,
+                variant_note: String::new(),
+                formal_status: fstatus.as_str().into(),
+                posterior_prob: cal.posterior_prob,
+                epistemic_entropy_bits: cal.epistemic_entropy_bits,
+                evoi_action: cal.action.as_str().into(),
                 latency_ms: lat,
             });
             continue;
@@ -341,14 +421,36 @@ pub fn falsify_candidates(
         };
 
         let (verdict, failed_gate, confidence, reason) = match &opts.backend {
-            FalsifyBackend::DeterministicOnly => (
-                FalsifyVerdict::NeedsManualReview,
-                "NONE".into(),
-                c.max_conf,
-                format!(
-                    "G0 passed (file verified, {caller_count} repo callers found; LLM falsifier skipped in deterministic-only mode)"
+            FalsifyBackend::DeterministicOnly => match fstatus {
+                FormalStatus::Proven => {
+                    let msg = proof_report
+                        .certificates
+                        .iter()
+                        .find(|cert| {
+                            cert.file == c.file
+                                && cert.status == FormalStatus::Proven
+                                && (cert.line.abs_diff(line) <= 15 || line <= 1)
+                        })
+                        .map(|cert| format!("{} | {}", cert.summary, cert.rme_verification))
+                        .unwrap_or_else(|| "proven by pure-Rust RME / typestate verifier".into());
+                    (FalsifyVerdict::ConfirmedBug, "NONE".into(), 10, msg)
+                }
+                FormalStatus::Discharged => (
+                    FalsifyVerdict::KilledFp,
+                    "G-PROOF-DISCHARGE".into(),
+                    10,
+                    "mathematically discharged by pure-Rust negative-control verifier".into(),
                 ),
-            ),
+                FormalStatus::Neutral => (
+                    FalsifyVerdict::NeedsManualReview,
+                    "NONE".into(),
+                    c.max_conf,
+                    format!(
+                        "G0 passed (file verified, {caller_count} repo callers found, posterior={:.3}, H={:.3} bits; LLM falsifier skipped in deterministic-only mode)",
+                        cal.posterior_prob, cal.epistemic_entropy_bits
+                    ),
+                ),
+            },
             FalsifyBackend::OpenAi(cfg) => match provider::chat_complete(cfg, &prompt, idx) {
                 Ok(out) => parse_llm_falsify_verdict(&out.repaired_text),
                 Err(e) => (
@@ -401,6 +503,10 @@ pub fn falsify_candidates(
             reason,
             caller_count,
             variant_note,
+            formal_status: fstatus.as_str().into(),
+            posterior_prob: cal.posterior_prob,
+            epistemic_entropy_bits: cal.epistemic_entropy_bits,
+            evoi_action: cal.action.as_str().into(),
             latency_ms: lat,
         });
     }
@@ -448,7 +554,7 @@ pub fn report_to_json(rep: &FalsifyReport) -> String {
         .iter()
         .map(|e| {
             format!(
-                "{{\"file\":{},\"line\":{},\"symbol\":{},\"votes\":{},\"max_conf\":{},\"shard\":{},\"verdict\":{},\"failed_gate\":{},\"confidence\":{},\"caller_count\":{},\"latency_ms\":{},\"variant_note\":{},\"reason\":{},\"summary\":{}}}",
+                "{{\"file\":{},\"line\":{},\"symbol\":{},\"votes\":{},\"max_conf\":{},\"shard\":{},\"verdict\":{},\"failed_gate\":{},\"confidence\":{},\"caller_count\":{},\"formal_status\":{},\"posterior_prob\":{:.4},\"epistemic_entropy_bits\":{:.4},\"evoi_action\":{},\"latency_ms\":{},\"variant_note\":{},\"reason\":{},\"summary\":{}}}",
                 json::escape_str(&e.file),
                 e.line,
                 json::escape_str(&e.symbol),
@@ -459,6 +565,10 @@ pub fn report_to_json(rep: &FalsifyReport) -> String {
                 json::escape_str(&e.failed_gate),
                 e.confidence,
                 e.caller_count,
+                json::escape_str(&e.formal_status),
+                e.posterior_prob,
+                e.epistemic_entropy_bits,
+                json::escape_str(&e.evoi_action),
                 e.latency_ms,
                 json::escape_str(&e.variant_note),
                 json::escape_str(&e.reason),

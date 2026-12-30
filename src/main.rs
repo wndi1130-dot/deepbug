@@ -2,9 +2,12 @@
 //! `deepbug` v3.0 — Zero-unsafe, zero-dependency autonomous neuro-symbolic OSS bug hunter.
 
 use deepbug::autopilot;
+use deepbug::bayesian::{self, CorrelationMatrix, DetectorSignal, EvoiPolicy, FormalStatus};
 use deepbug::bench::{self, AblateBackend, AblateConfig, BenchFormat};
+use deepbug::entropy;
 use deepbug::falsify::{self, FalsifyBackend, FalsifyOptions};
 use deepbug::hunt::{self, HuntBackend, HuntConfig};
+use deepbug::proof;
 use deepbug::provider::{self, ProviderConfig};
 use deepbug::slicer::{self, SliceOptions};
 use deepbug::{json, pipeline, policy, variant};
@@ -32,6 +35,9 @@ fn print_usage() {
         "deepbug {} — Autonomous Neuro-Symbolic Open-Weight OSS Bug Hunter\n\
          USAGE:\n\
          \x20 deepbug doctor [<repo_dir>]\n\
+         \x20 deepbug prove <repo_dir> [--json]\n\
+         \x20 deepbug entropy <repo_dir> [--top N] [--json]\n\
+         \x20 deepbug calibrate --signals <lane:0|1[:conf],...> [--formal proven|discharged|neutral]\n\
          \x20 deepbug policy-gate <repo_dir> [<repo_dir2> ...] [--slug <owner/repo>]\n\
          \x20 deepbug slice <repo_dir> --slug <owner/repo> --out <tasks.jsonl> [--max-shards N] [--raw] [--no-contracts]\n\
          \x20 deepbug hunt <repo_dir> --slug <owner/repo> --out-dir <dir> [OPTIONS]\n\
@@ -78,6 +84,129 @@ fn main() -> ExitCode {
         "doctor" => {
             let repo = args.get(2).map(PathBuf::from);
             println!("{}", autopilot::run_doctor(repo.as_deref()));
+            ExitCode::SUCCESS
+        }
+        "prove" => {
+            if args.len() < 3 {
+                print_usage();
+                return ExitCode::from(2);
+            }
+            let repo_dir = PathBuf::from(&args[2]);
+            let mut as_json = false;
+            for flag in args.iter().skip(3) {
+                match flag.as_str() {
+                    "--json" => as_json = true,
+                    other => {
+                        eprintln!("unknown flag: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let rep = proof::analyze_repo(&repo_dir);
+            if as_json {
+                println!("{}", proof::report_to_json(&rep));
+            } else {
+                println!("{}", proof::report_to_markdown(&rep));
+            }
+            ExitCode::SUCCESS
+        }
+        "entropy" => {
+            if args.len() < 3 {
+                print_usage();
+                return ExitCode::from(2);
+            }
+            let repo_dir = PathBuf::from(&args[2]);
+            let mut top_n: usize = 20;
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--top" if i + 1 < args.len() => {
+                        top_n = args[i + 1].parse().unwrap_or(20);
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown flag: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let rep = entropy::analyze_repo(&repo_dir);
+            if as_json {
+                println!("{}", entropy::report_to_json(&rep, top_n));
+            } else {
+                println!("{}", entropy::report_to_markdown(&rep, top_n));
+            }
+            ExitCode::SUCCESS
+        }
+        "calibrate" => {
+            let mut signals_raw = String::new();
+            let mut formal = FormalStatus::Neutral;
+            let mut has_comments = false;
+            let mut alibi_stripped: Option<bool> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--signals" if i + 1 < args.len() => {
+                        signals_raw = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--formal" if i + 1 < args.len() => {
+                        formal = match args[i + 1].to_ascii_lowercase().as_str() {
+                            "proven" => FormalStatus::Proven,
+                            "discharged" => FormalStatus::Discharged,
+                            _ => FormalStatus::Neutral,
+                        };
+                        i += 2;
+                    }
+                    "--comments" => {
+                        has_comments = true;
+                        i += 1;
+                    }
+                    "--alibi-stripped" if i + 1 < args.len() => {
+                        alibi_stripped = match args[i + 1].to_ascii_lowercase().as_str() {
+                            "1" | "true" | "yes" | "bug" => Some(true),
+                            "0" | "false" | "no" | "clean" => Some(false),
+                            _ => None,
+                        };
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown flag: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let mut signals = Vec::new();
+            for item in signals_raw.split(',').filter(|s| !s.trim().is_empty()) {
+                let parts: Vec<&str> = item.trim().split(':').collect();
+                if parts.len() >= 2 {
+                    let lane = parts[0].trim();
+                    let flagged = matches!(parts[1].trim(), "1" | "true" | "yes" | "bug");
+                    let conf = parts
+                        .get(2)
+                        .and_then(|c| c.trim().parse::<u32>().ok())
+                        .unwrap_or(9);
+                    signals.push(DetectorSignal::with_confidence(
+                        bayesian::default_profile_for_label(lane),
+                        flagged,
+                        conf,
+                    ));
+                }
+            }
+            let res = bayesian::calibrate_with_confounder(
+                &signals,
+                formal,
+                &CorrelationMatrix::empirical_default(),
+                EvoiPolicy::default(),
+                has_comments,
+                alibi_stripped,
+            );
+            println!("{}", bayesian::calibration_to_json(&res));
             ExitCode::SUCCESS
         }
         "trail" => {
