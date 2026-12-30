@@ -104,21 +104,27 @@ fn extract_u32_field(obj: &str, key: &str) -> u32 {
     digits.parse().unwrap_or(0)
 }
 
-/// Extract individual `{...}` finding objects from a `ds-fast.exe swarm` result's `answer` field.
-fn parse_findings_from_answer(model: &str, shard_id: &str, answer: &str) -> Vec<ExtractedFinding> {
+/// Extract individual `{...}` finding objects from a swarm result's `answer` field.
+/// Returns `(findings, array_closed_cleanly)` so truncated outputs (`max_tokens` cutoffs)
+/// are never falsely credited as `empty_clean`.
+fn parse_findings_from_answer(
+    model: &str,
+    shard_id: &str,
+    answer: &str,
+) -> (Vec<ExtractedFinding>, bool) {
     let mut out = Vec::new();
-    let Some(arr_pos) = answer.find("\"findings\"") else {
-        return out;
+    let Some(val_slice) = json::find_key_value_slice(answer, "findings") else {
+        return (out, false);
     };
-    let after = &answer[arr_pos..];
-    let Some(lb) = after.find('[') else {
-        return out;
+    let Some(after_lb) = val_slice.strip_prefix('[') else {
+        return (out, false);
     };
-    let bytes = &after.as_bytes()[lb + 1..];
+    let bytes = after_lb.as_bytes();
     let mut depth = 0i32;
     let mut in_str = false;
     let mut esc = false;
     let mut obj_start: Option<usize> = None;
+    let mut closed_cleanly = false;
 
     for (i, &b) in bytes.iter().enumerate() {
         if esc {
@@ -144,46 +150,90 @@ fn parse_findings_from_answer(model: &str, shard_id: &str, answer: &str) -> Vec<
                 depth += 1;
             }
             b'}' => {
-                depth -= 1;
-                if depth == 0
-                    && let Some(st) = obj_start.take()
-                {
-                    let slice = &after[lb + 1 + st..=lb + 1 + i];
-                    let file = json::extract_str_field(slice, "file").unwrap_or_default();
-                    let symbol = json::extract_str_field(slice, "symbol").unwrap_or_default();
-                    let lines = json::extract_str_field(slice, "lines").unwrap_or_default();
-                    let summary = json::extract_str_field(slice, "summary").unwrap_or_default();
-                    let confidence = extract_u32_field(slice, "confidence");
-                    if !file.is_empty() || !summary.is_empty() {
-                        out.push(ExtractedFinding {
-                            model: model.to_string(),
-                            shard_id: shard_id.to_string(),
-                            file,
-                            symbol,
-                            lines,
-                            confidence,
-                            summary,
-                        });
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0
+                        && let Some(st) = obj_start.take()
+                    {
+                        let slice = &after_lb[st..=i];
+                        let file = json::extract_str_field(slice, "file").unwrap_or_default();
+                        let symbol = json::extract_str_field(slice, "symbol").unwrap_or_default();
+                        let lines = json::extract_str_field(slice, "lines").unwrap_or_default();
+                        let summary = json::extract_str_field(slice, "summary").unwrap_or_default();
+                        let confidence = extract_u32_field(slice, "confidence");
+                        if !file.is_empty() || !summary.is_empty() {
+                            out.push(ExtractedFinding {
+                                model: model.to_string(),
+                                shard_id: shard_id.to_string(),
+                                file,
+                                symbol,
+                                lines,
+                                confidence,
+                                summary,
+                            });
+                        }
                     }
                 }
             }
-            b']' if depth == 0 => break,
+            b']' if depth == 0 => {
+                closed_cleanly = true;
+                break;
+            }
             _ => {}
         }
     }
-    out
+    (out, closed_cleanly)
+}
+
+fn disambiguate_model_labels(paths: &[&Path]) -> Vec<String> {
+    let stems: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            p.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "model".to_string())
+        })
+        .collect();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in &stems {
+        *counts.entry(s.as_str()).or_insert(0) += 1;
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    paths
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let base = &stems[idx];
+            let mut candidate = if counts.get(base.as_str()).copied().unwrap_or(0) > 1 {
+                let parent = p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty());
+                match parent {
+                    Some(dir) => format!("{dir}/{base}"),
+                    None => format!("{base}#{idx}"),
+                }
+            } else {
+                base.clone()
+            };
+            if !seen.insert(candidate.clone()) {
+                candidate = format!("{candidate}#{idx}");
+                seen.insert(candidate.clone());
+            }
+            candidate
+        })
+        .collect()
 }
 
 pub fn summarize_consensus(paths: &[&Path]) -> Result<String, String> {
     let mut per_model_stats: Vec<String> = Vec::new();
     // Group by (shard_id, normalized_file) -> Vec<ExtractedFinding>
     let mut buckets: BTreeMap<(String, String), Vec<ExtractedFinding>> = BTreeMap::new();
+    let labels = disambiguate_model_labels(paths);
 
-    for path in paths {
-        let model_label = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "model".to_string());
+    for (path_idx, path) in paths.iter().enumerate() {
+        let model_label = labels[path_idx].clone();
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let mut total = 0usize;
@@ -204,12 +254,14 @@ pub fn summarize_consensus(paths: &[&Path]) -> Result<String, String> {
             }
             ok_rows += 1;
             let shard_id = json::extract_str_field(t, "id").unwrap_or_default();
-            let answer = json::extract_str_field(t, "result")
+            let raw_answer = json::extract_str_field(t, "result")
                 .or_else(|| json::extract_str_field(t, "answer"))
                 .unwrap_or_default();
-            let findings = parse_findings_from_answer(&model_label, &shard_id, &answer);
+            let answer = crate::provider::repair_open_weight_json(&raw_answer);
+            let (findings, closed_cleanly) =
+                parse_findings_from_answer(&model_label, &shard_id, &answer);
             if findings.is_empty() {
-                if answer.contains("\"findings\"") {
+                if closed_cleanly {
                     empty_clean += 1;
                 }
             } else {
@@ -326,12 +378,44 @@ mod tests {
             "{{\"id\":\"s-001\",\"status\":\"ok\",\"answer\":{}}}\n",
             json::escape_str(ans2)
         );
-        fs::write(&m1, row1).unwrap();
-        fs::write(&m2, row2).unwrap();
+        fs::write(&m1, &row1).unwrap();
+        fs::write(&m2, &row2).unwrap();
 
         let out = summarize_consensus(&[m1.as_path(), m2.as_path()]).unwrap();
         assert!(out.contains("\"multi_model_consensus\":1"));
         assert!(out.contains("\"votes\":2"));
+
+        // Same filename `results.jsonl` in distinct model directories must remain 2 distinct votes
+        fs::create_dir_all(dir.join("glm")).unwrap();
+        fs::create_dir_all(dir.join("ds")).unwrap();
+        let d1 = dir.join("glm/results.jsonl");
+        let d2 = dir.join("ds/results.jsonl");
+        fs::write(&d1, row1).unwrap();
+        fs::write(&d2, row2).unwrap();
+        let out_same = summarize_consensus(&[d1.as_path(), d2.as_path()]).unwrap();
+        assert!(out_same.contains("\"multi_model_consensus\":1"));
+        assert!(out_same.contains("\"votes\":2"));
+
+        // Truncated finding must NOT count as `empty_clean`, and `findings: null` must not read sibling arrays
+        let trunc = dir.join("trunc.jsonl");
+        let trunc_ans = r#"{"findings":[{"file":"src/auth.rs","summary":"bypass"#;
+        let null_ans = r#"{"findings":null,"checked":[{"file":"src/a.rs","summary":"ok"}]}"#;
+        let clean_ans = r#"{"findings":[]}"#;
+        fs::write(
+            &trunc,
+            format!(
+                "{{\"id\":\"s-1\",\"status\":\"ok\",\"answer\":{}}}\n\
+                 {{\"id\":\"s-2\",\"status\":\"ok\",\"answer\":{}}}\n\
+                 {{\"id\":\"s-3\",\"status\":\"ok\",\"answer\":{}}}\n",
+                json::escape_str(trunc_ans),
+                json::escape_str(null_ans),
+                json::escape_str(clean_ans),
+            ),
+        )
+        .unwrap();
+        let out_trunc = summarize_consensus(&[trunc.as_path()]).unwrap();
+        assert!(out_trunc.contains("\"empty_clean\":1"));
+        assert!(out_trunc.contains("\"findings\":0"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
