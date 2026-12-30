@@ -1,0 +1,166 @@
+# `deepbug` v2.1.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
+
+> **Zero-unsafe (`#![forbid(unsafe_code)]`), zero-external-dependency pure Rust `std` orchestrator** for governance-safe, execution-grounded bug hunting across **Rust, TypeScript/JavaScript, Python, and Go**.
+> Empirically hardened across **27 healthy end-to-end `deepbug hunt` runs (`1,822 / 1,822` shards = 100.0% completion, ★1.07M+ combined stars)** producing **26 Tier-0 flagship PRs** with **0 repository policy violations**.
+
+- **Benchmark Survey & FP Taxonomy**: [`docs/BENCHMARKS_AND_SURVEY.md`](docs/BENCHMARKS_AND_SURVEY.md)
+- **Empirical Telemetry Dataset (80 logged events across 47 repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
+
+---
+
+## Why `deepbug` Exists
+
+Single-model "dump a file into an LLM and find bugs" scripts fail in Tier-0 open-source repositories for three empirically measured reasons:
+
+1. **Governance Violation Risk (`arXiv:2609.07542`)**: ~14% of major repos explicitly ban autonomous/AI PRs (`typst`, `yazi`, `ruff`, `pydantic`, `clap`, `uv`, `mise`, `starship`, `alacritty`, `ripgrep`, `zellij`, `watchexec`), hide rules behind Windows 1-line git symlink stubs (`pydantic/CONTRIBUTING.md` -> `docs/contributing.md`), wrap bans in Markdown emphasis (`alacritty` `**must not**`), link policies via relative `.md` paths (`hyper` `./docs/AI_POLICY.md`), embed honeypot traps (`biome` `🤖🤖🤖`), or require GPG signing (`tauri`). `deepbug v1.4.0 policy-gate` defeats all of these deterministically before spending a single swarm token (**0 policy violations across 20+ Tier-0 repos**).
+2. **Correlated LLM False Positives (`arXiv:2605.29800`)**: Across 9 frontier models, pairwise FP correlation averages $\bar{\phi} = 0.391$ ($n_{\text{eff}} = 2.18$). Even unanimous multi-model verdicts suffer real FPs (`bat/src/error.rs:93` shallow-clone Chesterton's fence, `dust/src/display.rs:405` out-of-window same-file helper, `gitoxide/breadthfirst.rs` trait-vs-impl shadowing).
+3. **Missing Sibling Variants & Public-Issue Races**: Finding 1 real bug manually misses sibling bugs across parallel modules (e.g., 1 `gitlab.rs` URL-encoding bug → **4 remotes** in `git-cliff#1725`; 2 port-trim bugs → **5 sites** in `procs#1031`), while hunting public GitHub issues suffers upstream races (4 races observed in one day vs **0 races on `deepbug`-discovered zero-days**).
+
+---
+
+## End-to-End Architecture (Stages 0 → 6)
+
+```text
+Stage 0: `deepbug policy-gate` (v2.1.0)
+         Windows 1-line git symlink resolver + Markdown emphasis/link normalization (`*`, `` ` ``, `[`, `]`)
+         + 1-hop relative `.md` policy link crawler (`canon_root`-bounded)
+         + sparse-checkout remote `docs/CONTRIBUTING.md` fallback (`gh api` in `hunt`)
+         + anti-honeypot / vouch / GPG signing / `pr_template_headings` / `test_hints` extractor
+         -> HARD_BLOCKED / HUMAN_DESC_ONLY aborts before spending a single token
+   │
+Stage 1: `deepbug slice` (O(1) inverted callsite index + concrete `impl` body prioritization)
+         Repo-wide symbol index + module-qualified & out-of-window same-file callee injection
+         + cross-file caller sites + SZZ git-log hotspot signals + RFCScan `disproof_attempt`
+   │
+Stage 2: Asymmetric Multi-Model Cloud Swarm (`deepbug hunt` -> pluggable JSONL swarm runner via `DEEPBUG_SWARM_BIN` / `--ds-fast`)
+         `GLM-5.4 (effort=max, max_tokens=16384)` ∩ `DeepSeek 1214 (effort=high, max_tokens=8192)`
+         -> `deepbug consensus` ranks `[BOTH]` cross-model matches first
+   │
+Stage 2.5: `deepbug variant` (Trail-of-Bits Variant Analysis, window-scoped -5..+20 lines)
+         Dual signal: `guarded >= 1 && unguarded >= 1` => sibling multiplier (4x-5x impact)
+                      `guarded == 0 && unguarded >= 50` => strong FP-1 red flag (callee guard)
+   │
+Stage 3: `deepbug falsify-packet` (8-Gate Funnel G1..G8 + Alibi D4 comment stripping)
+         Cross-model adversarial falsifier (Gemini 3 Flash 6-Gate: 9/9 = 100% @ ~$0.01/bug)
+         + per-candidate `--state all` (`[OPEN]`/`[CLOSED]`/`[MERGED]`) `gh` PR deduplication + `G7-BlameHistory`
+   │
+Stage 4: Execution-Grounded Patch Loop (Compile-Time Typestate `pipeline.rs`)
+         Fail-first reproduction (`F -> P`) -> surgical minimal fix -> tests + clippy + fmt
+   │
+Stage 5: Independent Diff Review Gate + SARIF 2.1.0 Export
+         High-reasoning independent diff review (P0=0 & P1=0) + `deepbug sarif` (SARIF 2.1.0)
+   │
+Stage 6: `deepbug bench` (`telemetry.jsonl` -> Precision, FP Taxonomy, Latency, Merge Rate)
+```
+
+---
+
+## CLI Usage
+
+`slice` and `hunt` detect Rust (`.rs`), TypeScript (`.ts`, `.tsx`, `.mts`), JavaScript (`.js`, `.mjs`), Python (`.py`) and Go (`.go`) in the same repository. Each prompt identifies its language. The slicer uses syntax heuristics to find functions, methods and classes, prefer concrete bodies and attach callers. TypeScript and JavaScript share an index. Test, fixture, dependency, build and generated directories are skipped. The 15-line minimum applies only to Rust.
+
+`policy-gate` adds two fields to each JSON report. `pr_template_headings` lists the original `#`, `##` and `###` heading lines in order from `.github/PULL_REQUEST_TEMPLATE.md` or its lowercase equivalent. It defaults to `[]`. `is_sparse_checkout` is true when `.git/info/sparse-checkout` exists. In a sparse checkout, use a full worktree or `cargo test --locked` to avoid rewriting `Cargo.lock` with missing workspace members.
+
+Build and run Quick Start with standard `cargo` (zero external dependencies, `#![forbid(unsafe_code)]`):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+
+# Stage 0: Governance & AI-policy gate on any repository
+./target/release/deepbug policy-gate /path/to/repo
+
+# Stage 1: Multi-language neuro-symbolic slicing (Rust / TS / JS / Python / Go)
+./target/release/deepbug slice /path/to/repo --slug owner/repo --out shards.jsonl --max-shards 40
+
+# Stage 6: Aggregate empirical benchmark telemetry
+./target/release/deepbug bench data/telemetry.jsonl
+```
+
+For end-to-end `deepbug hunt`, point `--ds-fast <exe>` or the `DEEPBUG_SWARM_BIN` environment variable to a compatible JSONL swarm runner (or run `--dry-run` to execute Stage 0 + Stage 1 offline).
+
+Subcommands:
+
+| Command | Purpose |
+|---|---|
+| `deepbug policy-gate <repo_dir> [...]` | Audit `CONTRIBUTING.md`, `AI_POLICY.md`, `AGENTS.md`, `CLAUDE.md`, PR templates (resolves Windows 1-line git symlinks). |
+| `deepbug slice <repo_dir> --slug <owner/repo> --out <tasks.jsonl> [--max-shards N]` | Build O(1) callsite & symbol index, emit enriched neuro-symbolic JSONL swarm shards. |
+| `deepbug variant <repo_dir> --needle <str> [--peer-dir <subpath>] [--safeguard <str>]` | Window-scoped (`-5..+20` lines) sibling bug & safeguard consistency scanner. |
+| `deepbug falsify-packet <repo_dir> --file <rel> --line <N> --symbol <sym> --claim <txt> [--keep-comments]` | Generate 8-Gate adversarial verification packet (Alibi D4 comment-stripped by default + caller enumeration + shallow-clone `G7` warning). |
+| `deepbug consensus <results1.jsonl> <results2.jsonl> [...]` | Cluster cross-model findings by file & line proximity; rank `[BOTH]` agreements first. |
+| `deepbug sarif --slug <owner/repo> --out <report.sarif> <results1.jsonl> [...]` | Export multi-model findings as standard **SARIF 2.1.0** JSON for GitHub Code Scanning / IDE viewers. |
+| `deepbug hunt <repo_dir> --slug <owner/repo> --out-dir <dir> [--max-shards N] [--dry-run] [--no-github]` | One-command end-to-end orchestrator: `policy-gate` -> `slice` -> parallel `GLM-5.4` × `DeepSeek 1214` -> `consensus` -> `gh` dupe/G7 check -> `report.sarif` & `report.md`. |
+| `deepbug bench <telemetry.jsonl>` | Aggregate empirical Precision@K, FP taxonomy breakdown, and model telemetry. |
+
+---
+
+## Empirically Verified 9-Class FP Taxonomy & 8-Gate Funnel (`[V]`)
+
+Every false-positive class below was caught live on Tier-0 repos and turned into a deterministic code or prompt invariant:
+
+| FP Class | Description | Live Tier-0 Catch | `deepbug` Defeat Mechanism |
+|---|---|---|---|
+| **FP-1** | Unseen custom wrapper, out-of-window helper, or trait signature shadowing concrete `impl` | `mdBook` `fs::write`; `dust` `display.rs:192`; `gitoxide` `breadthfirst.rs`; `nushell` `NuSelector` (0/116) | `slicer.rs` module-qualified + out-of-window + `has_body` concrete `impl` priority + `G1-CalleeCheck` |
+| **FP-2** | Stale code comment contradicting spec/RFC/manpage | `bat/lessopen.rs` vs `man less`; `rmcp/enterprise.rs` vs RFC 8707 | Alibi `D4` comment stripping + `G4-SpecTruth` |
+| **FP-3** | Intentional explicit contract verified by tests | `mdBook/toml_ext.rs`; `sd/validate.rs:319` | `G5-IntentionalContract` |
+| **FP-4** | Intentional short-lived CLI lifetime (`Box::leak`) | `git-cliff/commit.rs:293` | `G5-IntentionalContract` |
+| **FP-5** | Unseen call-site guard or `.clone()` | `mdBook/hbs_renderer.rs` L442 | `slicer.rs` O(1) cross-file callsite injection + `G3-CallerGuard` |
+| **FP-6** | Private helper with hardcoded safe caller / unreachable CLI path | `bat/printer.rs:420`; `hyperfine/benchmark/mod.rs:290`; `gitoxide/entry.rs:175` | `falsify-packet` caller enumeration + `G2-Reachability` |
+| **FP-7** | Shallow-clone Chesterton's Fence (`--depth 1` hides fix PR) | `bat/src/error.rs:93` (`PR #3336` intentionally forced stderr) | `G7-BlameHistory` (`gh api commits?path=`) |
+| **FP-8** | Unwrapped-caller panic equivalence (zero E2E user impact) | `mitsuhiko/insta#992` (`Selector::parse` callers immediately `.unwrap()`) | `G8-EndToEndUserImpact` |
+| **FP-9** | Stdlib / external-tool semantics hallucination | `zoxide/db/mod.rs:337` (`NaN.clamp()` returns `NaN`); `gitoxide/color.rs:402` (`git` rejects `BOLD`, accepts `RESET`) | `G4-SpecTruth` empirical command/test proof |
+
+---
+
+## Live Multi-Model Empirical Benchmarks (`2026-12-29~30 [V]`)
+
+| Wave / Benchmark | Models & Tuned Knobs | Shards | Completion | `p50` Latency | Clean-Empty % | Verified Zero-Day / Outcome |
+|---|---|---:|---:|---:|---:|---|
+| Wave 6 Baseline vs V2 | `GLM-5.4 (max 4k)` -> `(max 16k + V2)` | 212 / 30 | 98.6% / 93.3% | `104.7s` -> **`37.3s`** (`2.81×`) | 84.0% -> **95.8%** | `delta` stderr deadlock, `git-cliff` remote URL encoding |
+| Wave 6 DeepSeek A/B | `DeepSeek 1214 (xhigh 16k)` vs `(high 8k)` | 136 / 70 | 86.8% -> **100%** | `69.4s` -> **`34.8s`** (`2.0×`) | 50.5% -> 80.0% | Proved CoT bloat under `xhigh 16k`; asymmetric tuning locked |
+| Wave 7 (`hyperfine`/`zoxide`/`eza`) | `GLM-5.4 (max 16k)` × `DeepSeek (high 8k)` | 140 | **140/140 (100%)** | `51.8s` / `34.8s` | 94.3% / 80.0% | **`eza#2033`** (`[BOTH]` `--almost-all` precedence, 6-OS unit tests green) |
+| Wave 8 (`dust`/`sd`/`procs`/`atuin`) | `GLM-5.4 (max 16k)` × `DeepSeek (high 8k + RFCScan)` | 135 | 134/135 (99.3%) | `59.0s` / `37.3s` | 82.0% / **88.2%** | **`procs#1031`** (`variant` amplified 2 -> 5 port-trim sites) + `atuin` + `dust` |
+| Wave 9 (`ratatui`/`difftastic`/`gitoxide`/`nushell`, ★103.9k) | `GLM-5.4 (max 16k)` × `DeepSeek (high 8k)` + `deepbug v0.7` | 260 | **260/260 (100%)** | `48.8–60.0s` / `46.1–69.9s` | **90.0–91.4%** / 80.0–86.7% | `ratatui` `constraints!` trailing comma, `gitoxide` `gix-parallel` release div-by-zero, `nushell` 2/2 `[BOTH]` (100% TP: `open.rs` SQLite drop + `explore_config` UTF-8 char count) |
+| Wave 10–17 (`20 Tier-0 Repos`, ★736k+) | `deepbug hunt` (`GLM-5.4 max 16k` × `DeepSeek 1214 high 8k`) | **1,182** | **1,182/1,182 (100.0%)** | `37–60s` | **0 FP on `zoxide`/`tokio`** | **20-for-20 streak · 14/14 open PRs zero-shot rediscovered · 28+ verified zero-days · 21 Tier-0 PRs shipped** |
+| Wave 18–21 Multi-Lang (`7 Tier-0 Repos`, ★345k+: `vector`, `bat`, `tokio`, `hono`, `fastapi`, `prometheus`, `vite`) | `deepbug v2.0.0` (Rust + TS + Python + Go) | **640** | **640/640 (100.0%)** | `30–116s` | **100% precision on `fastapi`/`vite`; 0 FP on `tokio`** | **27 healthy runs (`1,822/1,822`) · 16 total zero-shot PR rediscoveries (`prometheus#21050`, `vite#24449`) · 5 more Tier-0 PRs (`qdrant#12453`, `helix#16619`, `deno#37472`, `bat#4391`, `ast-grep#3257`) · 3 verified Go zero-days** |
+| Stage 3 Falsifier | Vertex `gemini-3-flash-preview` (6-Gate) | 9 HTTP 200 | **9/9 (100%)** | `~2–6s` | — | **100% accuracy (5/5 TP, 3/3 FP killed, 1/1 patched)** at ~$0.01/finding |
+
+---
+
+## Tier-0 Flagship PRs Produced with `deepbug` (26 PRs, All Gated by Neon XHigh `P0=0, P1=0`)
+
+- **MERGED**: [`nushell/nushell#20381`](https://github.com/nushell/nushell/pull/20381) (★41.5k): `nu-explore/explore_config` UTF-8 char count fix — live-PTY verified & **merged into `main`** by core maintainer `fdncred` (15/15 CI green).
+- [`denoland/deno#37471`](https://github.com/denoland/deno/pull/37471) & [`#37472`](https://github.com/denoland/deno/pull/37472) (★109.1k): `yarn_lockfile_import.rs` `npm:` alias target package name resolution + `node_resolver` `legacy_main_resolve` types fallback `package_root` containment check (Neon P2 nested `sub/package.json` `"main": ".."` preserved; AI disclosure included).
+- [`sharkdp/bat#4391`](https://github.com/sharkdp/bat/pull/4391) (★55.0k): `src/printer.rs:906` `cursor_max.saturating_sub(deco.width + 1)` preventing debug panic & release `usize::MAX` wraparound OOM with `--highlight-line` (**25/25 CI ALL GREEN**, Neon XHigh `0`).
+- [`helix-editor/helix#16617`](https://github.com/helix-editor/helix/pull/16617) & [`#16619`](https://github.com/helix-editor/helix/pull/16619) (★47.5k): `ClipboardProvider::Custom::get_contents` `yank_primary` fix + `surround.rs:75` `Range::point(0)` underflow panic & pre-cursor pair fix (Neon P2 caught; compiled `rust.dll` grammar for Fail-First proof).
+- [`nushell/nushell#20390`](https://github.com/nushell/nushell/pull/20390) (★41.5k): `open.rs:203` multi-path SQLite early-return drop fix — **15/15 CI green**, `fdncred` verified 153/153 pass & 4/4 fail-first (**0 code findings**).
+- [`qdrant/qdrant#12452`](https://github.com/qdrant/qdrant/pull/12452) & [`#12453`](https://github.com/qdrant/qdrant/pull/12453) (★36.2k): `U24` little-endian `Ord`/`PartialOrd` inversion + `mmap::advice::will_need_multiple_pages` `page_mask` off-by-one — **BOTH rated CodeRabbit Minimal Risk 1/5, 0 comments, "ready to merge"**.
+- [`dandavison/delta#2516`](https://github.com/dandavison/delta/pull/2516) (★33.2k): 256KB subprocess `stderr` pipe deadlock fix (portable Unix `sh -c` QEMU fix).
+- [`wezterm/wezterm#8552`](https://github.com/wezterm/wezterm/pull/8552) & [`#8553`](https://github.com/wezterm/wezterm/pull/8553) (★30.2k): `Mode::QueryMode` spurious `?` fix + `termwiz` invalid UTF-8 bracketed-paste `advance()` overrun fix (31/31 + 3/3 doctests).
+- [`eza-community/eza#2033`](https://github.com/eza-community/eza/pull/2033) (★24.5k): `[BOTH]` `--almost-all` precedence fix — **100% unit tests passed across all 6 OSes**.
+- [`oxc-project/oxc#32585`](https://github.com/oxc-project/oxc/pull/32585) (★24.1k): `oxc_ecmascript` `result.abs().log10() > 4.0` NaN bypass fix for negative exponentials (35/35 + `oxc_minifier` 95/95; AI disclosure included).
+- [`ratatui/ratatui#3101`](https://github.com/ratatui/ratatui/pull/3101) (★23.7k): `constraints!` trailing-comma macro fix — **26/26 CI green**.
+- [`ast-grep/ast-grep#3253`](https://github.com/ast-grep/ast-grep/pull/3253) & [`#3257`](https://github.com/ast-grep/ast-grep/pull/3257) (★17.3k): `lsp` `do_hover` start-boundary + nested-range lookup & `core` `ComputeEnd(Option<usize>)` empty-ellipsis + `MetaVarEnv` validation — **BOTH passed CodeRabbit re-review with 0 remaining findings** (4 Neon XHigh rounds on `#3257` caught 3 P1s + 2 P2s!).
+- [`XAMPPRocky/tokei#1418`](https://github.com/XAMPPRocky/tokei/pull/1418) (★15.3k): `Languages::add_assign` & `Language::add_assign` fix — **71/71 CI green on first push**.
+- [`orhun/git-cliff#1724`](https://github.com/orhun/git-cliff/pull/1724) & [`#1725`](https://github.com/orhun/git-cliff/pull/1725) (★12.5k): Skipped-tag `previous_release` fix + `variant`-amplified 4-remote `urlencoding::encode(ref_name)` — **118/118 CI green each, 100% Codecov**.
+- [`GitoxideLabs/gitoxide#3450`](https://github.com/GitoxideLabs/gitoxide/pull/3450) (★12.3k): `gix-parallel` `Some(0)` & `1<<(BITS-1)` release div-by-zero fix (Codex review 3/3 addressed, native CI green).
+- [`seanmonstar/reqwest#3174`](https://github.com/seanmonstar/reqwest/pull/3174) (★12.1k, **Fixes `#1636`**): Multi-valued `default_headers` & `merge_headers` across native/blocking + `wasm32-unknown-unknown`.
+- [`skim-rs/skim#1263`](https://github.com/skim-rs/skim/pull/1263) & [`#1264`](https://github.com/skim-rs/skim/pull/1264) (★7.1k): `simple_match` absolute `start_idx` (**CodeRabbit Minimal Risk 1/5, 0 comments; owner `LoricAndre`: *"changes look sound"***) + `tui/input.rs` UTF-8 word-op panics & `delete(-1)` cursor jump (**Neon XHigh ∩ CodeRabbit 100% concordance**).
+- [`sharkdp/pastel#338`](https://github.com/sharkdp/pastel/pull/338) (★6.7k): `Color::from_u32` alpha normalization (`f64::from(a) / 255.0`).
+- [`dalance/procs#1031`](https://github.com/dalance/procs/pull/1031) (★6.3k): `variant`-amplified 5-site port-trim fix across Linux/macOS/Windows.
+
+---
+
+## Design Principles
+
+- **`#![forbid(unsafe_code)]` & Zero External Dependencies**: Compiles cleanly anywhere `rustc` exists without supply-chain bloat.
+- **Compile-Time Typestate Enforcement (`src/pipeline.rs`)**: `Finding<RawScouted> -> Finding<GovernanceCleared> -> Finding<FailFirstReproduced> -> Finding<CrossModelCritiqued>` makes bypassing verification gates a compile error.
+- **Deterministic First, LLM Second**: Policy checking, Windows symlink resolution, O(1) callsite/callee slicing, variant scanning, and SARIF 2.1.0 emission are 100% deterministic Rust; LLMs are used strictly where semantic reasoning adds value, and never trusted without `F -> P` execution proof.
+
+---
+
+## License
+
+License file pending author confirmation (standard copyright applies until an explicit license file is added).

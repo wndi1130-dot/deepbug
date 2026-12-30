@@ -1,0 +1,673 @@
+//! Stage 2–4 End-to-End Orchestrator + SARIF 2.1.0 / Markdown Reporter.
+//!
+//! Wires together:
+//! - Stage 0: `policy::audit_repo` (hard-aborts on `HardBlocked` / `HumanDescOnly`)
+//! - Stage 1: `slicer::generate_shards` (v0.8 O(1) callsite index + concrete impl priority + RFCScan)
+//! - Stage 2: Parallel asymmetric dual-model cloud swarm (`glm-5.4 max 16k` x `flash high 8k`) via `ds-fast.exe`
+//! - Stage 3: `pipeline::summarize_consensus` cross-family intersection
+//! - Stage 4: Automated `G7-BlameHistory` + open-PR duplicate pre-check (`gh`) + SARIF 2.1.0 & Markdown output
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::{json, pipeline, policy, slicer};
+
+#[derive(Debug, Clone)]
+pub struct HuntConfig {
+    pub repo_dir: PathBuf,
+    pub slug: String,
+    pub out_dir: PathBuf,
+    pub max_shards: usize,
+    pub ds_fast_bin: PathBuf,
+    pub dry_run: bool,
+    pub check_github: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsensusCandidate {
+    pub votes: u32,
+    pub max_conf: u32,
+    pub shard: String,
+    pub file: String,
+    pub summary: String,
+}
+
+fn parse_top_candidates(consensus_json: &str) -> Vec<ConsensusCandidate> {
+    let mut out = Vec::new();
+    let Some(pos) = consensus_json.find("\"top_candidates\":[") else {
+        return out;
+    };
+    let after = &consensus_json[pos + "\"top_candidates\":[".len()..];
+    let bytes = after.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut start: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if b == b'\\' && in_str {
+            esc = true;
+            continue;
+        }
+        if b == b'"' {
+            in_str = !in_str;
+            continue;
+        }
+        if in_str {
+            continue;
+        }
+        match b {
+            b'{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(st) = start.take()
+                {
+                    let obj = &after[st..=i];
+                    let votes = extract_num(obj, "votes");
+                    let max_conf = extract_num(obj, "max_conf");
+                    let shard = json::extract_str_field(obj, "shard").unwrap_or_default();
+                    let file = json::extract_str_field(obj, "file").unwrap_or_default();
+                    let summary = extract_first_detail(obj);
+                    out.push(ConsensusCandidate {
+                        votes,
+                        max_conf,
+                        shard,
+                        file,
+                        summary,
+                    });
+                }
+            }
+            b']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_num(obj: &str, key: &str) -> u32 {
+    let needle = format!("\"{key}\":");
+    let Some(pos) = obj.find(&needle) else {
+        return 0;
+    };
+    let rest = obj[pos + needle.len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().unwrap_or(0)
+}
+
+fn extract_first_detail(obj: &str) -> String {
+    let Some(pos) = obj.find("\"details\":[") else {
+        return String::new();
+    };
+    let rest = &obj[pos + "\"details\":[".len()..];
+    let wrapped = format!("{{\"d\":{rest}");
+    json::extract_str_field(&wrapped, "d").unwrap_or_default()
+}
+
+/// Convert `pipeline::summarize_consensus` JSON output into a valid SARIF 2.1.0 document.
+pub fn consensus_to_sarif(slug: &str, consensus_json: &str) -> String {
+    let candidates = parse_top_candidates(consensus_json);
+    let mut results = Vec::with_capacity(candidates.len());
+    for (idx, c) in candidates.iter().enumerate() {
+        let level = if c.votes >= 2 && c.max_conf >= 8 {
+            "error"
+        } else if c.votes >= 2 || c.max_conf >= 8 {
+            "warning"
+        } else {
+            "note"
+        };
+        let rule_id = if c.votes >= 2 {
+            "DEEPBUG-CONSENSUS"
+        } else {
+            "DEEPBUG-HIGHCONF"
+        };
+        let msg = format!(
+            "[votes={} max_conf={} shard={}] {}",
+            c.votes, c.max_conf, c.shard, c.summary
+        );
+        results.push(format!(
+            "{{\"ruleId\":{},\"level\":{},\"message\":{{\"text\":{}}},\"locations\":[{{\"physicalLocation\":{{\"artifactLocation\":{{\"uri\":{}}}}}}}],\"partialFingerprints\":{{\"primaryLocationLineHash\":{}}}}}",
+            json::escape_str(rule_id),
+            json::escape_str(level),
+            json::escape_str(&msg),
+            json::escape_str(&c.file),
+            json::escape_str(&format!("{slug}:{}:{idx}", c.file))
+        ));
+    }
+    format!(
+        "{{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{{\"tool\":{{\"driver\":{{\"name\":\"deepbug\",\"version\":\"{}\",\"informationUri\":\"https://github.com/wndi1130-dot/deepbug\",\"rules\":[{{\"id\":\"DEEPBUG-CONSENSUS\",\"shortDescription\":{{\"text\":\"Cross-family multi-model consensus defect candidate\"}}}},{{\"id\":\"DEEPBUG-HIGHCONF\",\"shortDescription\":{{\"text\":\"Single-family high-confidence defect candidate\"}}}}]}}}},\"results\":[{}]}}]}}",
+        env!("CARGO_PKG_VERSION"),
+        results.join(",")
+    )
+}
+
+fn parse_pr_list_json(text: &str) -> Vec<String> {
+    let mut titles = Vec::new();
+    for part in text.split("{\"number\":") {
+        if let Some(t) = json::extract_str_field(part, "title") {
+            let num: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !num.is_empty() {
+                if let Some(state) = json::extract_str_field(part, "state") {
+                    titles.push(format!("[{state}] #{num}: {t}"));
+                } else {
+                    titles.push(format!("#{num}: {t}"));
+                }
+            }
+        }
+    }
+    titles
+}
+
+fn fetch_open_pr_titles(slug: &str) -> Vec<String> {
+    let Ok(out) = Command::new("gh")
+        .args([
+            "pr",
+            "list",
+            "--repo",
+            slug,
+            "--state",
+            "open",
+            "--limit",
+            "30",
+            "--json",
+            "number,title",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_pr_list_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn is_generic_stem(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "mod" | "lib" | "main" | "index" | "utils" | "util" | "common" | "types" | "error" | "src"
+    )
+}
+
+fn is_generic_symbol(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    s.len() < 4
+        || matches!(
+            lower.as_str(),
+            "new" | "from" | "into" | "default" | "test" | "tests" | "none" | "unknown" | "impl"
+        )
+        || (s.starts_with('L') && s[1..].chars().all(|c| c.is_ascii_digit() || c == '-'))
+}
+
+pub fn candidate_dupe_search_query(rel_file: &str, summary: &str) -> Option<String> {
+    let path = Path::new(rel_file);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !is_generic_stem(s))
+        .or_else(|| {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !is_generic_stem(s))
+        })
+        .or_else(|| {
+            path.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !is_generic_stem(s))
+        });
+
+    let sym = summary
+        .split(" c=")
+        .nth(1)
+        .and_then(|after| after.split_whitespace().nth(1))
+        .map(|raw| {
+            let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != ':');
+            trimmed.rsplit("::").next().unwrap_or(trimmed)
+        })
+        .filter(|s| !is_generic_symbol(s));
+
+    match (sym, stem) {
+        (Some(sy), Some(st)) if !sy.eq_ignore_ascii_case(st) => Some(format!("{sy} OR {st}")),
+        (Some(sy), _) => Some(sy.to_string()),
+        (None, Some(st)) => Some(st.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn fetch_candidate_dupe_prs(slug: &str, query: &str) -> Vec<String> {
+    let Ok(out) = Command::new("gh")
+        .args([
+            "pr",
+            "list",
+            "--repo",
+            slug,
+            "--state",
+            "all",
+            "--limit",
+            "8",
+            "--search",
+            query,
+            "--json",
+            "number,state,title",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_pr_list_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn fetch_remote_policy_docs(slug: &str, policy_rep: &mut policy::PolicyReport) {
+    const REMOTE_CANDIDATES: &[&str] = &[
+        "CONTRIBUTING.md",
+        "docs/CONTRIBUTING.md",
+        "docs/contributing.md",
+        "AI_POLICY.md",
+        "AGENTS.md",
+    ];
+    for &rel in REMOTE_CANDIDATES {
+        let already_scanned = policy_rep
+            .files_scanned
+            .iter()
+            .any(|f| f.replace('\\', "/").eq_ignore_ascii_case(rel));
+        if already_scanned {
+            continue;
+        }
+        let endpoint = format!("repos/{slug}/contents/{rel}");
+        let Ok(out) = Command::new("gh")
+            .args([
+                "api",
+                &endpoint,
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+            ])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() || out.stdout.is_empty() {
+            continue;
+        }
+        let content = String::from_utf8_lossy(&out.stdout);
+        policy::audit_remote_doc(policy_rep, &format!("remote:{rel}"), &content);
+        if matches!(
+            policy_rep.eligibility,
+            policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+        ) {
+            break;
+        }
+    }
+}
+
+fn fetch_g7_file_commits(slug: &str, rel_file: &str) -> Vec<String> {
+    let endpoint = format!("repos/{slug}/commits?path={rel_file}&per_page=4");
+    let Ok(out) = Command::new("gh").args(["api", &endpoint]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut commits = Vec::new();
+    for chunk in text.split("\"sha\":\"").skip(1) {
+        let sha: String = chunk.chars().take(8).collect();
+        let msg = json::extract_str_field(chunk, "message")
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !sha.is_empty() && !msg.is_empty() {
+            commits.push(format!("{sha} {msg}"));
+        }
+        if commits.len() >= 4 {
+            break;
+        }
+    }
+    commits
+}
+
+pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
+    fs::create_dir_all(&cfg.out_dir).map_err(|e| format!("create out_dir: {e}"))?;
+
+    // Stage 0: Policy & Anti-Slop Eligibility Gate
+    let mut policy_rep = policy::audit_repo(&cfg.repo_dir);
+    if cfg.check_github
+        && policy_rep.is_sparse_checkout
+        && !matches!(
+            policy_rep.eligibility,
+            policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+        )
+    {
+        fetch_remote_policy_docs(&cfg.slug, &mut policy_rep);
+    }
+    let policy_json = policy::report_to_json(&policy_rep);
+    let policy_path = cfg.out_dir.join("policy.json");
+    fs::write(&policy_path, format!("{policy_json}\n")).map_err(|e| e.to_string())?;
+
+    if matches!(
+        policy_rep.eligibility,
+        policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+    ) {
+        return Ok(format!(
+            "{{\"status\":\"aborted_by_policy\",\"slug\":{},\"eligibility\":{},\"policy_file\":{}}}",
+            json::escape_str(&cfg.slug),
+            json::escape_str(policy_rep.eligibility.as_str()),
+            json::escape_str(&policy_path.display().to_string()),
+        ));
+    }
+
+    // Stage 1: Neuro-Symbolic Context-Enriched Slicing
+    let shards_path = cfg.out_dir.join("shards.jsonl");
+    let stats = slicer::generate_shards(&cfg.repo_dir, &cfg.slug, &shards_path, cfg.max_shards)?;
+
+    if cfg.dry_run {
+        return Ok(format!(
+            "{{\"status\":\"dry_run_ok\",\"slug\":{},\"eligibility\":{},\"files_indexed\":{},\"symbols_indexed\":{},\"shards_written\":{},\"shards_with_callees\":{},\"shards_with_callsites\":{},\"shards_file\":{}}}",
+            json::escape_str(&cfg.slug),
+            json::escape_str(policy_rep.eligibility.as_str()),
+            stats.files_indexed,
+            stats.symbols_indexed,
+            stats.shards_written,
+            stats.shards_with_callees,
+            stats.shards_with_callsites,
+            json::escape_str(&shards_path.display().to_string()),
+        ));
+    }
+
+    // Stage 2: Parallel Asymmetric Dual-Model Cloud Swarm (GLM-5.4 max 16k x DeepSeek-1214 high 8k)
+    let glm_out = cfg.out_dir.join("glm54_results.jsonl");
+    let ds_out = cfg.out_dir.join("deepseek_results.jsonl");
+    let root_str = cfg.repo_dir.display().to_string();
+
+    let mut glm_child = Command::new(&cfg.ds_fast_bin)
+        .args([
+            "swarm",
+            "--tasks-file",
+            &shards_path.display().to_string(),
+            "--out",
+            &glm_out.display().to_string(),
+            "--cwd",
+            &root_str,
+            "--allow-root",
+            &root_str,
+            "--model",
+            "glm-5.4",
+            "--effort",
+            "max",
+            "--max-tokens",
+            "16384",
+            "--no-tools",
+            "--timeout",
+            "600",
+            "--resume",
+        ])
+        .spawn()
+        .map_err(|e| format!("failed to spawn glm-5.4 swarm: {e}"))?;
+
+    let mut ds_child = Command::new(&cfg.ds_fast_bin)
+        .args([
+            "swarm",
+            "--tasks-file",
+            &shards_path.display().to_string(),
+            "--out",
+            &ds_out.display().to_string(),
+            "--cwd",
+            &root_str,
+            "--allow-root",
+            &root_str,
+            "--model",
+            "flash",
+            "--effort",
+            "high",
+            "--max-tokens",
+            "8192",
+            "--no-tools",
+            "--timeout",
+            "600",
+            "--resume",
+        ])
+        .spawn()
+        .map_err(|e| format!("failed to spawn deepseek swarm: {e}"))?;
+
+    let glm_status = glm_child.wait().map_err(|e| e.to_string())?;
+    let ds_status = ds_child.wait().map_err(|e| e.to_string())?;
+    if !glm_status.success() || !ds_status.success() {
+        return Err(format!(
+            "swarm exited non-zero: glm={glm_status}, deepseek={ds_status}"
+        ));
+    }
+
+    // Stage 3: Cross-Family Consensus
+    let consensus_json = pipeline::summarize_consensus(&[glm_out.as_path(), ds_out.as_path()])?;
+    let consensus_path = cfg.out_dir.join("consensus.json");
+    fs::write(&consensus_path, format!("{consensus_json}\n")).map_err(|e| e.to_string())?;
+
+    // Stage 4: SARIF 2.1.0 + Markdown Report (with optional G7 Blame & Open-PR Dupe Check)
+    let sarif_json = consensus_to_sarif(&cfg.slug, &consensus_json);
+    let sarif_path = cfg.out_dir.join("report.sarif");
+    fs::write(&sarif_path, format!("{sarif_json}\n")).map_err(|e| e.to_string())?;
+
+    let candidates = parse_top_candidates(&consensus_json);
+    let mut md = format!(
+        "# deepbug v{} Hunt Report — {}\n\n\
+         - **Policy Eligibility**: `{}`\n\
+         - **Indexed**: {} files, {} symbols -> {} shards (callees: {}, call-sites: {})\n\
+         - **Top Candidates**: {}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        cfg.slug,
+        policy_rep.eligibility.as_str(),
+        stats.files_indexed,
+        stats.symbols_indexed,
+        stats.shards_written,
+        stats.shards_with_callees,
+        stats.shards_with_callsites,
+        candidates.len()
+    );
+
+    if cfg.check_github {
+        let open_prs = fetch_open_pr_titles(&cfg.slug);
+        md.push_str(&format!(
+            "## Open Upstream PRs (Dupe-PR Gate, {})\n",
+            open_prs.len()
+        ));
+        for pr in open_prs.iter().take(15) {
+            md.push_str(&format!("- {pr}\n"));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Ranked Candidates\n\n");
+    for (i, c) in candidates.iter().enumerate() {
+        md.push_str(&format!(
+            "### {}. `{}` (votes={}, max_conf={}, shard=`{}`)\n{}\n",
+            i + 1,
+            c.file,
+            c.votes,
+            c.max_conf,
+            c.shard,
+            c.summary
+        ));
+        if cfg.check_github && !c.file.is_empty() && i < 8 {
+            if let Some(q) = candidate_dupe_search_query(&c.file, &c.summary) {
+                let matches = fetch_candidate_dupe_prs(&cfg.slug, &q);
+                if matches.is_empty() {
+                    md.push_str(&format!(
+                        "- **Dupe-PR Search (`{q}`)**: 0 matching open PRs\n"
+                    ));
+                } else {
+                    md.push_str(&format!(
+                        "- **Dupe-PR Search (`{q}`) — CHECK BEFORE FIXING**:\n"
+                    ));
+                    for pr in matches.iter().take(5) {
+                        md.push_str(&format!("  - {pr}\n"));
+                    }
+                }
+            }
+            if i < 6 {
+                let commits = fetch_g7_file_commits(&cfg.slug, &c.file);
+                if !commits.is_empty() {
+                    md.push_str("- **G7 Recent File Commits**:\n");
+                    for cm in commits {
+                        md.push_str(&format!("  - `{cm}`\n"));
+                    }
+                }
+            }
+        }
+        md.push('\n');
+    }
+
+    let md_path = cfg.out_dir.join("report.md");
+    fs::write(&md_path, md).map_err(|e| e.to_string())?;
+
+    Ok(format!(
+        "{{\"status\":\"ok\",\"slug\":{},\"eligibility\":{},\"candidates\":{},\"consensus_file\":{},\"sarif_file\":{},\"report_md\":{}}}",
+        json::escape_str(&cfg.slug),
+        json::escape_str(policy_rep.eligibility.as_str()),
+        candidates.len(),
+        json::escape_str(&consensus_path.display().to_string()),
+        json::escape_str(&sarif_path.display().to_string()),
+        json::escape_str(&md_path.display().to_string()),
+    ))
+}
+
+pub fn export_sarif_from_results(
+    slug: &str,
+    result_paths: &[&Path],
+    out_sarif: &Path,
+) -> Result<String, String> {
+    let consensus = pipeline::summarize_consensus(result_paths)?;
+    let sarif = consensus_to_sarif(slug, &consensus);
+    if let Some(parent) = out_sarif.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(out_sarif, format!("{sarif}\n")).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{{\"status\":\"ok\",\"slug\":{},\"sarif_file\":{}}}",
+        json::escape_str(slug),
+        json::escape_str(&out_sarif.display().to_string())
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("deepbug-hunt-{tag}-{nanos}"));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn hunt_aborts_immediately_on_hard_blocked_repo() {
+        let repo = tmp_dir("blocked-repo");
+        let out = tmp_dir("blocked-out");
+        fs::write(
+            repo.join("AGENTS.md"),
+            "Never create issues, PRs, or comments.\n",
+        )
+        .unwrap();
+        let cfg = HuntConfig {
+            repo_dir: repo.clone(),
+            slug: "org/blocked".into(),
+            out_dir: out.clone(),
+            max_shards: 5,
+            ds_fast_bin: PathBuf::from("ds-fast.exe"),
+            dry_run: true,
+            check_github: false,
+        };
+        let res = run_hunt(&cfg).unwrap();
+        assert!(res.contains("\"status\":\"aborted_by_policy\""));
+        assert!(!out.join("shards.jsonl").exists());
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn sarif_export_emits_valid_2_1_0_structure() {
+        let consensus = r#"{"models_compared":2,"multi_model_consensus":1,"per_model":[],"top_candidates":[{"votes":2,"max_conf":9,"shard":"s-001","file":"src/main.rs","models":["glm","ds"],"details":["[glm c=9 run L10] stderr pipe deadlock"]}]}"#;
+        let sarif = consensus_to_sarif("dandavison/delta", consensus);
+        assert!(sarif.contains("\"version\":\"2.1.0\""));
+        assert!(sarif.contains("\"ruleId\":\"DEEPBUG-CONSENSUS\""));
+        assert!(sarif.contains("\"level\":\"error\""));
+        assert!(sarif.contains("\"uri\":\"src/main.rs\""));
+    }
+
+    #[test]
+    fn dupe_search_query_combines_symbol_and_non_generic_stem() {
+        assert_eq!(
+            candidate_dupe_search_query(
+                "helix-core/src/editor_config.rs",
+                "[glm54_results c=8 is_glob_relative L266-L268] offset bug"
+            ),
+            Some("is_glob_relative OR editor_config".into())
+        );
+        assert_eq!(
+            candidate_dupe_search_query(
+                "crates/lsp/src/lib.rs",
+                "[glm54_results c=8 Backend::do_hover L263] range excludes start"
+            ),
+            Some("do_hover OR lsp".into())
+        );
+        assert_eq!(
+            candidate_dupe_search_query(
+                "src/decorations.rs",
+                "[glm54_results c=9 LineNumberDecoration::generate L64] width capped"
+            ),
+            Some("generate OR decorations".into())
+        );
+    }
+
+    #[test]
+    fn parse_pr_list_preserves_state_badges_for_closed_wontfix_prs() {
+        let raw = r#"[{"number":24449,"state":"CLOSED","title":"fix(license): handle non-string license"},{"number":21050,"state":"OPEN","title":"reject OpenMetrics overflow"}]"#;
+        let parsed = parse_pr_list_json(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                "[CLOSED] #24449: fix(license): handle non-string license",
+                "[OPEN] #21050: reject OpenMetrics overflow",
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_policy_doc_upgrades_sparse_wide_open_to_hard_blocked() {
+        let repo = tmp_dir("sparse-remote");
+        let mut rep = policy::audit_repo(&repo);
+        assert_eq!(rep.eligibility, policy::Eligibility::WideOpen);
+        policy::audit_remote_doc(
+            &mut rep,
+            "remote:docs/CONTRIBUTING.md",
+            "## Issues instead of Pull Requests\nPull requests are limited to maintainers.\n",
+        );
+        assert_eq!(rep.eligibility, policy::Eligibility::HardBlocked);
+        assert!(
+            rep.files_scanned
+                .iter()
+                .any(|f| f == "remote:docs/CONTRIBUTING.md")
+        );
+        let _ = fs::remove_dir_all(&repo);
+    }
+}
