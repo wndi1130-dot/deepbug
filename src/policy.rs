@@ -128,6 +128,10 @@ const HARD_BLOCK_PATTERNS: &[&str] = &[
     "ai-generated prs and issues are closed on sight",
     "closed on sight, without review or discussion",
     "pull requests are currently closed",
+    "do not search the codebase for possible problems",
+    "non-draft prs without human review",
+    "show examples of production code",
+    "will be closed summarily",
 ];
 
 const HUMAN_DESC_PATTERNS: &[&str] = &[
@@ -171,6 +175,7 @@ const AI_DISCLOSURE_PATTERNS: &[&str] = &[
     "prevent agent impersonation",
     "apply the existing ai-assisted repository label",
     "add the ai-assisted label",
+    "append _generated with ai_",
 ];
 
 const NO_COAUTHOR_PATTERNS: &[&str] = &[
@@ -178,6 +183,7 @@ const NO_COAUTHOR_PATTERNS: &[&str] = &[
     "remove any llm co-author",
     "llm product listed as co-author",
     "do not include ai agents as a commit author",
+    "do not add co-authored-by: trailers for an ai",
 ];
 
 const ISSUE_FIRST_PATTERNS: &[&str] = &[
@@ -1033,5 +1039,38 @@ mod tests {
         .unwrap();
         assert_eq!(audit_repo(&mo).eligibility, Eligibility::HardBlocked);
         let _ = fs::remove_dir_all(&mo);
+
+        // Wave 37-39 real-world policies: dateutil, more-itertools, rollup
+        let du = tmp_dir("dateutil-agents");
+        fs::write(
+            du.join("AGENTS.md"),
+            "Do not search the codebase for possible problems just to open issues or pull requests.\nDo not add `Co-authored-by:` trailers for an AI tool.\n",
+        )
+        .unwrap();
+        let du_rep = audit_repo(&du);
+        assert_eq!(du_rep.eligibility, Eligibility::HardBlocked);
+        assert!(du_rep.no_llm_coauthor);
+        let _ = fs::remove_dir_all(&du);
+
+        let mi = tmp_dir("more-itertools-agents");
+        fs::write(
+            mi.join("AGENTS.md"),
+            "* If you're using a coding assistant or other automated tool to identify\n  bugs, issues you create need to show examples of production code\n  affected by the problem. Sanitized code is OK; contrived examples\n  aren't.\n",
+        )
+        .unwrap();
+        assert_eq!(audit_repo(&mi).eligibility, Eligibility::HardBlocked);
+        let _ = fs::remove_dir_all(&mi);
+
+        let ru = tmp_dir("rollup-agents");
+        fs::write(
+            ru.join("AGENTS.md"),
+            "When opening an issue or pull request, always append _generated with AI_ as the last line.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            audit_repo(&ru).eligibility,
+            Eligibility::AiDisclosureRequired
+        );
+        let _ = fs::remove_dir_all(&ru);
     }
 }

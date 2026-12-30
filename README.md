@@ -1,10 +1,10 @@
-# `deepbug` v2.3.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
+# `deepbug` v2.4.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
 
 > **Zero-unsafe (`#![forbid(unsafe_code)]`), zero-external-dependency pure Rust `std` orchestrator** for governance-safe, execution-grounded bug hunting across **Rust, TypeScript/JavaScript, Python, and Go**.
-> Empirically hardened across **74 consecutive 100%-OK `deepbug hunt` runs (`5,258 / 5,258` shards = 100.0% completion, 0.00% shard failure)** producing **37 Tier-0 flagship PRs (62 total OSS PRs)** and **52 zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
+> Empirically hardened across **85 consecutive 100%-OK `deepbug hunt` runs (`5,988 / 5,988` shards = 100.0% completion, 0.00% shard failure)** producing **39 Tier-0 flagship PRs (64 total OSS PRs)** and **63 zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
 
 - **Benchmark Survey & FP Taxonomy**: [`docs/BENCHMARKS_AND_SURVEY.md`](docs/BENCHMARKS_AND_SURVEY.md)
-- **Empirical Telemetry Dataset (170+ logged events across 90+ repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
+- **Empirical Telemetry Dataset (190+ logged events across 100+ repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
 
 ---
 
@@ -21,15 +21,15 @@ Single-model "dump a file into an LLM and find bugs" scripts fail in Tier-0 open
 ## End-to-End Architecture (Stages 0 → 6)
 
 ```text
-Stage 0: `deepbug policy-gate` (v2.3.0)
+Stage 0: `deepbug policy-gate` (v2.4.0)
          Windows 1-line git symlink resolver + Markdown emphasis/link normalization (`*`, `` ` ``, `[`, `]`)
          + 1-hop relative & root-relative `.md`/`.mdx` policy link crawler (`canon_root`-bounded)
-         + org-level `<owner>/.github` community health policy scan (`CONTRIBUTING.md`, `AI_POLICY.md`, `AGENTS.md`) via canonical slug
-         + sparse-checkout remote `docs/CONTRIBUTING.md` fallback (`gh api` in `hunt` and `policy-gate --slug`)
+         + org-level `<owner>/.github` & `<owner>/organization` community health policy scan via canonical slug
+         + sparse-checkout remote `docs/CONTRIBUTING.md` fallback + external-PR openness check (`gh api`)
          + anti-honeypot / vouch / auto-close / human-opened / GPG signing / `pr_template_headings` / `test_hints` extractor
          -> HARD_BLOCKED / HUMAN_DESC_ONLY aborts before spending a single token
    │
-Stage 1: `deepbug slice` (O(1) inverted callsite index + concrete `impl` body prioritization)
+Stage 1: `deepbug slice` (O(1) inverted callsite index + concrete `impl` body prioritization + demo/sandbox exclusion)
          Repo-wide symbol index + module-qualified & out-of-window same-file callee injection
          + cross-file caller sites + SZZ git-log hotspot signals + RFCScan `disproof_attempt`
    │

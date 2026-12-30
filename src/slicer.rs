@@ -56,7 +56,31 @@ const SKIP_DIRS: &[&str] = &[
     "docs",
     "doc",
     "website",
+    "sandbox",
+    "demo",
+    "demos",
+    "playground",
+    "playgrounds",
+    "test_graphs",
+    "test_utils",
+    "__testutils__",
 ];
+
+fn is_skipped_dir_name(name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+        || name.ends_with("-demo")
+        || name.ends_with("_demo")
+        || name.ends_with("-demos")
+        || name.ends_with("_demos")
+        || name.ends_with("-example")
+        || name.ends_with("_example")
+        || name.ends_with("-examples")
+        || name.ends_with("_examples")
+        || name.ends_with("-bench")
+        || name.ends_with("_bench")
+        || name.ends_with("-benches")
+        || name.ends_with("_benches")
+}
 
 const IGNORE_COMMON_CALLEES: &[&str] = &[
     "new",
@@ -180,7 +204,7 @@ fn detect_lang(path: &Path) -> Option<&'static str> {
 fn is_skipped_file(rel: &Path) -> bool {
     for comp in rel.parent().into_iter().flat_map(|p| p.components()) {
         let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
-        if SKIP_DIRS.contains(&s.as_str()) {
+        if is_skipped_dir_name(&s) {
             return true;
         }
     }
@@ -238,7 +262,7 @@ fn walk_sources(dir: &Path, root: &Path, out: &mut Vec<SourceFile>) {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
-            if !SKIP_DIRS.contains(&name.as_str()) {
+            if !is_skipped_dir_name(&name) {
                 walk_sources(&p, root, out);
             }
             continue;
@@ -1417,5 +1441,33 @@ mod tests {
         let ids = extract_called_identifiers(&lines);
         assert!(ids.iter().any(|(_, n)| n == "foo"));
         assert!(ids.iter().any(|(_, n)| n == "helper"));
+    }
+
+    #[test]
+    fn skips_demo_sandbox_and_test_graph_directories() {
+        let root = std::env::temp_dir().join(format!("deepbug-demo-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/api")).unwrap();
+        fs::write(
+            root.join("src/api/router.ts"),
+            "export function route() { return 1; }\n",
+        )
+        .unwrap();
+        for skipped in [
+            "sandbox/server.js",
+            "rayon-demo/src/life/mod.rs",
+            "my_examples/basic.ts",
+            "crates/core/src/utils/test_graphs/directed.rs",
+            "src/__testUtils__/spyOn.ts",
+        ] {
+            let path = root.join(skipped);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "fn dummy() {}\n".repeat(20)).unwrap();
+        }
+        let mut files = Vec::new();
+        collect_all_sources_pub(&root, &mut files);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].rel_path, "src/api/router.ts");
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -233,9 +233,68 @@ fn is_generic_symbol(s: &str) -> bool {
     s.len() < 4
         || matches!(
             lower.as_str(),
-            "new" | "from" | "into" | "default" | "test" | "tests" | "none" | "unknown" | "impl"
+            "new"
+                | "from"
+                | "into"
+                | "default"
+                | "test"
+                | "tests"
+                | "none"
+                | "unknown"
+                | "impl"
+                | "next"
+                | "iter"
+                | "get"
+                | "set"
+                | "add"
+                | "put"
+                | "del"
+                | "delete"
+                | "push"
+                | "pop"
+                | "run"
+                | "call"
+                | "parse"
+                | "read"
+                | "write"
+                | "send"
+                | "recv"
+                | "drop"
+                | "clone"
+                | "close"
+                | "open"
+                | "init"
+                | "build"
+                | "check"
+                | "len"
+                | "fmt"
+                | "remove"
+                | "insert"
         )
         || (s.starts_with('L') && s[1..].chars().all(|c| c.is_ascii_digit() || c == '-'))
+}
+
+fn clean_ident_segment(seg: &str) -> &str {
+    let no_generic = seg.split('<').next().unwrap_or(seg);
+    no_generic.trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+}
+
+fn extract_candidate_symbol(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+    let (parent, leaf) = if let Some((p, l)) = trimmed.rsplit_once("::") {
+        (Some(p.rsplit("::").next().unwrap_or(p)), l)
+    } else if let Some((p, l)) = trimmed.rsplit_once('.') {
+        (Some(p.rsplit('.').next().unwrap_or(p)), l)
+    } else {
+        (None, trimmed)
+    };
+    let leaf = clean_ident_segment(leaf);
+    if !is_generic_symbol(leaf) {
+        return Some(leaf);
+    }
+    parent
+        .map(clean_ident_segment)
+        .filter(|p| !is_generic_symbol(p))
 }
 
 fn snake_to_camel(s: &str) -> Option<String> {
@@ -293,11 +352,7 @@ pub fn candidate_dupe_search_query(rel_file: &str, summary: &str) -> Option<Stri
         .split(" c=")
         .nth(1)
         .and_then(|after| after.split_whitespace().nth(1))
-        .map(|raw| {
-            let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != ':');
-            trimmed.rsplit("::").next().unwrap_or(trimmed)
-        })
-        .filter(|s| !is_generic_symbol(s));
+        .and_then(extract_candidate_symbol);
 
     let mut terms: Vec<String> = Vec::new();
     if let Some(sy) = sym {
@@ -421,8 +476,9 @@ fn matching_org_policy_files(listing_json: &str) -> Vec<String> {
     found
 }
 
-/// Inspects organization-level `<owner>/.github` community health files (e.g. `pallets/.github/CONTRIBUTING.md`)
-/// so repos that inherit org-wide AI policies without a local `CONTRIBUTING.md` are caught before any swarm runs.
+/// Inspects organization-level `<owner>/.github` (and `<owner>/organization` when referenced via
+/// `check_org_wide_policy_repo`, e.g. `image-rs/image` -> `image-rs/organization/CONTRIBUTING.md`)
+/// so repos that inherit org-wide AI policies without a local policy are caught before any swarm runs.
 pub fn fetch_org_policy_docs(slug: &str, policy_rep: &mut policy::PolicyReport) {
     let Some((owner, _)) = slug.split_once('/') else {
         return;
@@ -435,44 +491,118 @@ pub fn fetch_org_policy_docs(slug: &str, policy_rep: &mut policy::PolicyReport) 
         return;
     }
 
-    for dir_prefix in ["", ".github/"] {
-        let list_ep = if dir_prefix.is_empty() {
-            format!("repos/{owner}/.github/contents")
-        } else {
-            format!("repos/{owner}/.github/contents/.github")
-        };
-        let Ok(list_out) = Command::new("gh").args(["api", &list_ep]).output() else {
-            return;
-        };
-        if !list_out.status.success() || list_out.stdout.is_empty() {
-            if dir_prefix.is_empty() {
-                // Org has no `.github` repository at all — skip nested lookup.
-                return;
-            }
-            continue;
-        }
-        let listing = String::from_utf8_lossy(&list_out.stdout);
-        for fname in matching_org_policy_files(&listing) {
-            let rel = format!("{dir_prefix}{fname}");
-            let ep = format!("repos/{owner}/.github/contents/{rel}");
-            let Ok(out) = Command::new("gh")
-                .args(["api", &ep, "-H", "Accept: application/vnd.github.raw+json"])
-                .output()
-            else {
-                continue;
+    let check_org_repo = policy_rep
+        .test_hints
+        .iter()
+        .any(|h| h == "check_org_wide_policy_repo");
+    let mut org_repos: Vec<(&str, &[&str])> = vec![(".github", &["", ".github/"])];
+    if check_org_repo {
+        org_repos.push(("organization", &[""]));
+    }
+
+    for (org_repo, prefixes) in org_repos {
+        for &dir_prefix in prefixes {
+            let list_ep = if dir_prefix.is_empty() {
+                format!("repos/{owner}/{org_repo}/contents")
+            } else {
+                format!("repos/{owner}/{org_repo}/contents/.github")
             };
-            if !out.status.success() || out.stdout.is_empty() {
+            let Ok(list_out) = Command::new("gh").args(["api", &list_ep]).output() else {
+                return;
+            };
+            if !list_out.status.success() || list_out.stdout.is_empty() {
+                if dir_prefix.is_empty() {
+                    break;
+                }
                 continue;
             }
-            let content = String::from_utf8_lossy(&out.stdout);
-            policy::audit_remote_doc(policy_rep, &format!("org:{owner}/.github/{rel}"), &content);
-            if matches!(
-                policy_rep.eligibility,
-                policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
-            ) {
-                return;
+            let listing = String::from_utf8_lossy(&list_out.stdout);
+            for fname in matching_org_policy_files(&listing) {
+                let rel = format!("{dir_prefix}{fname}");
+                let ep = format!("repos/{owner}/{org_repo}/contents/{rel}");
+                let Ok(out) = Command::new("gh")
+                    .args(["api", &ep, "-H", "Accept: application/vnd.github.raw+json"])
+                    .output()
+                else {
+                    continue;
+                };
+                if !out.status.success() || out.stdout.is_empty() {
+                    continue;
+                }
+                let content = String::from_utf8_lossy(&out.stdout);
+                policy::audit_remote_doc(
+                    policy_rep,
+                    &format!("org:{owner}/{org_repo}/{rel}"),
+                    &content,
+                );
+                if matches!(
+                    policy_rep.eligibility,
+                    policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+                ) {
+                    return;
+                }
             }
         }
+    }
+}
+
+/// Count `(open_sampled, external_open)` from `gh api repos/<slug>/pulls?state=open&per_page=10 --jq "[.[] | {author_association}]"`.
+pub fn parse_pr_openness_json(raw: &str) -> (usize, usize) {
+    let mut sampled = 0usize;
+    let mut external = 0usize;
+    for key in ["author_association", "authorAssociation"] {
+        let needle = format!("\"{key}\":");
+        let mut rest = raw;
+        while let Some(pos) = rest.find(&needle) {
+            let slice = &rest[pos..];
+            if let Some(assoc) = json::extract_str_field(slice, key) {
+                sampled += 1;
+                if matches!(
+                    assoc.as_str(),
+                    "NONE" | "FIRST_TIME_CONTRIBUTOR" | "CONTRIBUTOR" | "FIRST_TIMER"
+                ) {
+                    external += 1;
+                }
+            }
+            rest = &rest[pos + needle.len()..];
+        }
+        if sampled > 0 {
+            break;
+        }
+    }
+    (sampled, external)
+}
+
+/// Checks whether the repository currently has open external PRs and records a non-blocking advisory hint
+/// when 0 open PRs or only maintainer/member PRs exist (e.g. repos with `CreatePullRequest` restrictions).
+pub fn check_pr_openness(slug: &str, policy_rep: &mut policy::PolicyReport) {
+    let endpoint = format!("repos/{slug}/pulls?state=open&per_page=10");
+    let Ok(out) = Command::new("gh")
+        .args(["api", &endpoint, "--jq", "[.[] | {author_association}]"])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if !trimmed.starts_with('[') {
+        return;
+    }
+    let (sampled, external) = parse_pr_openness_json(trimmed);
+    let hint = if sampled == 0 {
+        Some("no_open_prs_check_pr_restrictions")
+    } else if external == 0 {
+        Some("no_external_open_prs_check_pr_restrictions")
+    } else {
+        None
+    };
+    if let Some(h) = hint
+        && !policy_rep.test_hints.iter().any(|x| x == h)
+    {
+        policy_rep.test_hints.push(h.to_string());
     }
 }
 
@@ -529,6 +659,12 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
             policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
         ) {
             fetch_org_policy_docs(&effective_slug, &mut policy_rep);
+        }
+        if !matches!(
+            policy_rep.eligibility,
+            policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+        ) {
+            check_pr_openness(&effective_slug, &mut policy_rep);
         }
     }
     let policy_json = policy::report_to_json(&policy_rep);
@@ -646,14 +782,24 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     fs::write(&sarif_path, format!("{sarif_json}\n")).map_err(|e| e.to_string())?;
 
     let candidates = parse_top_candidates(&consensus_json);
+    let hints_line = if policy_rep.test_hints.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "- **Policy / PR Hints**: `{}`\n",
+            policy_rep.test_hints.join("`, `")
+        )
+    };
     let mut md = format!(
         "# deepbug v{} Hunt Report — {}\n\n\
          - **Policy Eligibility**: `{}`\n\
+         {}\
          - **Indexed**: {} files, {} symbols -> {} shards (callees: {}, call-sites: {})\n\
          - **Top Candidates**: {}\n\n",
         env!("CARGO_PKG_VERSION"),
         effective_slug,
         policy_rep.eligibility.as_str(),
+        hints_line,
         stats.files_indexed,
         stats.symbols_indexed,
         stats.shards_written,
@@ -894,5 +1040,66 @@ mod tests {
         let listing = r#"[{"name":"CODE_OF_CONDUCT.md"},{"name":"CONTRIBUTING.md"},{"name":"contributing.md"},{"name":"AI_POLICY.md"},{"name":"FUNDING.yml"},{"name":"AGENTS.md"}]"#;
         let files = matching_org_policy_files(listing);
         assert_eq!(files, vec!["CONTRIBUTING.md", "AI_POLICY.md", "AGENTS.md"]);
+    }
+
+    #[test]
+    fn dupe_search_keeps_receiver_when_method_name_is_generic() {
+        assert_eq!(
+            candidate_dupe_search_query(
+                "crossbeam-queue/src/seg_queue.rs",
+                "[glm54_results c=8 IntoIter::next L843-L846] oob read"
+            ),
+            Some("IntoIter OR seg_queue".into())
+        );
+        assert_eq!(
+            candidate_dupe_search_query(
+                "src/execution/AsyncWorkTracker.ts",
+                "[glm54_results c=9 AsyncWorkTracker.add L19] sync thenable"
+            ),
+            Some("AsyncWorkTracker".into())
+        );
+        // Go pointer receivers, Rust generic receivers, and trailing-colon line numbers
+        assert_eq!(
+            candidate_dupe_search_query(
+                "pkg/client.go",
+                "[glm54_results c=8 (*Client).Read L42] bug"
+            ),
+            Some("Client".into())
+        );
+        assert_eq!(
+            candidate_dupe_search_query(
+                "crossbeam-queue/src/seg_queue.rs",
+                "[glm54_results c=8 SegQueue<T>::push L42] bug"
+            ),
+            Some("SegQueue OR seg_queue".into())
+        );
+        assert_eq!(
+            candidate_dupe_search_query("src/tz.py", "[glm54_results c=8 L123:] bug"),
+            Some("tz".into())
+        );
+        assert_eq!(
+            candidate_dupe_search_query(
+                "src/dateutil/rrule.py",
+                "[glm54_results c=9 rrulebase.__getitem__ L164] stop 0"
+            ),
+            Some("__getitem__ OR rrule".into())
+        );
+    }
+
+    #[test]
+    fn pr_openness_parser_counts_sampled_and_external_associations() {
+        assert_eq!(parse_pr_openness_json("[]"), (0, 0));
+        assert_eq!(
+            parse_pr_openness_json(
+                r#"[{"author_association":"MEMBER"},{"author_association":"OWNER"}]"#
+            ),
+            (2, 0)
+        );
+        assert_eq!(
+            parse_pr_openness_json(
+                r#"[{"author_association":"MEMBER"},{"author_association":"NONE"},{"author_association":"CONTRIBUTOR"}]"#
+            ),
+            (3, 2)
+        );
     }
 }

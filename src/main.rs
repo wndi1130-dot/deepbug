@@ -91,6 +91,12 @@ fn main() -> ExitCode {
                     ) {
                         hunt::fetch_org_policy_docs(&effective_slug, &mut rep);
                     }
+                    if !matches!(
+                        rep.eligibility,
+                        policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+                    ) {
+                        hunt::check_pr_openness(&effective_slug, &mut rep);
+                    }
                 }
                 println!("{}", policy::report_to_json(&rep));
             }
