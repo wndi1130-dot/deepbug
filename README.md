@@ -1,10 +1,10 @@
-# `deepbug` v2.5.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
+# `deepbug` v2.6.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
 
 > **Zero-unsafe (`#![forbid(unsafe_code)]`), zero-external-dependency pure Rust `std` orchestrator** for governance-safe, execution-grounded bug hunting across **Rust, TypeScript/JavaScript, Python, and Go**.
-> Empirically hardened across **102 consecutive 100%-OK `deepbug hunt` runs (`7,138 / 7,138` shards = 100.0% completion, 0.00% shard failure)** producing **42 Tier-0 flagship PRs (67 total OSS PRs)** and **75 zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
+> Empirically hardened across **122 consecutive 100%-OK `deepbug hunt` runs (`8,356 / 8,356` shards = 100.0% completion, 0.00% shard failure)** producing **47 Tier-0 flagship PRs (72 total OSS PRs; 2 Tier-0 merges including `nushell#20381` & `skim#1263` in `v6.0.0`, 18 total merges)** and **94+ zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
 
 - **Benchmark Survey & FP Taxonomy**: [`docs/BENCHMARKS_AND_SURVEY.md`](docs/BENCHMARKS_AND_SURVEY.md)
-- **Empirical Telemetry Dataset (210+ logged events across 100+ repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
+- **Empirical Telemetry Dataset (240+ logged events across 140+ repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
 
 ---
 
@@ -21,12 +21,13 @@ Single-model "dump a file into an LLM and find bugs" scripts fail in Tier-0 open
 ## End-to-End Architecture (Stages 0 → 6)
 
 ```text
-Stage 0: `deepbug policy-gate` (v2.5.0)
-         Windows 1-line git symlink resolver + Markdown emphasis/link normalization (`*`, `` ` ``, `[`, `]`)
+Stage 0: `deepbug policy-gate` (v2.6.0)
+         Windows `\\?\` verbatim-safe relative & git-symlink stub resolver + Markdown emphasis/link normalization (`*`, `` ` ``, `[`, `]`)
          + 1-hop relative & root-relative `.md`/`.mdx` policy link crawler (`canon_root`-bounded)
          + org-level `<owner>/.github` & `<owner>/organization` community health policy scan via canonical slug
          + sparse-checkout remote `docs/CONTRIBUTING.md` fallback + external-PR openness check (`gh api`)
          + undocumented anti-automation auto-close bot detector (`check_autoclose_bot` via closed unmerged PR labels)
+         + clause/word-boundary-scoped unmaintained-repo guard + `ai_policy_file_unmatched` advisory hint
          + anti-honeypot / vouch / auto-close / human-opened / GPG signing / `pr_template_headings` / `test_hints` extractor
          -> HARD_BLOCKED / HUMAN_DESC_ONLY aborts before spending a single token
    │
@@ -130,14 +131,21 @@ Every false-positive class below was caught live on Tier-0 repos and turned into
 | Wave 18–21 Multi-Lang (`7 Tier-0 Repos`, ★345k+: `vector`, `bat`, `tokio`, `hono`, `fastapi`, `prometheus`, `vite`) | `deepbug v2.0.0` (Rust + TS + Python + Go) | **640** | **640/640 (100.0%)** | `30–116s` | **100% precision on `fastapi`/`vite`; 0 FP on `tokio`** | **27 healthy runs (`1,822/1,822`) · 16 total zero-shot PR rediscoveries (`prometheus#21050`, `vite#24449`) · 5 more Tier-0 PRs (`qdrant#12453`, `helix#16619`, `deno#37472`, `bat#4391`, `ast-grep#3257`) · 3 verified Go zero-days** |
 | Wave 23–30 Multi-Lang (`31 Tier-0 Repos`: `tokenizers`, `tantivy`, `aichat`, `ouch`, `shiki`, `typer`, `starlette`, `sqlmodel`, `date-fns`, `h3`, `just`, `serde`, `tokio`, `valibot`, `zod`, `httpx`, `fastmcp`, `msgspec`, `uvicorn`, `immer`, `rayon`, `aiohttp`, `effect`, `marked`, `loguru`, `tree-sitter`, `image`, `cargo-deny`, `click`, `fastapi`, `bat`) | `deepbug v2.1.0 -> v2.2.0` (Rust + TS + Python) | **2,404** | **2,404/2,404 (100.0%)** | `11–66s` | **0 FP on `tokio`/`effect`/`loguru`; 0 policy violations** | **58 consecutive 100%-OK runs (`4,226/4,226` shards, 0.00% failure!) · 34 total zero-shot PR rediscoveries (`cargo-deny` ×5, `valibot#1858`, `h3#1759`, `fastapi#16385`, `sqlmodel#2090`, `date-fns#4750`) · +5 Tier-0 PRs (`tokenizers#2951`, `aichat#1573`, `aichat#1574`, `tantivy#3404`, `shiki#1416`)** |
 | Wave 31–35 Multi-Lang (`16 Tier-0 Repos`: `urllib3`, `ofetch`, `tracing`, `httpx`, `uvicorn`, `fastify`, `typebox`, `ufo`, `serde_json`, `tower`, `express`, `ky`, `http`, `rayon`, `axios`, `koa`) | `deepbug v2.2.0 -> v2.3.0` (Rust + TS/JS + Python) | **1,032** | **1,032/1,032 (100.0%)** | `26–60s` | **0 FP on `typebox`/`serde_json`/`koa`; 100% precision on `ofetch`/`ufo`/`tower`** | **74 consecutive 100%-OK runs (`5,258/5,258` shards, 0.00% failure!) · 52 total zero-shot PR rediscoveries (`ofetch` 3/3, `ufo` 3/3, `tower` 2/2, `urllib3` ×3, `express#7637`) · +6 Tier-0 PRs (`ouch#1188`, `tantivy#3405`, `urllib3#5547`, `aichat#1575`, `tracing#3751`, `http#911`)** |
-| Wave 36–43 Multi-Lang (`28 Tier-0 Repos`: `redis-py`, `graphql-js`, `crossbeam`, `petgraph`, `flate2`, `pyyaml`, `dateutil`, `rollup`, `websockets`, `luxon`, `date-fns`, `ramda`, `nom`, `hashbrown`, `serde`, `tenacity`, `minijinja`, `lettre`, `tower-http`, `h3`, `immer`, `nanoid`, `superjson`, `pyjwt`, etc.) | `deepbug v2.3.0 -> v2.5.0` (Rust + TS/JS + Python) | **1,880** | **1,880/1,880 (100.0%)** | `30–81s` | **100% real-bug precision on `pyyaml` (5/5), `tenacity` (1/1), `pyjwt` (3/3); 0 FP on `hashbrown`/`tower-http`/`flate2`** | **102 consecutive 100%-OK runs (`7,138/7,138` shards, 0.00% failure!) · 75 total zero-shot PR rediscoveries · +5 Tier-0 PRs (`redis-py#4889`, `graphql-js#5401`, `nom#1900`, `minijinja#1143`, `lettre#1215`) · 0 policy violations (auto-caught `h3`/`ofetch` auto-close bot, `websockets`, `eemeli/yaml`, `dateutil`, `more-itertools`, `image-rs`)** |
+| Wave 36–43 Multi-Lang (`28 Tier-0 Repos`: `redis-py`, `graphql-js`, `crossbeam`, `petgraph`, `flate2`, `pyyaml`, `dateutil`, `rollup`, `websockets`, `luxon`, `date-fns`, `ramda`, `nom`, `hashbrown`, `serde`, `tenacity`, `minijinja`, `lettre`, `tower-http`, `h3`, `immer`, `nanoid`, `superjson`, `pyjwt`, etc.) | `deepbug v2.3.0 -> v2.5.0` (Rust + TS/JS + Python) | **1,880** | **1,880/1,880 (100.0%)** | `30–81s` | **100% real-bug precision on `pyyaml` (5/5), `tenacity` (1/1), `pyjwt` (3/3); 0 FP on `hashbrown`/`tower-http`/`flate2`** | **102 consecutive 100%-OK runs (`7,138/7,138` shards, 0.00% failure!) · 75 total zero-shot PR rediscoveries · +5 Tier-0 PRs (`redis-py#4889`, `graphql-js#5401`, `nom#1900`, `minijinja#1143`, `lettre#1215`) · 0 policy violations** |
+| Wave 44–48 Multi-Lang (`20 Tier-0 Repos`: `rust-url`, `cc-rs`, `socket2`, `node-lru-cache`, `valibot`, `cheerio`, `msgspec`, `cachetools`, `validator.js`, `uuid`, `mio`, `aiofiles`, `ws`, `markdown-it`, `prost`, `h2`, `yup`, `multer`, `babel`, `semver`) | `deepbug v2.5.0 -> v2.6.0` (Rust + TS/JS + Python) | **1,218** | **1,218/1,218 (100.0%)** | `30–60s` | **100% real-bug precision on `validator.js`, `mio`, `yup`; 0 FP on `h2`/`multer`/`semver`/`cachetools`** | **122 consecutive 100%-OK runs (`8,356/8,356` shards, 0.00% failure!) · 94+ zero-shot PR rediscoveries · +5 Tier-0 PRs (`superjson#400`, `socket2#723`, `cheerio#5994`, `validator.js#3034`, `prost#1492`) · 2nd Tier-0 merge (`skim#1263` in `v6.0.0`) · 0 policy violations (auto-blocked `marshmallow`, `quick-xml`, `commander.js`, `chrono`, `markdown-it`)** |
 | Stage 3 Falsifier | Vertex `gemini-3-flash-preview` (6-Gate) | 9 HTTP 200 | **9/9 (100%)** | `~2–6s` | — | **100% accuracy (5/5 TP, 3/3 FP killed, 1/1 patched)** at ~$0.01/finding |
 
 ---
 
-## Tier-0 Flagship PRs Produced with `deepbug` (42 PRs, Gated by Fail-First `F -> P` & Independent Review)
+## Tier-0 Flagship PRs Produced with `deepbug` (47 PRs, Gated by Fail-First `F -> P` & Independent Review)
 
 - **MERGED**: [`nushell/nushell#20381`](https://github.com/nushell/nushell/pull/20381) (★41.5k): `nu-explore/explore_config` UTF-8 char count fix — live-PTY verified & **merged into `main`** by core maintainer `fdncred` (15/15 CI green).
+- **MERGED (`v6.0.0`)**: [`skim-rs/skim#1263`](https://github.com/skim-rs/skim/pull/1263) (★7.1k): `simple_match` absolute `start_idx` fix — **merged into `main` & shipped in `skim v6.0.0`** by owner `LoricAndre` (CodeRabbit Minimal Risk 1/5).
+- [`rust-lang/socket2#723`](https://github.com/rust-lang/socket2/pull/723) (★1.4k): Windows `TCP_KEEPIDLE`/`TCP_KEEPINTVL` millisecond-to-second conversion (`into_secs`, catching pre-release 1,000× regression from `#717`; live Windows Fail-First `200000s vs 200s` -> **56/56 major CI jobs GREEN**, Neon XHigh `0`).
+- [`cheeriojs/cheerio#5994`](https://github.com/cheeriojs/cheerio/pull/5994) (★29.5k): `decodeStream`/`fromURL` shallow-cloning caller `encoding` options to prevent `Object.freeze` `TypeError` (1,059/1,059 PASS, **CodeRabbit + Greptile + cubic + Codex + Neon XHigh 5-way 0 findings**).
+- [`validatorjs/validator.js#3034`](https://github.com/validatorjs/validator.js/pull/3034) (★23.0k): `isEmail` rejecting single-double-quote local part `'"@example.com'` (`user.length >= 2`; Fail-First 3/3 -> **14/14 CI ALL GREEN across Node 8–24 + CodeQL + 100% Codecov**, Neon XHigh `0`).
+- [`tokio-rs/prost#1492`](https://github.com/tokio-rs/prost/pull/1492) (★3.9k): `prost-derive` `Field::clear()` restoring custom `default` values for plain/required `String`/`Vec<u8>`/`Bytes` fields (Fail-First -> `no_std` + `clippy -D warnings` 0 + `rustfmt` 0, Neon XHigh `0`).
+- [`ravionhq/superjson#400`](https://github.com/ravionhq/superjson/pull/400) (★5.3k): Null-prototype maps (`Object.create(null)`) for transformer and typed-array lookups preventing `Object.prototype` key hits (100/100 PASS, `tsc` 0, Neon XHigh `0`).
 - [`redis/redis-py#4889`](https://github.com/redis/redis-py/pull/4889) (★13.4k): Sync & async cluster `MULTI/EXEC` `EMPTY_RESPONSE` vs error separation (**Codex Bot `has_any_findings=false`**, core maintainer `@vladvildanov` acknowledged, 281 passed, Neon XHigh P2s fixed).
 - [`graphql/graphql-js#5401`](https://github.com/graphql/graphql-js/pull/5401) (★20.3k): `AsyncWorkTracker` synchronous & custom thenable pending-work count guard + `collectListValue` `Promise.resolve` normalization (**552/552 PASS**, 100/100/100% line/branch/func cov, Neon XHigh P2 fixed).
 - [`rust-bakery/nom#1900`](https://github.com/rust-bakery/nom/pull/1900) (★10.5k, **Fixes `#1528`**): Overflow-free byte-count math & `bit_offset >= 8` normalization in `bits::{complete,streaming}::take` (debug & release Fail-First -> 212 lib + 15 issues + `no_std` PASS, Neon XHigh v2 `0`).
@@ -166,7 +174,7 @@ Every false-positive class below was caught live on Tier-0 repos and turned into
 - [`orhun/git-cliff#1724`](https://github.com/orhun/git-cliff/pull/1724) & [`#1725`](https://github.com/orhun/git-cliff/pull/1725) (★12.5k): Skipped-tag `previous_release` fix + `variant`-amplified 4-remote `urlencoding::encode(ref_name)` — **118/118 CI green each, 100% Codecov**.
 - [`GitoxideLabs/gitoxide#3450`](https://github.com/GitoxideLabs/gitoxide/pull/3450) (★12.3k): `gix-parallel` `Some(0)` & `1<<(BITS-1)` release div-by-zero fix (Codex review 3/3 addressed, native CI green).
 - [`seanmonstar/reqwest#3174`](https://github.com/seanmonstar/reqwest/pull/3174) (★12.1k, **Fixes `#1636`**): Multi-valued `default_headers` & `merge_headers` across native/blocking + `wasm32-unknown-unknown`.
-- [`skim-rs/skim#1263`](https://github.com/skim-rs/skim/pull/1263) & [`#1264`](https://github.com/skim-rs/skim/pull/1264) (★7.1k): `simple_match` absolute `start_idx` (**CodeRabbit Minimal Risk 1/5, 0 comments; owner `LoricAndre`: *"changes look sound"***) + `tui/input.rs` UTF-8 word-op panics & `delete(-1)` cursor jump (**Neon XHigh ∩ CodeRabbit 100% concordance**).
+- [`skim-rs/skim#1264`](https://github.com/skim-rs/skim/pull/1264) (★7.1k): `tui/input.rs` UTF-8 word-op panics & `delete(-1)` cursor jump (**Neon XHigh ∩ CodeRabbit 100% concordance**, owner polish commit pushed for merge).
 - [`sharkdp/pastel#338`](https://github.com/sharkdp/pastel/pull/338) (★6.7k): `Color::from_u32` alpha normalization (`f64::from(a) / 255.0`).
 - [`dalance/procs#1031`](https://github.com/dalance/procs/pull/1031) (★6.3k): `variant`-amplified 5-site port-trim fix across Linux/macOS/Windows.
 
