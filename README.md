@@ -1,10 +1,10 @@
-# `deepbug` v2.7.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
+# `deepbug` v2.8.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
 
 > **Zero-unsafe (`#![forbid(unsafe_code)]`), zero-external-dependency pure Rust `std` orchestrator** for governance-safe, execution-grounded bug hunting across **Rust, TypeScript/JavaScript, Python, and Go**.
-> Empirically hardened across **139 consecutive 100%-OK `deepbug hunt` runs (`9,400+` shards = 100.0% completion, 0.00% shard failure)** producing **50 Tier-0 flagship PRs (75 total OSS PRs; 2 Tier-0 merges including `nushell#20381` & `skim#1263` in `v6.0.0`, 18 total merges)** and **108+ zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
+> Empirically hardened across **154 consecutive 100%-OK `deepbug hunt` runs (`10,200+` shards = 100.0% completion, 0.00% shard failure)** producing **52 Tier-0 flagship PRs (77 total OSS PRs; 3 Tier-0 merges including `nushell#20381`, `skim#1263` in `v6.0.0`, and `ouch#1188`; 19 total merges)** and **110+ zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
 
 - **Benchmark Survey & FP Taxonomy**: [`docs/BENCHMARKS_AND_SURVEY.md`](docs/BENCHMARKS_AND_SURVEY.md)
-- **Empirical Telemetry Dataset (280+ logged events across 155+ repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
+- **Empirical Telemetry Dataset (302 logged events across 167 repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
 
 ---
 
@@ -21,17 +21,17 @@ Single-model "dump a file into an LLM and find bugs" scripts fail in Tier-0 open
 ## End-to-End Architecture (Stages 0 → 6)
 
 ```text
-Stage 0: `deepbug policy-gate` (v2.7.0)
+Stage 0: `deepbug policy-gate` (v2.8.0)
          Windows `\\?\` verbatim-safe relative & git-symlink stub resolver + Markdown emphasis/link normalization (`*`, `` ` ``, `[`, `]`)
          + 1-hop relative & root-relative `.md`/`.mdx` policy link crawler (`canon_root`-bounded)
          + org-level `<owner>/.github` & `<owner>/organization` community health policy scan via canonical slug
          + sparse-checkout remote `docs/CONTRIBUTING.md` fallback + external-PR openness check (`gh api`)
          + undocumented anti-automation auto-close bot detector (`check_autoclose_bot` via closed unmerged PR labels)
-         + clause/word-boundary-scoped unmaintained-repo guard + `ai_policy_file_unmatched` advisory hint
+         + clause/word-boundary-scoped unmaintained & end-of-maintenance repo guard + `ai_policy_file_unmatched` advisory hint
          + anti-honeypot / vouch / human-attestation / auto-close / human-opened / signed-commit / `pr_template_headings` / `test_hints` extractor
          -> HARD_BLOCKED / HUMAN_DESC_ONLY aborts before spending a single token
    │
-Stage 1: `deepbug slice` (v2.7.0: cross-language import-alias resolution + `ScopeTracker` member vs free-fn disambiguation + O(1) inverted callsite index + concrete `impl` body prioritization + demo/sandbox exclusion)
+Stage 1: `deepbug slice` (v2.8.0: cross-language import-alias resolution with Python backslash continuations & TS `type as as` + `ScopeTracker` multiline-string & generic anonymous `class<T>` + O(1) inverted callsite index + concrete `impl` body prioritization + demo/sandbox/benchmark exclusion)
          Repo-wide symbol index + bare-call import-alias resolution (Python `from ... import a as b`, TS/JS `import { a as b }` skipping type-only imports, Rust brace-grouped `use ... as b`)
          + module-qualified & out-of-window same-file callee injection + cross-file caller sites + SZZ git-log hotspot signals + RFCScan `disproof_attempt`
    │
@@ -134,14 +134,18 @@ Every false-positive class below was caught live on Tier-0 repos and turned into
 | Wave 36–43 Multi-Lang (`28 Tier-0 Repos`: `redis-py`, `graphql-js`, `crossbeam`, `petgraph`, `flate2`, `pyyaml`, `dateutil`, `rollup`, `websockets`, `luxon`, `date-fns`, `ramda`, `nom`, `hashbrown`, `serde`, `tenacity`, `minijinja`, `lettre`, `tower-http`, `h3`, `immer`, `nanoid`, `superjson`, `pyjwt`, etc.) | `deepbug v2.3.0 -> v2.5.0` (Rust + TS/JS + Python) | **1,880** | **1,880/1,880 (100.0%)** | `30–81s` | **100% real-bug precision on `pyyaml` (5/5), `tenacity` (1/1), `pyjwt` (3/3); 0 FP on `hashbrown`/`tower-http`/`flate2`** | **102 consecutive 100%-OK runs (`7,138/7,138` shards, 0.00% failure!) · 75 total zero-shot PR rediscoveries · +5 Tier-0 PRs (`redis-py#4889`, `graphql-js#5401`, `nom#1900`, `minijinja#1143`, `lettre#1215`) · 0 policy violations** |
 | Wave 44–48 Multi-Lang (`20 Tier-0 Repos`: `rust-url`, `cc-rs`, `socket2`, `node-lru-cache`, `valibot`, `cheerio`, `msgspec`, `cachetools`, `validator.js`, `uuid`, `mio`, `aiofiles`, `ws`, `markdown-it`, `prost`, `h2`, `yup`, `multer`, `babel`, `semver`) | `deepbug v2.5.0 -> v2.6.0` (Rust + TS/JS + Python) | **1,218** | **1,218/1,218 (100.0%)** | `30–60s` | **100% real-bug precision on `validator.js`, `mio`, `yup`; 0 FP on `h2`/`multer`/`semver`/`cachetools`** | **122 consecutive 100%-OK runs (`8,356/8,356` shards, 0.00% failure!) · 94+ zero-shot PR rediscoveries · +6 Tier-0 PRs (`superjson#400`, `socket2#723`, `cheerio#5994`, `validator.js#3034`, `prost#1492`, `yup#2400`) · 2nd Tier-0 merge (`skim#1263` in `v6.0.0`) · 0 policy violations** |
 | Wave 49–52 Multi-Lang (`17 Tier-0 Repos`: `dayjs`, `ajv`, `jose`, `jsonschema`, `moka`, `indexmap`, `DOMPurify`, `path-to-regexp`, `itertools`, `tempfile`, `tomlkit`, `thiserror`, `marked`, `bytes`, `rust-url`, `packaging`, `sqlparse`) | `deepbug v2.6.0 -> v2.7.0` (Rust + TS/JS + Python) | **1,044+** | **100.0%** | `30–89s` | **0 FP on `indexmap`/`path-to-regexp`/`tempfile`; 100% precision on `itertools`/`bytes`/`thiserror`** | **139 consecutive 100%-OK runs (`9,400+` shards, 0.00% failure!) · 108+ zero-shot PR rediscoveries · +2 Tier-0 PRs (`moka#641`, `thiserror#482` 9/9 CI ALL GREEN!) · 0 policy violations (blocked `ajv`/`jsonschema`/`DOMPurify`/`tomlkit`/`sqlparse`)** |
+| Wave 53–55 Multi-Lang (`15 Tier-0 Repos`: `rayon`, `handlebars.js`, `rust-base64`, `bitflags`, `parking_lot`, `rand`, `crossbeam`, `qs`, `minimatch`, `petgraph`, `cookie`, `serde_json`, `rust-csv`, `postcss`, `picomatch`) | `deepbug v2.7.0 -> v2.8.0` (Rust + TS/JS) | **800+** | **100.0%** | `24–94s` | **0 FP on `bitflags`/`qs`/`cookie`/`serde_json`; 100% precision on `handlebars.js`/`rust-base64`** | **154 consecutive 100%-OK runs (`10,200+` shards, 0.00% failure!) · 110+ zero-shot PR rediscoveries (`picomatch#287`, `postcss#2171`) · 3rd Tier-0 merge (`ouch#1188` one-shot approved) · +2 Tier-0 PRs (`handlebars.js#2209`, `rust-base64#332` 5/5 CircleCI GREEN!) · blocked `time`/`requests`/`structlog`/`jinja` pre-hunt** |
 | Stage 3 Falsifier | Vertex `gemini-3-flash-preview` (6-Gate) | 9 HTTP 200 | **9/9 (100%)** | `~2–6s` | — | **100% accuracy (5/5 TP, 3/3 FP killed, 1/1 patched)** at ~$0.01/finding |
 
 ---
 
-## Tier-0 Flagship PRs Produced with `deepbug` (50 PRs, Gated by Fail-First `F -> P` & Independent Review)
+## Tier-0 Flagship PRs Produced with `deepbug` (52 PRs, Gated by Fail-First `F -> P` & Independent Review)
 
+- **MERGED**: [`ouch-org/ouch#1188`](https://github.com/ouch-org/ouch/pull/1188) (★4.0k): `rar_volumes` UTF-8 char-boundary panic fix — **one-shot `APPROVED` & merged into `main`** by maintainer `valoq` (17/17 CI green, 53/53 tests, Neon XHigh `P0=0, P1=0`).
 - **MERGED**: [`nushell/nushell#20381`](https://github.com/nushell/nushell/pull/20381) (★41.5k): `nu-explore/explore_config` UTF-8 char count fix — live-PTY verified & **merged into `main`** by core maintainer `fdncred` (15/15 CI green).
 - **MERGED (`v6.0.0`)**: [`skim-rs/skim#1263`](https://github.com/skim-rs/skim/pull/1263) (★7.1k): `simple_match` absolute `start_idx` fix — **merged into `main` & shipped in `skim v6.0.0`** by owner `LoricAndre` (CodeRabbit Minimal Risk 1/5).
+- [`marshallpierce/rust-base64#332`](https://github.com/marshallpierce/rust-base64/pull/332) (Core Rust crate): `EncoderWriter::write_final_leftovers` clearing `extra_input_occupied_len` before `write_all_encoded_output()?` so retrying `finish()` (or `Drop`) after a transient I/O error does not re-encode and duplicate final bytes (`b"YQ==YQ=="` -> `b"YQ=="`; **5/5 CircleCI ALL GREEN** across MSRV 1.81/`1.86.0`/stable/beta/nightly, Neon XHigh `0/0/0`).
+- [`handlebars-lang/handlebars.js#2209`](https://github.com/handlebars-lang/handlebars.js/pull/2209) (★18.7k): `AST.helpers.scopedId` anchoring the alternation and requiring separator/end-of-string after `this` (`/^(?:\.|this(?=[./]|$))/`) so identifiers like `foo-this` and `this-foo` resolve helpers, block params, and `compat` parent lookups (Fail-First -> 19/19 suites 607/607 PASS, `oxfmt`/`oxlint`/`tstyche` 66/66/`eslint` 0, Neon XHigh `0/0/0`).
 - [`dtolnay/thiserror#482`](https://github.com/dtolnay/thiserror/pull/482) (★5.7k): `impl/src/fallback.rs` splicing existing `where`-clause predicates into the single `where` clause of the fallback `Error` impl instead of emitting duplicate `where` tokens (Fail-First `nightly trybuild` UI -> **9/9 CI ALL GREEN on first push** including `nightly`/`beta`/`stable`/`MSRV 1.77`/`docs-rs`/`Miri`, pedantic clippy 0, Neon XHigh `0`).
 - [`moka-rs/moka#641`](https://github.com/moka-rs/moka/pull/641) (★2.8k): `sync::Cache::get_or_try_insert_with_hash_by_ref_and_fun` forwarding `need_key` on cache hit so `entry_by_ref().or_try_insert_with()` no longer panics with `Bug: Key is None` in `Entry::key()`/`Debug` (Fail-First panic -> `entry_api_sync` 7/7 PASS, `fmt`/`clippy -D warnings` 0, Neon XHigh `0`).
 - [`jquense/yup#2400`](https://github.com/jquense/yup/pull/2400) (★23.0k): `sortFields` using `Map<string, Set<string>>` instead of `${a}-${b}` hyphen-joined keys to prevent `excludedEdges` collisions (Fail-First sync+async -> 28/28 suites 869/869 PASS, ESLint/`tsc` 0, Neon XHigh P2 fixed).
@@ -159,7 +163,6 @@ Every false-positive class below was caught live on Tier-0 repos and turned into
 - [`tokio-rs/tracing#3751`](https://github.com/tokio-rs/tracing/pull/3751) (★21.0k): `tracing-mock` `MockSubscriber` 3-mutex (`expected` -> `spans` -> `current`) ABBA deadlock fix (Fail-First `<1ms` deadlock -> 137/137 PASS, Neon XHigh `0`).
 - [`hyperium/http#911`](https://github.com/hyperium/http/pull/911): `src/uri/scheme.rs` rejecting non-RFC-3986 `b'~'` in `SCHEME_CHARS` (Fail-First -> 150 unit + integration + 229 doctests PASS, Neon XHigh `0`).
 - [`quickwit-oss/tantivy#3404`](https://github.com/quickwit-oss/tantivy/pull/3404) & [`#3405`](https://github.com/quickwit-oss/tantivy/pull/3405) (★16.7k): `top_hits` `from > hits.len()` `Vec::drain` panic + JSON numerical fastfield range-query out-of-range/fractional/`NaN`/f64-rounding boundaries (**both Codex Bot `has_any_findings=false`**, Neon XHigh v3 `0`).
-- [`ouch-org/ouch#1188`](https://github.com/ouch-org/ouch/pull/1188) (★4.0k): `rar_volumes` UTF-8 char-boundary panic fix (**17/17 executed CI jobs PASS**, 53/53 PASS, Neon XHigh `P0=0, P1=0`).
 - [`huggingface/tokenizers#2951`](https://github.com/huggingface/tokenizers/pull/2951) (★11.5k): `Sequence::is_deepseek` rejecting trailing non-None children (`tk-encode` 230/230 + `fancy-regex`, clippy 0, Neon XHigh `0`).
 - [`shikijs/shiki#1416`](https://github.com/shikijs/shiki/pull/1416) (★14.0k): `GrammarState.getScopes()` guarding nullish `stack` before `stack.parent` dereference (**10/10 CI ALL GREEN**, Vitest + ESLint 0, Neon XHigh `0`).
 - [`sigoden/aichat#1573`](https://github.com/sigoden/aichat/pull/1573), [`#1574`](https://github.com/sigoden/aichat/pull/1574) & [`#1575`](https://github.com/sigoden/aichat/pull/1575) (★10.7k): REPL `split_args_text` UTF-8 byte offsets + Claude & Bedrock streaming tool-call state reset + OpenAI/Azure OpenAI `api_base` trailing-slash normalization (variant-amplified; 23/23 PASS, Neon XHigh `0`).

@@ -39,6 +39,8 @@ const SKIP_DIRS: &[&str] = &[
     "fixtures",
     "benches",
     "bench",
+    "benchmarks",
+    "benchmark",
     "examples",
     "example",
     "snapshots",
@@ -80,6 +82,10 @@ fn is_skipped_dir_name(name: &str) -> bool {
         || name.ends_with("_bench")
         || name.ends_with("-benches")
         || name.ends_with("_benches")
+        || name.ends_with("-benchmark")
+        || name.ends_with("_benchmark")
+        || name.ends_with("-benchmarks")
+        || name.ends_with("_benchmarks")
 }
 
 const IGNORE_COMMON_CALLEES: &[&str] = &[
@@ -311,6 +317,7 @@ pub fn collect_all_sources_pub(repo_dir: &Path, out: &mut Vec<SourceFile>) {
 struct Token<'a> {
     text: &'a str,
     line: usize,
+    continued_line: bool,
 }
 
 fn ident_char(c: char) -> bool {
@@ -327,6 +334,7 @@ fn tokenize<'a>(lines: &'a [String], lang: &str) -> Vec<Token<'a>> {
     let word_char = |c: char| ident_char(c) && (!lang.is_empty() || c.is_ascii());
     let mut multiline: Option<&str> = None;
     for (line, source) in lines.iter().enumerate() {
+        let continued_line = multiline.is_some();
         let mut rest = source.as_str();
         while !rest.is_empty() {
             if let Some(end) = multiline {
@@ -389,7 +397,11 @@ fn tokenize<'a>(lines: &'a [String], lang: &str) -> Vec<Token<'a>> {
                 first.len_utf8()
             };
             let (text, tail) = rest.split_at(width);
-            tokens.push(Token { text, line });
+            tokens.push(Token {
+                text,
+                line,
+                continued_line,
+            });
             rest = tail;
         }
     }
@@ -526,6 +538,18 @@ fn clean_qualifier<'a>(lang: &str, ident: &'a str) -> Option<&'a str> {
     Some(ident)
 }
 
+fn skip_py_continuation(tokens: &[Token<'_>], mut idx: usize, cur_line: &mut usize) -> usize {
+    while idx < tokens.len()
+        && tokens[idx].line == *cur_line
+        && tokens[idx].text == "\\"
+        && tokens.get(idx + 1).is_some_and(|t| t.line == *cur_line + 1)
+    {
+        *cur_line = tokens[idx + 1].line;
+        idx += 1;
+    }
+    idx
+}
+
 /// Extracts same-file import aliases (`from .mod import a as b`, `import { a as b }`, `use m::a as b;`)
 /// so callees resolve to the imported symbol instead of a same-named private helper (`FP-1_ImportAliasShadowing`).
 fn extract_import_aliases<'a>(
@@ -540,20 +564,24 @@ fn extract_import_aliases<'a>(
             ("python", "from")
                 if i == 0 || tokens[i - 1].line != tokens[i].line || matches!(prev, ";" | ":") =>
             {
-                let start_line = tokens[i].line;
+                let mut cur_line = tokens[i].line;
                 let mut j = i + 1;
                 let mut qualifier = None;
-                while j < tokens.len() && tokens[j].line == start_line && tokens[j].text != "import"
-                {
+                while j < tokens.len() {
+                    j = skip_py_continuation(tokens, j, &mut cur_line);
+                    if j >= tokens.len() || tokens[j].line != cur_line || tokens[j].text == "import"
+                    {
+                        break;
+                    }
                     if is_ident(tokens[j].text) {
                         qualifier = Some(tokens[j].text);
                     }
                     j += 1;
                 }
-                if word(tokens, j) == "import" {
-                    let import_line = tokens[j].line;
-                    j += 1;
-                    let parenthesized = word(tokens, j) == "(";
+                if j < tokens.len() && tokens[j].line == cur_line && tokens[j].text == "import" {
+                    j = skip_py_continuation(tokens, j + 1, &mut cur_line);
+                    let parenthesized =
+                        j < tokens.len() && tokens[j].line == cur_line && tokens[j].text == "(";
                     if parenthesized {
                         j += 1;
                     }
@@ -563,26 +591,52 @@ fn extract_import_aliases<'a>(
                                 j += 1;
                                 break;
                             }
-                        } else if tokens[j].line != import_line || tokens[j].text == ";" {
-                            break;
-                        }
-                        if is_ident(tokens[j].text)
-                            && word(tokens, j + 1) == "as"
-                            && is_ident(word(tokens, j + 2))
-                        {
-                            let orig = tokens[j].text;
-                            let alias = tokens[j + 2].text;
-                            if alias != orig {
-                                aliases.insert(
-                                    alias,
-                                    ImportAlias {
-                                        target: orig,
-                                        qualifier,
-                                    },
-                                );
+                        } else {
+                            j = skip_py_continuation(tokens, j, &mut cur_line);
+                            if j >= tokens.len()
+                                || tokens[j].line != cur_line
+                                || tokens[j].text == ";"
+                            {
+                                break;
                             }
-                            j += 3;
-                            continue;
+                        }
+                        if is_ident(tokens[j].text) {
+                            let mut c1 = cur_line;
+                            let k1 = if parenthesized {
+                                j + 1
+                            } else {
+                                skip_py_continuation(tokens, j + 1, &mut c1)
+                            };
+                            let mut c2 = c1;
+                            let k2 = if parenthesized {
+                                k1 + 1
+                            } else {
+                                skip_py_continuation(tokens, k1 + 1, &mut c2)
+                            };
+                            let same_line_ok = parenthesized
+                                || (k1 < tokens.len()
+                                    && tokens[k1].line == c1
+                                    && k2 < tokens.len()
+                                    && tokens[k2].line == c2);
+                            if same_line_ok
+                                && word(tokens, k1) == "as"
+                                && is_ident(word(tokens, k2))
+                            {
+                                let orig = tokens[j].text;
+                                let alias = tokens[k2].text;
+                                if alias != orig {
+                                    aliases.insert(
+                                        alias,
+                                        ImportAlias {
+                                            target: orig,
+                                            qualifier,
+                                        },
+                                    );
+                                }
+                                cur_line = c2;
+                                j = k2 + 1;
+                                continue;
+                            }
                         }
                         j += 1;
                     }
@@ -618,7 +672,9 @@ fn extract_import_aliases<'a>(
                             if tokens[j].text == "type" {
                                 let n1 = word(tokens, j + 1);
                                 let n2 = word(tokens, j + 2);
-                                if (is_ident(n1) && n1 != "as") || (n1 == "as" && n2 == "as") {
+                                if (is_ident(n1) && n1 != "as")
+                                    || (n1 == "as" && n2 == "as" && is_ident(word(tokens, j + 3)))
+                                {
                                     j += 2;
                                     if word(tokens, j) == "as" && is_ident(word(tokens, j + 1)) {
                                         j += 2;
@@ -773,11 +829,18 @@ impl ScopeTracker {
     }
 
     fn step(&mut self, tokens: &[Token<'_>], i: usize, lang: &str, lines: &[String]) {
-        let Token { text, line } = tokens[i];
+        let Token {
+            text,
+            line,
+            continued_line,
+        } = tokens[i];
         let prev = i.checked_sub(1).map_or("", |j| tokens[j].text);
         let next = word(tokens, i + 1);
         if lang == "python" {
+            let after_backslash = prev == "\\" && i > 0 && tokens[i - 1].line + 1 == line;
             if (i == 0 || tokens[i - 1].line != line)
+                && !continued_line
+                && !after_backslash
                 && self.paren_depth == 0
                 && self.bracket_depth == 0
             {
@@ -858,7 +921,12 @@ impl ScopeTracker {
                 "class"
                     if web_language(lang)
                         && !matches!(prev, "." | "?.")
-                        && (next == "{" || is_ident(next)) =>
+                        && (next == "{"
+                            || is_ident(next)
+                            || (lang == "typescript"
+                                && next == "<"
+                                && after_group(tokens, i + 1)
+                                    .is_none_or(|end| word(tokens, end) != "("))) =>
                 {
                     self.pending_classes.push((
                         self.depth,
@@ -921,7 +989,7 @@ fn analyze(file: &SourceFile) -> References<'_> {
     let mut scope = ScopeTracker::default();
     let mut i = 0;
     while i < tokens.len() {
-        let Token { text, line } = tokens[i];
+        let Token { text, line, .. } = tokens[i];
         let prev = i.checked_sub(1).map_or("", |j| tokens[j].text);
         scope.step(&tokens, i, lang, &file.lines);
         let next = word(&tokens, i + 1);
@@ -2360,6 +2428,99 @@ mod tests {
         assert!(
             rs_at_blocks.iter().any(|b| b.contains("src/backend.rs")),
             "bare _open() must resolve to real_open: {rs_at_blocks:?}"
+        );
+
+        // 7. Python backslash-continued from-import, uncontinued next-line import guard,
+        // TS `import { type as as }`, Python flush-left multiline string closing line,
+        // TS generic anonymous `class<T> { ... }`, and benchmark directory skipping.
+        assert!(is_skipped_dir_name("benchmark"));
+        assert!(is_skipped_dir_name("benchmarks"));
+        assert!(is_skipped_dir_name("foo-benchmark"));
+        assert!(is_skipped_dir_name("foo_benchmarks"));
+
+        let py_cont = SourceFile {
+            rel_path: "pkg/cont.py".into(),
+            lang: "python",
+            lines: vec![
+                "from .threadpool import \\".into(),
+                "    open as _open".into(),
+                "from .other import \\".into(),
+                "    (close as _close)".into(),
+                "raise ValueError(\"bad\") \\".into(),
+                "from err".into(),
+                "import helper as _helper".into(),
+                "class Path:".into(),
+                "    def render(self):".into(),
+                "        return \"\"\"".into(),
+                "hello".into(),
+                "\"\"\".strip()".into(),
+                "    def _open(self):".into(),
+                "        return _open(self._path)".into(),
+            ],
+        };
+        let py_cont_refs = analyze(&py_cont);
+        assert_eq!(
+            py_cont_refs
+                .aliases
+                .get("_open")
+                .map(|a| (a.qualifier, a.target)),
+            Some((Some("threadpool"), "open"))
+        );
+        assert_eq!(
+            py_cont_refs
+                .aliases
+                .get("_close")
+                .map(|a| (a.qualifier, a.target)),
+            Some((Some("other"), "close"))
+        );
+        assert!(
+            !py_cont_refs.aliases.contains_key("_helper"),
+            "uncontinued next-line `import` after `from err` must not create a spurious alias"
+        );
+        assert!(
+            py_cont_refs
+                .declarations
+                .iter()
+                .any(|d| d.name == "_open" && d.is_member),
+            "flush-left multiline string closing line must not pop enclosing Python class scope"
+        );
+
+        let ts_type_as_as = SourceFile {
+            rel_path: "src/type_as.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "import { type as as } from './mod';".into(),
+                "import { type as as AliasedType } from './mod';".into(),
+                "export default class<T> {".into(),
+                "  public _helper(x: T) { return _helper(x); }".into(),
+                "  public run() { return as(); }".into(),
+                "}".into(),
+            ],
+        };
+        let ts_type_refs = analyze(&ts_type_as_as);
+        assert_eq!(
+            ts_type_refs.aliases.get("as").map(|a| a.target),
+            Some("type"),
+            "`import {{ type as as }}` must record value alias `as -> type`"
+        );
+        assert!(
+            !ts_type_refs.aliases.contains_key("AliasedType"),
+            "`import {{ type as as AliasedType }}` is type-only and must be skipped"
+        );
+        assert!(
+            ts_type_refs
+                .declarations
+                .iter()
+                .any(|d| d.name == "_helper" && d.is_member)
+                && ts_type_refs
+                    .declarations
+                    .iter()
+                    .any(|d| d.name == "run" && d.is_member),
+            "generic anonymous `class<T>` must enter class scope"
+        );
+        assert!(
+            !ts_type_refs.calls.iter().any(|c| c.name == "run"),
+            "`public run()` inside `class<T>` must be a member declaration, not a call"
         );
     }
 }
