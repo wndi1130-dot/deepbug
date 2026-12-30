@@ -1,177 +1,105 @@
-# `deepbug` v3.0.0 — Autonomous Neuro-Symbolic Open-Weight Bug Hunter
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/brand/hero-dark.svg">
+  <img src=".github/brand/hero-light.svg" alt="deepbug. Slice a repo, keep only the bugs that hold up. A code base is cut into many shards, each gate lets fewer through, and one verified shard stays lit in amber." width="100%">
+</picture>
 
-[![CI](https://github.com/wndi1130-dot/deepbug/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wndi1130-dot/deepbug/actions/workflows/ci.yml)
+# deepbug
 
-> **Make open-weight coding models (`DeepSeek`, `GLM`, `Qwen3-Coder`, `Ollama`, `vLLM`, `OpenRouter`) find real, execution-verified bugs with near-zero false positives and zero repository policy violations.**
-> **Zero-unsafe (`#![forbid(unsafe_code)]`), zero-external-dependency pure Rust `std` single binary** across **Rust, TypeScript/JavaScript, Python, and Go**.
+[![CI](https://github.com/wndi1130-dot/deepbug/actions/workflows/ci.yml/badge.svg)](https://github.com/wndi1130-dot/deepbug/actions/workflows/ci.yml)
 
-- **Empirical Track Record (`[V]`)**: Hardened across **157 consecutive 100%-OK cloud swarms (`10,300+` shards, 0.00% shard failure)** -> **78 OSS PRs opened (53 Tier-0 flagship PRs)**, **19 merged** (including Tier-0 merges `nushell#20381`, `skim#1263` in `v6.0.0`, `ouch#1188`; `skim#1264` approved & mergeable), **111+ zero-shot upstream PR rediscoveries**, and **0 repository policy violations**.
-- **Durable Contracts**: [`docs/PRODUCT.md`](docs/PRODUCT.md) · [`docs/SECURITY.md`](docs/SECURITY.md) · [`verify.md`](verify.md) · [`docs/BENCHMARKS_AND_SURVEY.md`](docs/BENCHMARKS_AND_SURVEY.md) · [`data/telemetry.jsonl`](data/telemetry.jsonl)
+English · [한국어](README.ko.md)
 
----
+If you ask one language model to "find bugs in this file", you get a pile of confident guesses. And a lot of open-source projects don't want automated pull requests in the first place. I built deepbug to hunt bugs in other people's repositories with open-weight models, keeping both problems in mind. It reads the project's contribution rules first, cuts the code into small pieces that carry their callers and callees, and sends them to one or two models, either on your machine through Ollama or over any OpenAI-compatible API. Then it tries to knock down every candidate before you see it, and once you have a fix it checks that your test failed before the patch and passes after it.
 
-## Proof First: Live Open-Weight Blinded Ablation (`[V]`)
+[How it works](docs/architecture.md) · [CLI reference](docs/cli.md) · [Results log](docs/results.md) · [Tool survey](docs/BENCHMARKS_AND_SURVEY.md)
 
-Running the **exact same open-weight model (`DeepSeek-1214`)** on the **exact same 8 shards** of `deepbug` itself via `deepbug ablate` (`--raw` naive single-file prompt vs `deepbug v3.0.0` neuro-symbolic callee/call-site slicing + repo `SECURITY.md`/`verify.md` contracts + RFCScan self-critique):
+## At a glance
 
-| Arm (`DeepSeek-1214`, identical 8 shards) | OK Shards | Clean-Empty Shards | Clean-Empty % | False-Positive Noise | `p50` Latency |
-|---|---:|---:|---:|---:|---:|
-| Raw Prompt Baseline (`--raw`) | 8 / 8 | 1 / 8 | `12.5%` | 14 findings | `54.2s` |
-| **`deepbug v3.0.0` Neuro-Symbolic** (`8/8` callees, `7/8` call-sites) | **8 / 8** | **8 / 8** | **`100.0%` (`+87.5pp`)** | **0 findings (`-14` noise)** | **`35.4s` (`1.53×` faster)** |
+- One binary written against the Rust standard library only. There are no crates in `Cargo.toml`, and `unsafe` code is forbidden at the crate level.
+- Reads Rust, TypeScript, JavaScript, Python and Go in the same repository.
+- Calls the models itself. Presets cover Ollama, vLLM and SGLang running locally, plus DeepSeek, Zhipu GLM, OpenRouter, Together, Fireworks, Groq and OpenAI; `--base-url` takes any other OpenAI-compatible server. HTTPS requests go through your system `curl` with the API key passed on stdin, so it never shows up in the process list.
+- Writes SARIF 2.1.0 (the format GitHub code scanning and many editors read), a Markdown report, a single-file HTML report that loads nothing from the network, and a `decision_trail.tsv` log of every step.
+- CI runs format, Clippy, 62 unit tests and a smoke run of the release binary on Ubuntu and Windows.
 
-In the paired **GLM-5.4 × DeepSeek-1214** live self-dogfooding hunt on `deepbug v3.0.0`, **GLM-5.4 caught a real transport bug inside `deepbug`'s own `src/provider.rs`** (`curl` non-zero timeout/DNS exits still printing `--write-out` `000`, bypassing retry logic), which was immediately patched with a Fail-First regression test (`62/62` tests green in `0.93s`).
+## What I've measured
 
----
+On 2026-12-30 I ran `deepbug ablate` on deepbug's own code: the same model (DeepSeek-1214) on the same 8 shards, once with a plain single-file prompt and once with deepbug's shards.
 
-## 60-Second Quick Start (Zero External Dependencies)
+| Prompt | Shards with no findings | Findings | Median time per shard |
+|---|---:|---:|---:|
+| Plain prompt (`--raw`) | 1 of 8 | 14 | 54.2 s |
+| deepbug v3.0.0 | 8 of 8 | 0 | 35.4 s |
+
+That's a single run on a small codebase I know well, so treat it as a hint rather than a false-positive rate. In the same self-test, GLM-5.4 found a real bug in deepbug's `src/provider.rs`: when `curl` timed out it still reported HTTP status `000`, and the retry was skipped. It's fixed now, with a regression test.
+
+My hunting runs are logged in [`data/telemetry.jsonl`](data/telemetry.jsonl) (308 events across 170 repositories, swarm runs numbered up to 157). Three pull requests were merged in large projects: [nushell#20381](https://github.com/nushell/nushell/pull/20381), [skim#1263](https://github.com/skim-rs/skim/pull/1263) and [ouch#1188](https://github.com/ouch-org/ouch/pull/1188). My total PR and merge counts are in the [results log](docs/results.md), next to a table of which ones the log can back up.
+
+## Get started
+
+You need Rust 1.85 or later (edition 2024). HTTPS providers need `curl` on your `PATH`. The GitHub CLI `gh` is optional; with it, the policy check also reads the owner's organization-wide rules and recent PRs, and `hunt` searches for existing PRs that might already cover the top candidates.
 
 ```bash
-git clone https://github.com/wndi1130-dot/deepbug.git
+git clone https://github.com/wndi1130-dot/deepbug
 cd deepbug
 cargo build --release
 
-# 1. Zero-write environment preflight (checks git, gh, curl, Ollama, API keys, verify.md)
+# Check git, gh, curl, toolchains, a local Ollama and API keys (key values are never printed)
 ./target/release/deepbug doctor .
 
-# 2. Zero-key offline dry run (Stage 0 policy-gate + Stage 1 neuro-symbolic slice)
-./target/release/deepbug hunt . --slug owner/repo --out-dir ./deepbug_out --dry-run --no-github
+# Policy gate + slicing only: no model calls, no GitHub calls
+./target/release/deepbug hunt /path/to/repo --slug owner/repo --out-dir out --dry-run --no-github
 
-# 3. Local open-weight Ollama (0 API key, 100% private) + automated 8-Gate falsifier + HTML report
-./target/release/deepbug hunt . --slug owner/repo --out-dir ./deepbug_out \
+# Full run on a local Ollama model, with the falsifier
+./target/release/deepbug hunt /path/to/repo --slug owner/repo --out-dir out \
   --provider ollama --model qwen3-coder:30b --falsify --no-github
 
-# 4. Orthogonal 2-family cloud open-weight ensemble (OpenRouter: DeepSeek x Qwen3-Coder)
+# Two model families through OpenRouter
 export OPENROUTER_API_KEY="sk-or-..."
-./target/release/deepbug hunt . --slug owner/repo --out-dir ./deepbug_out \
+./target/release/deepbug hunt /path/to/repo --slug owner/repo --out-dir out \
   --provider openrouter --model deepseek/deepseek-chat --model-b qwen/qwen3-coder --falsify
-
-# 5. Reproducible blinded ablation on any repository (`--raw` vs `deepbug v3`)
-./target/release/deepbug ablate . --slug owner/repo --out-dir ./ablate_out \
-  --provider deepseek --model deepseek-chat --max-shards 8
 ```
 
----
+Open `out/report.html` to go through the candidates. When you have a failing test and a fix for one of them, `verify-loop` checks the pair:
 
-## What's New in `v3.0.0` (Autonomous + Open-Weight-First)
-
-1. **Native OpenAI-Compatible Open-Weight Engine (`src/provider.rs`)**:
-   - Works out-of-the-box with **Ollama (`127.0.0.1:11434`), vLLM (`8000`), SGLang (`30000`), DeepSeek API, Zhipu GLM, OpenRouter, Together, Fireworks, Groq, OpenAI, and custom `--base-url`** — plus 100% backward compatibility with `--ds-fast` / `DEEPBUG_SWARM_BIN`.
-   - **Pure-Rust HTTP/1.1 (`http://`)** with `Transfer-Encoding: chunked` decoding & `100 Continue` handling; **stdin-config `curl` (`https://`)** so API keys never appear in `ps`/argv.
-   - **Open-Weight Output Hardening**: strips `<think>`/`<thought>`/`<reasoning>` & `<｜DSML｜>` blocks, unwraps markdown fences, removes trailing commas, handles `reasoning_content` fallback, normalizes confidence (`0.9` -> `9`, `"8"` -> `8`), retries `429`/`5xx`/transport failures with deterministic worker jitter, and supports crash-safe `--resume` JSONL.
-2. **Automated Stage 3 8-Gate Alibi-D4 Falsifier (`deepbug falsify`, `src/falsify.rs`)**:
-   - Deterministic `G0` repo-contained file existence check (kills hallucinated/traversal paths with 0 tokens) + Alibi-D4 comment-stripped 8-Gate cross-family verification (`1 NO = KILL`), filtering `KILLED_FP` out of `report.sarif` automatically.
-3. **Nomos-Inspired Immutable Fail-First (`F -> P`) Verification Loop (`deepbug verify-loop`, `src/autopilot.rs`)**:
-   - Pure-Rust FIPS 180-4 **SHA-256** locks both the Fail-First reproduction test AND project build/test configs (`Cargo.toml`, `pytest.ini`, `conftest.py`, `package.json`, `verify.md`), rejects shell injection / `--skip` / `--no-run` flags, scans `git diff` for cheat tokens (`#[ignore]`, `.skip(`, `pytest.mark.skip`, `assert!(true)`), blocks zero-test silent passes, and halts after **2 consecutive identical failure signatures** (`@poteto` bounded-loop invariant).
-4. **Repo Threat-Model & Durable Contract Injection (`src/slicer.rs`)**:
-   - Automatically injects compact, `canon_root`-confined excerpts of `SECURITY.md`, `PRODUCT.md`, `DESIGN.md`, and `verify.md` into Stage 1 shards (`@bcherny` Tip #8) so open-weight scouts respect the repository's actual threat model.
-5. **Standout Visibility (`report.html`, `decision_trail.tsv`, `deepbug bench`, `deepbug ablate`, `action.yml`)**:
-   - **Self-contained editorial HTML evidence dashboard (`report.html`)**: zero external CDN/JS, inline SVG Stage 0->5 funnel, filterable candidate cards, 1-click **"Copy as Issue / PR Comment"**, and embedded **`decision_trail.tsv`** audit log (`/show-me-your-work`).
-   - **Drop-in Advisory GitHub Action (`action.yml`)**: 5-line CI workflow producing SARIF 2.1.0 + `report.html` + `decision_trail.tsv`.
-
----
-
-## Drop-In GitHub Action (`action.yml`)
-
-```yaml
-- uses: wndi1130-dot/deepbug@v3.0.0
-  with:
-    provider: openrouter
-    model: deepseek/deepseek-chat
-    model-b: qwen/qwen3-coder
-    max-shards: 20
-    falsify: 'true'
-  env:
-    OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+```bash
+./target/release/deepbug verify-loop /path/to/repo --repro-test tests/repro.rs \
+  --test-cmd "cargo test --test repro" --patch-cmd "git apply fix.patch" --full-suite "cargo test"
 ```
 
----
+There's also a GitHub Action (`uses: wndi1130-dot/deepbug@v3.0.0`). Its inputs and an example workflow are in the [CLI reference](docs/cli.md#github-action), along with all 13 subcommands and the provider presets.
 
-## End-to-End Architecture (Stages 0 -> 6)
+## How it works
 
-```text
-Stage 0: `deepbug policy-gate`
-         Windows symlink stubs + Markdown emphasis/link normalization + 1-hop policy crawler
-         + org-level `<owner>/.github` & `<owner>/organization` scan + auto-close bot detector
-         + joint multi-clause unmaintained guard -> HARD_BLOCKED / HUMAN_DESC_ONLY aborts at 0 tokens
-   │
-Stage 1: `deepbug slice`
-         Multi-language (Rust / TS / JS / Python / Go) O(1) callsite & callee index
-         + cross-language import-alias resolution + concrete `impl` body priority
-         + `SECURITY.md`/`PRODUCT.md`/`verify.md` threat-model injection + SZZ git hotspots
-   │
-Stage 2: `deepbug hunt` (Native Open-Weight Swarm OR `--ds-fast`)
-         Calibrated asymmetric open-weight ensemble (e.g. GLM-5 max 16k ∩ DeepSeek high 8k / Qwen3-Coder)
-         + `<think>` stripping + JSON repair + crash-safe `--resume` -> `deepbug consensus`
-   │
-Stage 2.5: `deepbug variant` (Window-scoped `-5..+20` sibling-bug & safeguard scanner)
-   │
-Stage 3: `deepbug falsify` (Automated 8-Gate Funnel G0..G8 + Alibi D4 comment stripping)
-         Cross-family `1 NO = KILL` verifier + `G7-BlameHistory` + `--state all` dupe-PR check
-   │
-Stage 4: `deepbug verify-loop` (Immutable SHA-256 Fail-First `F -> P` Anti-Cheat Loop)
-         Locks repro test + config hashes -> proves F -> verifies honest P -> bounded retry stop
-   │
-Stage 5: Evidence Artifacts & Independent Review
-         Zero-noise `report.sarif` (SARIF 2.1.0) + `report.html` + `report.md` + `decision_trail.tsv`
-   │
-Stage 6: `deepbug bench` & `deepbug ablate`
-         Open-weight leaderboard (`--markdown`/`--json`) + reproducible `--raw` vs `v3` ablation
-```
+1. `policy-gate` reads `CONTRIBUTING.md`, `AI_POLICY.md`, `AGENTS.md`, PR templates and the policy pages they link to. If the project bans automated or AI-written PRs, or says it's no longer maintained, the run stops with `HARD_BLOCKED` or `HUMAN_DESC_ONLY` before any model is called.
+2. `slice` builds a symbol index and gives each function its callers and callees, so the model can see a guard that lives in another file. It follows renamed imports in Python, TS/JS and Rust. It also adds short excerpts of the target's `SECURITY.md`, `PRODUCT.md`, `DESIGN.md` and `verify.md`, so the model knows what that project counts as a bug.
+3. `hunt` sends the shards to one or two models in parallel, strips `<think>` blocks and repairs broken JSON in the answers. `consensus` puts the findings both models agree on at the top. If a run dies, running it again into the same folder skips the shards that already finished.
+4. `falsify` first drops any candidate that points at a file that doesn't exist or sits outside the repository, without calling a model. The rest go to a model (the second one, if you have two) with code comments stripped and the callers attached, and it answers eight questions about the claim. One "no" kills the candidate, and killed candidates are left out of `report.sarif`.
+5. `verify-loop` records SHA-256 hashes of your repro test and the project's test configs, then confirms the test fails. It runs your patch command and checks that the test now passes, that tests actually ran, that the locked files didn't change, and that the diff didn't add `skip` or `ignore` markers. If the same failure comes back twice in a row, it stops.
+6. Someone still reviews the diff before it goes upstream. deepbug doesn't open pull requests.
 
----
+The full stage diagram and the nine kinds of false positive behind the eight questions are in [How it works](docs/architecture.md) and the [results log](docs/results.md).
 
-## CLI Reference
+## Limits
 
-| Command | Purpose |
-|---|---|
-| `deepbug doctor [<repo_dir>]` | Zero-write preflight checking `git`/`gh`/`curl`/toolchains, local Ollama, API env vars, and `verify.md`. |
-| `deepbug policy-gate <repo_dir> [...] [--slug <owner/repo>]` | Deterministic Stage-0 AI/PR governance gate (local + org-level + auto-close bots). |
-| `deepbug slice <repo_dir> --slug <o/r> --out <tasks.jsonl> [--max-shards N] [--raw]` | Generate neuro-symbolic shards (or `--raw` baseline shards for ablation). |
-| `deepbug hunt <repo_dir> --slug <o/r> --out-dir <dir> [--provider ...] [--model ...] [--model-b ...] [--falsify]` | End-to-end Stages 0->5 orchestrator producing `policy.json`, `consensus.json`, `falsified.json`, `report.sarif`, `report.html`, `report.md`, `decision_trail.tsv`. |
-| `deepbug falsify <repo_dir> --consensus <file> --out <falsified.json> [--provider ...] [--deterministic-only]` | Run Stage 3 automated 8-Gate Alibi-D4 adversarial falsifier (`1 NO = KILL`). |
-| `deepbug verify-loop <repo_dir> --repro-test <path> --test-cmd <cmd> [--patch-cmd <cmd>] [--full-suite <cmd>]` | Enforce immutable SHA-256 Fail-First (`F -> P`) verification with anti-cheating & identical-failure stop. |
-| `deepbug ablate <repo_dir> --slug <o/r> --out-dir <dir> [--provider ...] [--model ...] [--dry-run]` | Reproducible blinded `--raw` vs `deepbug v3` open-weight lift benchmark (`ablation.json` + `ablation.md`). |
-| `deepbug variant <repo_dir> --needle <str> [--peer-dir <subpath>] [--safeguard <str>]` | Window-scoped (`-5..+20` lines) sibling bug & safeguard consistency scanner. |
-| `deepbug falsify-packet <repo_dir> --file <rel> --line <N> --symbol <sym> --claim <txt>` | Build a single standalone 8-Gate Alibi-D4 prompt packet JSON. |
-| `deepbug consensus <r1.jsonl> [<r2.jsonl> ...]` | Intersect cross-model findings (with automatic `<think>`/JSON repair); rank `[BOTH]` first. |
-| `deepbug sarif --slug <o/r> --out <report.sarif> <r1.jsonl> [...]` | Export multi-model findings as standard **SARIF 2.1.0**. |
-| `deepbug bench <telemetry.jsonl> [--markdown \| --json]` | Aggregate empirical open-weight wave leaderboard, FP taxonomy kills, and PR metrics. |
-| `deepbug trail <decision_trail.tsv>` | Render a human-readable summary of an autonomous run's append-only decision trail. |
+- If you don't pass `--provider` or `--base-url`, `hunt` and `ablate` fall back to an external `ds-fast` runner that isn't in this repository. Its model names (`glm-5.4`, `flash`) match my setup.
+- With a single model, the falsifier is that same model checking its own findings. Checking across model families needs `--model-b`; the `openrouter` and `together` presets add a second model by default.
+- Inside `hunt`, the falsifier looks at the top 10 candidates. Candidates it can't decide on, and any past the top 10, stay in the SARIF as warnings. `falsify --deterministic-only` runs only the file check.
+- `verify-loop` doesn't write fixes. Its commands run without a shell, so `|`, `&&` and `;` are rejected. Put longer steps in a script.
+- Functions are found with syntax heuristics, not a real parser for each language. The 15-line minimum for a shard applies only to Rust.
+- The policy gate reads files and, with `gh`, GitHub metadata. It can miss rules written somewhere else, so read the project's contribution guide yourself.
+- The GitHub Action builds deepbug from source on every run, and it doesn't upload the SARIF or fail the job when it finds something.
+- In a sparse checkout, run tests with `cargo test --locked` or use a full worktree. Otherwise `Cargo.lock` can be rewritten with workspace members missing.
 
----
+## More
 
-## Empirically Verified 9-Class FP Taxonomy & 8-Gate Funnel (`[V]`)
-
-| FP Class | Description | Live Tier-0 Catch | `deepbug` Defeat Mechanism |
-|---|---|---|---|
-| **FP-1** | Unseen custom wrapper, out-of-window helper, or trait signature shadowing concrete `impl` | `mdBook` `fs::write`; `dust` `display.rs:192`; `gitoxide` `breadthfirst.rs`; `nushell` `NuSelector` | `slicer.rs` module-qualified + out-of-window + `has_body` concrete `impl` priority + `G1-CalleeCheck` |
-| **FP-2** | Stale code comment contradicting spec/RFC/manpage | `bat/lessopen.rs` vs `man less`; `rmcp/enterprise.rs` vs RFC 8707 | Alibi `D4` comment stripping + `G4-SpecTruth` |
-| **FP-3** | Intentional explicit contract verified by tests | `mdBook/toml_ext.rs`; `sd/validate.rs:319` | `G5-IntentionalContract` |
-| **FP-4** | Intentional short-lived CLI lifetime (`Box::leak`) | `git-cliff/commit.rs:293` | `G5-IntentionalContract` |
-| **FP-5** | Unseen call-site guard or `.clone()` | `mdBook/hbs_renderer.rs` L442 | `slicer.rs` O(1) cross-file callsite injection + `G3-CallerGuard` |
-| **FP-6** | Private helper with hardcoded safe caller / unreachable CLI path | `bat/printer.rs:420`; `hyperfine/benchmark/mod.rs:290`; `gitoxide/entry.rs:175` | `falsify` caller enumeration + `G2-Reachability` |
-| **FP-7** | Shallow-clone Chesterton's Fence (`--depth 1` hides fix PR) | `bat/src/error.rs:93` (`PR #3336` intentionally forced stderr) | `G7-BlameHistory` (`gh api commits?path=`) |
-| **FP-8** | Unwrapped-caller panic equivalence (zero E2E user impact) | `mitsuhiko/insta#992` (`Selector::parse` callers immediately `.unwrap()`) | `G8-EndToEndUserImpact` |
-| **FP-9** | Stdlib / external-tool semantics hallucination | `zoxide/db/mod.rs:337` (`NaN.clamp()`); `gitoxide/color.rs:402` | `G4-SpecTruth` empirical command/test proof |
-
----
-
-## Selected Tier-0 Flagship PRs Produced with `deepbug` (53 Tier-0 / 78 Total PRs)
-
-- **MERGED**: [`ouch-org/ouch#1188`](https://github.com/ouch-org/ouch/pull/1188) (★4.0k) — `rar_volumes` UTF-8 char-boundary panic fix, one-shot `APPROVED` & merged by `valoq` (17/17 CI green).
-- **MERGED**: [`nushell/nushell#20381`](https://github.com/nushell/nushell/pull/20381) (★41.5k) — `nu-explore/explore_config` UTF-8 char count fix, merged into `main` by `fdncred` (15/15 CI green).
-- **MERGED (`v6.0.0`)**: [`skim-rs/skim#1263`](https://github.com/skim-rs/skim/pull/1263) (★7.1k) — `simple_match` absolute `start_idx` fix, shipped in `skim v6.0.0` by `LoricAndre`.
-- **APPROVED & MERGEABLE**: [`skim-rs/skim#1264`](https://github.com/skim-rs/skim/pull/1264) (★7.1k) — `tui/input.rs` UTF-8 word-op panics & `delete(-1)` cursor jump (approved by `LoricAndre`).
-- [`delvedor/find-my-way#495`](https://github.com/delvedor/find-my-way/pull/495) — 4-site variant-amplified codegen unquoted-identifier fix (582/582 PASS).
-- [`marshallpierce/rust-base64#332`](https://github.com/marshallpierce/rust-base64/pull/332) — `EncoderWriter::write_final_leftovers` retry duplication fix (5/5 CircleCI ALL GREEN).
-- [`handlebars-lang/handlebars.js#2209`](https://github.com/handlebars-lang/handlebars.js/pull/2209) (★18.7k) — `AST.helpers.scopedId` regex anchor fix (607/607 PASS).
-- [`dtolnay/thiserror#482`](https://github.com/dtolnay/thiserror/pull/482) (★5.7k) — `fallback.rs` duplicate `where` clause fix (9/9 CI ALL GREEN incl. Miri/MSRV).
-- [`moka-rs/moka#641`](https://github.com/moka-rs/moka/pull/641), [`rust-lang/socket2#723`](https://github.com/rust-lang/socket2/pull/723), [`cheeriojs/cheerio#5994`](https://github.com/cheeriojs/cheerio/pull/5994), [`validatorjs/validator.js#3034`](https://github.com/validatorjs/validator.js/pull/3034), [`urllib3/urllib3#5547`](https://github.com/urllib3/urllib3/pull/5547), [`tokio-rs/tracing#3751`](https://github.com/tokio-rs/tracing/pull/3751), [`tokio-rs/prost#1492`](https://github.com/tokio-rs/prost/pull/1492), [`redis/redis-py#4889`](https://github.com/redis/redis-py/pull/4889), [`graphql/graphql-js#5401`](https://github.com/graphql/graphql-js/pull/5401), [`rust-bakery/nom#1900`](https://github.com/rust-bakery/nom/pull/1900), [`quickwit-oss/tantivy#3404`](https://github.com/quickwit-oss/tantivy/pull/3404)/[`#3405`](https://github.com/quickwit-oss/tantivy/pull/3405), [`denoland/deno#37471`](https://github.com/denoland/deno/pull/37471)/[`#37472`](https://github.com/denoland/deno/pull/37472), [`sharkdp/bat#4391`](https://github.com/sharkdp/bat/pull/4391), [`helix-editor/helix#16617`](https://github.com/helix-editor/helix/pull/16617)/[`#16619`](https://github.com/helix-editor/helix/pull/16619), [`qdrant/qdrant#12452`](https://github.com/qdrant/qdrant/pull/12452)/[`#12453`](https://github.com/qdrant/qdrant/pull/12453), [`orhun/git-cliff#1724`](https://github.com/orhun/git-cliff/pull/1724)/[`#1725`](https://github.com/orhun/git-cliff/pull/1725), [`GitoxideLabs/gitoxide#3450`](https://github.com/GitoxideLabs/gitoxide/pull/3450), [`ast-grep/ast-grep#3253`](https://github.com/ast-grep/ast-grep/pull/3253)/[`#3257`](https://github.com/ast-grep/ast-grep/pull/3257), [`dalance/procs#1031`](https://github.com/dalance/procs/pull/1031), [`eza-community/eza#2033`](https://github.com/eza-community/eza/pull/2033).
-
-Full benchmark history & wave tables live in [`docs/BENCHMARKS_AND_SURVEY.md`](docs/BENCHMARKS_AND_SURVEY.md).
-
----
+- [How it works](docs/architecture.md): why the tool exists, the stage diagram, what changed in 3.0.0 and the design principles
+- [CLI reference](docs/cli.md): every subcommand and flag, provider presets, output files and the GitHub Action
+- [Results log](docs/results.md): the ablation, benchmark waves, the false-positive taxonomy and the list of upstream PRs
+- [Tool survey](docs/BENCHMARKS_AND_SURVEY.md): comparison with other bug-hunting tools and research
+- Contracts the project holds itself to: [`docs/PRODUCT.md`](docs/PRODUCT.md), [`docs/SECURITY.md`](docs/SECURITY.md), [`verify.md`](verify.md)
 
 ## License
 
-License file pending author confirmation (standard copyright applies until an explicit license file is added).
+No license has been chosen yet. Until a license file is added, standard copyright applies.
+
+<sub>Made by [Gwijebi](https://wndi1130-dot.github.io/).</sub>
