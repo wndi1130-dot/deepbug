@@ -1,10 +1,10 @@
-# `deepbug` v2.4.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
+# `deepbug` v2.5.0 — Multi-Language Neuro-Symbolic OSS Bug Hunter
 
 > **Zero-unsafe (`#![forbid(unsafe_code)]`), zero-external-dependency pure Rust `std` orchestrator** for governance-safe, execution-grounded bug hunting across **Rust, TypeScript/JavaScript, Python, and Go**.
-> Empirically hardened across **85 consecutive 100%-OK `deepbug hunt` runs (`5,988 / 5,988` shards = 100.0% completion, 0.00% shard failure)** producing **39 Tier-0 flagship PRs (64 total OSS PRs)** and **63 zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
+> Empirically hardened across **102 consecutive 100%-OK `deepbug hunt` runs (`7,138 / 7,138` shards = 100.0% completion, 0.00% shard failure)** producing **42 Tier-0 flagship PRs (67 total OSS PRs)** and **75 zero-shot upstream PR rediscoveries** with **0 repository policy violations**.
 
 - **Benchmark Survey & FP Taxonomy**: [`docs/BENCHMARKS_AND_SURVEY.md`](docs/BENCHMARKS_AND_SURVEY.md)
-- **Empirical Telemetry Dataset (190+ logged events across 100+ repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
+- **Empirical Telemetry Dataset (210+ logged events across 100+ repos)**: [`data/telemetry.jsonl`](data/telemetry.jsonl)
 
 ---
 
@@ -21,11 +21,12 @@ Single-model "dump a file into an LLM and find bugs" scripts fail in Tier-0 open
 ## End-to-End Architecture (Stages 0 → 6)
 
 ```text
-Stage 0: `deepbug policy-gate` (v2.4.0)
+Stage 0: `deepbug policy-gate` (v2.5.0)
          Windows 1-line git symlink resolver + Markdown emphasis/link normalization (`*`, `` ` ``, `[`, `]`)
          + 1-hop relative & root-relative `.md`/`.mdx` policy link crawler (`canon_root`-bounded)
          + org-level `<owner>/.github` & `<owner>/organization` community health policy scan via canonical slug
          + sparse-checkout remote `docs/CONTRIBUTING.md` fallback + external-PR openness check (`gh api`)
+         + undocumented anti-automation auto-close bot detector (`check_autoclose_bot` via closed unmerged PR labels)
          + anti-honeypot / vouch / auto-close / human-opened / GPG signing / `pr_template_headings` / `test_hints` extractor
          -> HARD_BLOCKED / HUMAN_DESC_ONLY aborts before spending a single token
    │
@@ -129,13 +130,19 @@ Every false-positive class below was caught live on Tier-0 repos and turned into
 | Wave 18–21 Multi-Lang (`7 Tier-0 Repos`, ★345k+: `vector`, `bat`, `tokio`, `hono`, `fastapi`, `prometheus`, `vite`) | `deepbug v2.0.0` (Rust + TS + Python + Go) | **640** | **640/640 (100.0%)** | `30–116s` | **100% precision on `fastapi`/`vite`; 0 FP on `tokio`** | **27 healthy runs (`1,822/1,822`) · 16 total zero-shot PR rediscoveries (`prometheus#21050`, `vite#24449`) · 5 more Tier-0 PRs (`qdrant#12453`, `helix#16619`, `deno#37472`, `bat#4391`, `ast-grep#3257`) · 3 verified Go zero-days** |
 | Wave 23–30 Multi-Lang (`31 Tier-0 Repos`: `tokenizers`, `tantivy`, `aichat`, `ouch`, `shiki`, `typer`, `starlette`, `sqlmodel`, `date-fns`, `h3`, `just`, `serde`, `tokio`, `valibot`, `zod`, `httpx`, `fastmcp`, `msgspec`, `uvicorn`, `immer`, `rayon`, `aiohttp`, `effect`, `marked`, `loguru`, `tree-sitter`, `image`, `cargo-deny`, `click`, `fastapi`, `bat`) | `deepbug v2.1.0 -> v2.2.0` (Rust + TS + Python) | **2,404** | **2,404/2,404 (100.0%)** | `11–66s` | **0 FP on `tokio`/`effect`/`loguru`; 0 policy violations** | **58 consecutive 100%-OK runs (`4,226/4,226` shards, 0.00% failure!) · 34 total zero-shot PR rediscoveries (`cargo-deny` ×5, `valibot#1858`, `h3#1759`, `fastapi#16385`, `sqlmodel#2090`, `date-fns#4750`) · +5 Tier-0 PRs (`tokenizers#2951`, `aichat#1573`, `aichat#1574`, `tantivy#3404`, `shiki#1416`)** |
 | Wave 31–35 Multi-Lang (`16 Tier-0 Repos`: `urllib3`, `ofetch`, `tracing`, `httpx`, `uvicorn`, `fastify`, `typebox`, `ufo`, `serde_json`, `tower`, `express`, `ky`, `http`, `rayon`, `axios`, `koa`) | `deepbug v2.2.0 -> v2.3.0` (Rust + TS/JS + Python) | **1,032** | **1,032/1,032 (100.0%)** | `26–60s` | **0 FP on `typebox`/`serde_json`/`koa`; 100% precision on `ofetch`/`ufo`/`tower`** | **74 consecutive 100%-OK runs (`5,258/5,258` shards, 0.00% failure!) · 52 total zero-shot PR rediscoveries (`ofetch` 3/3, `ufo` 3/3, `tower` 2/2, `urllib3` ×3, `express#7637`) · +6 Tier-0 PRs (`ouch#1188`, `tantivy#3405`, `urllib3#5547`, `aichat#1575`, `tracing#3751`, `http#911`)** |
+| Wave 36–43 Multi-Lang (`28 Tier-0 Repos`: `redis-py`, `graphql-js`, `crossbeam`, `petgraph`, `flate2`, `pyyaml`, `dateutil`, `rollup`, `websockets`, `luxon`, `date-fns`, `ramda`, `nom`, `hashbrown`, `serde`, `tenacity`, `minijinja`, `lettre`, `tower-http`, `h3`, `immer`, `nanoid`, `superjson`, `pyjwt`, etc.) | `deepbug v2.3.0 -> v2.5.0` (Rust + TS/JS + Python) | **1,880** | **1,880/1,880 (100.0%)** | `30–81s` | **100% real-bug precision on `pyyaml` (5/5), `tenacity` (1/1), `pyjwt` (3/3); 0 FP on `hashbrown`/`tower-http`/`flate2`** | **102 consecutive 100%-OK runs (`7,138/7,138` shards, 0.00% failure!) · 75 total zero-shot PR rediscoveries · +5 Tier-0 PRs (`redis-py#4889`, `graphql-js#5401`, `nom#1900`, `minijinja#1143`, `lettre#1215`) · 0 policy violations (auto-caught `h3`/`ofetch` auto-close bot, `websockets`, `eemeli/yaml`, `dateutil`, `more-itertools`, `image-rs`)** |
 | Stage 3 Falsifier | Vertex `gemini-3-flash-preview` (6-Gate) | 9 HTTP 200 | **9/9 (100%)** | `~2–6s` | — | **100% accuracy (5/5 TP, 3/3 FP killed, 1/1 patched)** at ~$0.01/finding |
 
 ---
 
-## Tier-0 Flagship PRs Produced with `deepbug` (37 PRs, All Gated by Neon XHigh `P0=0, P1=0`)
+## Tier-0 Flagship PRs Produced with `deepbug` (42 PRs, Gated by Fail-First `F -> P` & Independent Review)
 
 - **MERGED**: [`nushell/nushell#20381`](https://github.com/nushell/nushell/pull/20381) (★41.5k): `nu-explore/explore_config` UTF-8 char count fix — live-PTY verified & **merged into `main`** by core maintainer `fdncred` (15/15 CI green).
+- [`redis/redis-py#4889`](https://github.com/redis/redis-py/pull/4889) (★13.4k): Sync & async cluster `MULTI/EXEC` `EMPTY_RESPONSE` vs error separation (**Codex Bot `has_any_findings=false`**, core maintainer `@vladvildanov` acknowledged, 281 passed, Neon XHigh P2s fixed).
+- [`graphql/graphql-js#5401`](https://github.com/graphql/graphql-js/pull/5401) (★20.3k): `AsyncWorkTracker` synchronous & custom thenable pending-work count guard + `collectListValue` `Promise.resolve` normalization (**552/552 PASS**, 100/100/100% line/branch/func cov, Neon XHigh P2 fixed).
+- [`rust-bakery/nom#1900`](https://github.com/rust-bakery/nom/pull/1900) (★10.5k, **Fixes `#1528`**): Overflow-free byte-count math & `bit_offset >= 8` normalization in `bits::{complete,streaming}::take` (debug & release Fail-First -> 212 lib + 15 issues + `no_std` PASS, Neon XHigh v2 `0`).
+- [`mitsuhiko/minijinja#1143`](https://github.com/mitsuhiko/minijinja/pull/1143) (★2.9k): `minijinja-py` `env.loader = None` clearing underlying Rust loader + releasing `Py<PyAny>` outside `Mutex` to prevent `__del__` re-entry deadlock (151/151 pytest, `pyright` 0, Neon XHigh v2 `0`).
+- [`lettre/lettre#1215`](https://github.com/lettre/lettre/pull/1215) (★2.3k): `Identity::from_pem_rustls_tls` decoding PEM certificate chains via `CertificateDer::pem_slice_iter` instead of wrapping raw PEM ASCII as DER (Fail-First `InvalidCertificate(BadEncoding)` -> cross-backend `rustls` + `native-tls` PASS, CI `clippy`/`rustfmt`/`android` green).
 - [`urllib3/urllib3#5547`](https://github.com/urllib3/urllib3/pull/5547) (★42.0k): HTTP/2 `inject_into_urllib3`/`extract_from_urllib3` idempotency & `None` state corruption fix (**36/36 executed CI jobs PASS**, 100% branch cov, `mypy` 0, `black` 0, Neon XHigh `0`).
 - [`tokio-rs/tracing#3751`](https://github.com/tokio-rs/tracing/pull/3751) (★21.0k): `tracing-mock` `MockSubscriber` 3-mutex (`expected` -> `spans` -> `current`) ABBA deadlock fix (Fail-First `<1ms` deadlock -> 137/137 PASS, Neon XHigh `0`).
 - [`hyperium/http#911`](https://github.com/hyperium/http/pull/911): `src/uri/scheme.rs` rejecting non-RFC-3986 `b'~'` in `SCHEME_CHARS` (Fail-First -> 150 unit + integration + 229 doctests PASS, Neon XHigh `0`).

@@ -606,6 +606,109 @@ pub fn check_pr_openness(slug: &str, policy_rep: &mut policy::PolicyReport) {
     }
 }
 
+fn is_autoclose_anti_automation_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "auto-closed"
+            | "ai-slop"
+            | "maybe-automated"
+            | "maybe automated"
+            | "maybe-ai"
+            | "bot-closed"
+            | "automated-pr"
+            | "slop"
+    )
+}
+
+/// Count unmerged closed PRs carrying an anti-automation auto-close label from
+/// `gh api repos/<slug>/pulls?state=closed&per_page=10 --jq "[.[] | select(.merged_at == null) | {labels: [.labels[].name]}]"`.
+pub fn count_autoclose_labeled_prs(raw: &str) -> usize {
+    let mut hits = 0usize;
+    let needle = "\"labels\":[";
+    let mut rest = raw;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        let bytes = after.as_bytes();
+        let mut i = 0usize;
+        let mut pr_matched = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b']' => {
+                    i += 1;
+                    break;
+                }
+                b'"' => {
+                    i += 1;
+                    let mut val = String::new();
+                    let mut esc = false;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if esc {
+                            val.push(b as char);
+                            esc = false;
+                        } else if b == b'\\' {
+                            esc = true;
+                        } else if b == b'"' {
+                            break;
+                        } else {
+                            val.push(b as char);
+                        }
+                    }
+                    if is_autoclose_anti_automation_label(&val) {
+                        pr_matched = true;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if pr_matched {
+            hits += 1;
+        }
+        rest = &after[i..];
+    }
+    hits
+}
+
+/// Detects undocumented anti-automation auto-close bots (e.g. repos that label closed external PRs
+/// `auto-closed` / `ai-slop` without stating a ban in `CONTRIBUTING.md` or `AGENTS.md`).
+pub fn check_autoclose_bot(slug: &str, policy_rep: &mut policy::PolicyReport) {
+    let endpoint = format!("repos/{slug}/pulls?state=closed&per_page=10");
+    let Ok(out) = Command::new("gh")
+        .args([
+            "api",
+            &endpoint,
+            "--jq",
+            "[.[] | select(.merged_at == null) | {labels: [.labels[].name]}]",
+        ])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if !trimmed.starts_with('[') {
+        return;
+    }
+    let hits = count_autoclose_labeled_prs(trimmed);
+    if hits >= 2 {
+        if !policy_rep
+            .test_hints
+            .iter()
+            .any(|x| x == "autoclose_bot_detected")
+        {
+            policy_rep.test_hints.push("autoclose_bot_detected".into());
+        }
+        policy_rep.matched_rules.push(format!(
+            "HARD_BLOCK [github:closed_prs] {hits} recent unmerged PRs carry auto-close/anti-automation labels"
+        ));
+        policy_rep.eligibility = policy::Eligibility::HardBlocked;
+    }
+}
+
 fn fetch_g7_file_commits(slug: &str, rel_file: &str) -> Vec<String> {
     let endpoint = format!("repos/{slug}/commits?path={rel_file}&per_page=4");
     let Ok(out) = Command::new("gh").args(["api", &endpoint]).output() else {
@@ -665,6 +768,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
             policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
         ) {
             check_pr_openness(&effective_slug, &mut policy_rep);
+            check_autoclose_bot(&effective_slug, &mut policy_rep);
         }
     }
     let policy_json = policy::report_to_json(&policy_rep);
@@ -1100,6 +1204,21 @@ mod tests {
                 r#"[{"author_association":"MEMBER"},{"author_association":"NONE"},{"author_association":"CONTRIBUTOR"}]"#
             ),
             (3, 2)
+        );
+    }
+
+    #[test]
+    fn autoclose_label_counter_detects_anti_automation_bots() {
+        assert_eq!(count_autoclose_labeled_prs("[]"), 0);
+        assert_eq!(
+            count_autoclose_labeled_prs(r#"[{"labels":["bug","stale"]},{"labels":["duplicate"]}]"#),
+            0
+        );
+        assert_eq!(
+            count_autoclose_labeled_prs(
+                r#"[{"labels":["bug","auto-closed"]},{"labels":["auto-closed","ai-slop"]},{"labels":[]}]"#
+            ),
+            2
         );
     }
 }

@@ -132,6 +132,9 @@ const HARD_BLOCK_PATTERNS: &[&str] = &[
     "non-draft prs without human review",
     "show examples of production code",
     "will be closed summarily",
+    "personally discussed the issue with a maintainer before opening",
+    "theoretical issues flagged by ai coding agents are of no interest",
+    "llm use must be clearly indicated and pre-approved",
 ];
 
 const HUMAN_DESC_PATTERNS: &[&str] = &[
@@ -159,6 +162,8 @@ const HUMAN_DESC_PATTERNS: &[&str] = &[
     "pull request descriptions must be written in your own voice",
     "pull request descriptions should be written in your own voice",
     "all communication must be human-authored",
+    "prose contributions and comments must be your own writing",
+    "not the product of large language models",
 ];
 
 const AI_DISCLOSURE_PATTERNS: &[&str] = &[
@@ -191,6 +196,8 @@ const ISSUE_FIRST_PATTERNS: &[&str] = &[
     "must be assigned",
     "without being assigned first",
     "please open one first",
+    "must reference a pre-existing issue",
+    "personally discussed the issue with a maintainer",
 ];
 
 const GPG_SIGNING_PATTERNS: &[&str] = &[
@@ -1072,5 +1079,30 @@ mod tests {
             Eligibility::AiDisclosureRequired
         );
         let _ = fs::remove_dir_all(&ru);
+
+        // Wave 38-42 real-world policies: websockets PR template & eemeli/yaml docs/CONTRIBUTING.md
+        let ws = tmp_dir("websockets-pr-tpl");
+        fs::create_dir_all(ws.join(".github")).unwrap();
+        fs::write(
+            ws.join(".github/pull_request_template.md"),
+            "* [ ] I personally discussed the issue with a maintainer before opening this pull request.\nTheoretical issues flagged by AI coding agents are of no interest.\n",
+        )
+        .unwrap();
+        let ws_rep = audit_repo(&ws);
+        assert_eq!(ws_rep.eligibility, Eligibility::HardBlocked);
+        assert!(ws_rep.requires_issue_first);
+        let _ = fs::remove_dir_all(&ws);
+
+        let ym = tmp_dir("yaml-docs-contrib");
+        fs::create_dir_all(ym.join("docs")).unwrap();
+        fs::write(
+            ym.join("docs/CONTRIBUTING.md"),
+            "If you are not a maintainer, your PRs MUST use the PR template,\nand they MUST reference a pre-existing issue.\nProse contributions and comments must be your own writing,\nnot the product of large language models (LLMs) or other tools.\nLLM use MUST be clearly indicated and pre-approved.\n",
+        )
+        .unwrap();
+        let ym_rep = audit_repo(&ym);
+        assert_eq!(ym_rep.eligibility, Eligibility::HardBlocked);
+        assert!(ym_rep.requires_issue_first);
+        let _ = fs::remove_dir_all(&ym);
     }
 }

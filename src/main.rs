@@ -96,6 +96,7 @@ fn main() -> ExitCode {
                         policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
                     ) {
                         hunt::check_pr_openness(&effective_slug, &mut rep);
+                        hunt::check_autoclose_bot(&effective_slug, &mut rep);
                     }
                 }
                 println!("{}", policy::report_to_json(&rep));
