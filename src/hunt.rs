@@ -167,6 +167,36 @@ fn parse_pr_list_json(text: &str) -> Vec<String> {
     titles
 }
 
+fn resolve_canonical_slug(slug: &str) -> String {
+    let Ok(out) = Command::new("gh")
+        .args([
+            "repo",
+            "view",
+            slug,
+            "--json",
+            "nameWithOwner",
+            "--jq",
+            ".nameWithOwner",
+        ])
+        .output()
+    else {
+        return slug.to_string();
+    };
+    if !out.status.success() {
+        return slug.to_string();
+    }
+    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if resolved.split('/').count() == 2
+        && !resolved.contains(char::is_whitespace)
+        && !resolved.starts_with('/')
+        && !resolved.ends_with('/')
+    {
+        resolved
+    } else {
+        slug.to_string()
+    }
+}
+
 fn fetch_open_pr_titles(slug: &str) -> Vec<String> {
     let Ok(out) = Command::new("gh")
         .args([
@@ -208,8 +238,39 @@ fn is_generic_symbol(s: &str) -> bool {
         || (s.starts_with('L') && s[1..].chars().all(|c| c.is_ascii_digit() || c == '-'))
 }
 
+fn snake_to_camel(s: &str) -> Option<String> {
+    if !s.contains('_') {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut upper_next = false;
+    for ch in s.chars() {
+        if ch == '_' {
+            if !out.is_empty() {
+                upper_next = true;
+            }
+        } else if upper_next {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() || out.eq_ignore_ascii_case(s) {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 pub fn candidate_dupe_search_query(rel_file: &str, summary: &str) -> Option<String> {
     let path = Path::new(rel_file);
+    let is_js_ts = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+        )
+    });
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -238,11 +299,29 @@ pub fn candidate_dupe_search_query(rel_file: &str, summary: &str) -> Option<Stri
         })
         .filter(|s| !is_generic_symbol(s));
 
-    match (sym, stem) {
-        (Some(sy), Some(st)) if !sy.eq_ignore_ascii_case(st) => Some(format!("{sy} OR {st}")),
-        (Some(sy), _) => Some(sy.to_string()),
-        (None, Some(st)) => Some(st.to_string()),
-        (None, None) => None,
+    let mut terms: Vec<String> = Vec::new();
+    if let Some(sy) = sym {
+        terms.push(sy.to_string());
+        if is_js_ts && let Some(camel) = snake_to_camel(sy) {
+            terms.push(camel);
+        }
+    }
+    if let Some(st) = stem {
+        if !terms.iter().any(|t| t.eq_ignore_ascii_case(st)) {
+            terms.push(st.to_string());
+        }
+        if is_js_ts
+            && let Some(camel) = snake_to_camel(st)
+            && !is_generic_stem(&camel)
+            && !terms.iter().any(|t| t.eq_ignore_ascii_case(&camel))
+        {
+            terms.push(camel);
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
     }
 }
 
@@ -345,6 +424,12 @@ fn fetch_g7_file_commits(slug: &str, rel_file: &str) -> Vec<String> {
 pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     fs::create_dir_all(&cfg.out_dir).map_err(|e| format!("create out_dir: {e}"))?;
 
+    let effective_slug = if cfg.check_github {
+        resolve_canonical_slug(&cfg.slug)
+    } else {
+        cfg.slug.clone()
+    };
+
     // Stage 0: Policy & Anti-Slop Eligibility Gate
     let mut policy_rep = policy::audit_repo(&cfg.repo_dir);
     if cfg.check_github
@@ -354,7 +439,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
             policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
         )
     {
-        fetch_remote_policy_docs(&cfg.slug, &mut policy_rep);
+        fetch_remote_policy_docs(&effective_slug, &mut policy_rep);
     }
     let policy_json = policy::report_to_json(&policy_rep);
     let policy_path = cfg.out_dir.join("policy.json");
@@ -366,7 +451,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     ) {
         return Ok(format!(
             "{{\"status\":\"aborted_by_policy\",\"slug\":{},\"eligibility\":{},\"policy_file\":{}}}",
-            json::escape_str(&cfg.slug),
+            json::escape_str(&effective_slug),
             json::escape_str(policy_rep.eligibility.as_str()),
             json::escape_str(&policy_path.display().to_string()),
         ));
@@ -374,12 +459,19 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
 
     // Stage 1: Neuro-Symbolic Context-Enriched Slicing
     let shards_path = cfg.out_dir.join("shards.jsonl");
-    let stats = slicer::generate_shards(&cfg.repo_dir, &cfg.slug, &shards_path, cfg.max_shards)?;
+    let stats =
+        slicer::generate_shards(&cfg.repo_dir, &effective_slug, &shards_path, cfg.max_shards)?;
+    if stats.shards_written == 0 {
+        return Err(format!(
+            "0 shards generated for {} (indexed {} files, {} symbols); verify repository checkout or supported source extensions",
+            effective_slug, stats.files_indexed, stats.symbols_indexed
+        ));
+    }
 
     if cfg.dry_run {
         return Ok(format!(
             "{{\"status\":\"dry_run_ok\",\"slug\":{},\"eligibility\":{},\"files_indexed\":{},\"symbols_indexed\":{},\"shards_written\":{},\"shards_with_callees\":{},\"shards_with_callsites\":{},\"shards_file\":{}}}",
-            json::escape_str(&cfg.slug),
+            json::escape_str(&effective_slug),
             json::escape_str(policy_rep.eligibility.as_str()),
             stats.files_indexed,
             stats.symbols_indexed,
@@ -459,7 +551,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     fs::write(&consensus_path, format!("{consensus_json}\n")).map_err(|e| e.to_string())?;
 
     // Stage 4: SARIF 2.1.0 + Markdown Report (with optional G7 Blame & Open-PR Dupe Check)
-    let sarif_json = consensus_to_sarif(&cfg.slug, &consensus_json);
+    let sarif_json = consensus_to_sarif(&effective_slug, &consensus_json);
     let sarif_path = cfg.out_dir.join("report.sarif");
     fs::write(&sarif_path, format!("{sarif_json}\n")).map_err(|e| e.to_string())?;
 
@@ -470,7 +562,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
          - **Indexed**: {} files, {} symbols -> {} shards (callees: {}, call-sites: {})\n\
          - **Top Candidates**: {}\n\n",
         env!("CARGO_PKG_VERSION"),
-        cfg.slug,
+        effective_slug,
         policy_rep.eligibility.as_str(),
         stats.files_indexed,
         stats.symbols_indexed,
@@ -481,7 +573,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     );
 
     if cfg.check_github {
-        let open_prs = fetch_open_pr_titles(&cfg.slug);
+        let open_prs = fetch_open_pr_titles(&effective_slug);
         md.push_str(&format!(
             "## Open Upstream PRs (Dupe-PR Gate, {})\n",
             open_prs.len()
@@ -505,11 +597,9 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
         ));
         if cfg.check_github && !c.file.is_empty() && i < 8 {
             if let Some(q) = candidate_dupe_search_query(&c.file, &c.summary) {
-                let matches = fetch_candidate_dupe_prs(&cfg.slug, &q);
+                let matches = fetch_candidate_dupe_prs(&effective_slug, &q);
                 if matches.is_empty() {
-                    md.push_str(&format!(
-                        "- **Dupe-PR Search (`{q}`)**: 0 matching open PRs\n"
-                    ));
+                    md.push_str(&format!("- **Dupe-PR Search (`{q}`)**: 0 matching PRs\n"));
                 } else {
                     md.push_str(&format!(
                         "- **Dupe-PR Search (`{q}`) — CHECK BEFORE FIXING**:\n"
@@ -520,7 +610,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
                 }
             }
             if i < 6 {
-                let commits = fetch_g7_file_commits(&cfg.slug, &c.file);
+                let commits = fetch_g7_file_commits(&effective_slug, &c.file);
                 if !commits.is_empty() {
                     md.push_str("- **G7 Recent File Commits**:\n");
                     for cm in commits {
@@ -537,7 +627,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
 
     Ok(format!(
         "{{\"status\":\"ok\",\"slug\":{},\"eligibility\":{},\"candidates\":{},\"consensus_file\":{},\"sarif_file\":{},\"report_md\":{}}}",
-        json::escape_str(&cfg.slug),
+        json::escape_str(&effective_slug),
         json::escape_str(policy_rep.eligibility.as_str()),
         candidates.len(),
         json::escape_str(&consensus_path.display().to_string()),
@@ -669,5 +759,43 @@ mod tests {
                 .any(|f| f == "remote:docs/CONTRIBUTING.md")
         );
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn dupe_search_expands_snake_to_camel_for_ts() {
+        assert_eq!(
+            candidate_dupe_search_query(
+                "packages/to-json-schema/src/converters/convertAction/convertAction.ts",
+                "[glm54_results c=9 multiple_of L724] invalid requirement"
+            ),
+            Some("multiple_of OR multipleOf OR convertAction".into())
+        );
+        // Also expands snake_case file stems and .mts/.cts extensions
+        assert_eq!(
+            candidate_dupe_search_query(
+                "packages/to-json-schema/src/converters/multiple_of.mts",
+                "[glm54_results c=9 convert L724] invalid requirement"
+            ),
+            Some("convert OR multiple_of OR multipleOf".into())
+        );
+    }
+
+    #[test]
+    fn hunt_fails_fast_when_zero_shards_generated() {
+        let repo = tmp_dir("empty-repo");
+        let out = tmp_dir("empty-out");
+        let cfg = HuntConfig {
+            repo_dir: repo.clone(),
+            slug: "example/empty".into(),
+            out_dir: out.clone(),
+            max_shards: 5,
+            ds_fast_bin: PathBuf::from("ds-fast.exe"),
+            dry_run: true,
+            check_github: false,
+        };
+        let err = run_hunt(&cfg).unwrap_err();
+        assert!(err.contains("0 shards generated"));
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&out);
     }
 }

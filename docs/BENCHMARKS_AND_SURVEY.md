@@ -231,3 +231,29 @@ Across our 5 newly shipped Wave 18–21 Tier-0 PRs (`qdrant#12453`, `helix#16619
   1. `hunt.rs` `fetch_candidate_dupe_prs`: upgraded `--state open` -> `--state all` with `[OPEN]` / `[CLOSED]` / `[MERGED]` badges to flag maintainer-rejected bugs (`fastapi#14576/#14928/#16394`, `vite#24449`).
   2. `hunt.rs` Stage 0 sparse-checkout remote policy fallback: automatically fetches remote `CONTRIBUTING.md`/`docs/CONTRIBUTING.md`/`AI_POLICY.md`/`AGENTS.md` via `gh api` when `.git/info/sparse-checkout` omitted them (`honojs/hono` `docs/CONTRIBUTING.md`).
   3. `policy.rs`: added `"don't accept contributions from autonomous agents"` / `"do not accept contributions from autonomous agents"` (`zed-industries/zed` `CONTRIBUTING.md`).
+
+---
+
+## 14. Wave 23–31 Multi-Language Scale Proof & `deepbug v2.2.0` (`2026-12-30 13:00–16:10 KST [V]`)
+
+### A. 58 Consecutive Healthy Swarms (`4,226 / 4,226` Shards, `0.00%` Failure Rate, `36` Zero-Shot Rediscoveries)
+
+| Wave | Repo | Lang | Stars | Shards (`GLM`+`DS`) | OK | Candidates | Empirical Outcome & Harness Lesson |
+|---|---|---|---:|---:|---:|---:|---|
+| W23 | `sigoden/aichat` | Rust | ★9.6k | 40+40 | **100%** | 5 | **`aichat#1574` SHIPPED (variant-amplified across `claude.rs` + `bedrock.rs`, 23/23 PASS, Neon `0`!)**: streaming tool-call state leak across turns |
+| W23 | `quickwit-oss/tantivy` | Rust | ★14.5k | 40+40 | **100%** | 6 | **`tantivy#3404` SHIPPED (Codex Bot `has_any_findings=false`, Neon `0`!)**: `top_hits` `Vec::drain` panic when `from > hits.len()`; plus JSON range-query out-of-range/NaN fix in Neon v3 review |
+| W24 | `open-circle/valibot` | TypeScript | ★8.5k | 40+40 | **100%** | 2 | **#30 zero-shot PR rediscovery** (OPEN `#1858` `multipleOf`): repo transferred from `fabian-hiller/valibot` and PR used camelCase `multipleOf` while filename used `multiple_of` → **drove `v2.2.0` canonical slug resolution + `snake_to_camel` dupe search!** |
+| W26 | `ouch-org/ouch` | Rust | ★4.0k | 40+40 | **100%** | 4 | **`ouch#1188` SHIPPED (53/53 PASS, rustfmt `0`, Neon `P0=0, P1=0`!)**: `rar_volumes` UTF-8 multi-byte char-boundary panic (`café.rar` / `café1.rar`) |
+| W26 | `fastapi/typer` | Python | ★20.6k | 40+40 | **100%** | 2 | Confirmed 0-dupe completion multiline/80-col wrapping bug + Neon XHigh caught 2 real P1/P2s; **held before PR creation** after discovering `docs/contributing.md` external link to `tiangolo.com/open-source/contributing` + `.github/workflows/issue-manager.yml` `"maybe-ai"` → **drove `v2.2.0` policy rule!** |
+| W27 | `shikijs/shiki` | TypeScript | ★12.5k | 40+40 | **100%** | 2 | **`shiki#1416` SHIPPED (10/10 CI GREEN across Node 22/24 × Win/Mac/Linux, Neon `0`!)**: `GrammarState.getScopes` nullish stack `TypeError` |
+| W28 | `serde-rs/serde` / `tokio-rs/tokio` | Rust | ★10k / ★29k | 80+80 | **100%** | 1 / **0** | Clean-repo low-FP proof (`tokio`: **0/80 FPs** for the 3rd independent run!) |
+| W29 | `unjs/h3` | TypeScript | ★4.5k | 40+40 | **100%** | 6 | **#31 zero-shot rediscovery** (`OPEN #1759/#1770` `validatedRequest` Proxy binding); 5 candidates killed via `G1`/`G4`/`G6` |
+| W29 | `fastapi/fastapi` / `fastapi/sqlmodel` | Python | ★90k / ★16k | 80+80 | **100%** | 1 / 1 | **100% precision 1/1 + 1/1** (`#32` CLOSED `#16385/#16300`, `#33` CLOSED `#2090/#2007`) automatically caught by `--state all` dupe gate! |
+| W30 | `Kludex/starlette` | Python | ★11.0k | 40+40 | **100%** | 7 | Canonical slug transfer from `encode/starlette` → caught **#35 (`CLOSED #3392` `gzip.py` `KeyError: 'body'`)** & **#36 (`CLOSED #3666` `FloatConvertor` `-0.0`)** before any PR work (0 duplicate violations!) |
+| W30 | `date-fns/date-fns` | TypeScript | ★36.0k | 40+40 | **100%** | 4 | **#34 zero-shot rediscovery** (`OPEN #4750` Japanese narrow era `AC`) |
+
+### B. `deepbug v2.2.0` Self-Improvements Driven by Wave 23–31 Telemetry
+1. **Canonical Slug Resolution (`hunt.rs`)**: Resolves repository transfers (`gh repo view --json nameWithOwner`, e.g., `fabian-hiller/valibot` → `open-circle/valibot`, `tiangolo/typer` → `fastapi/typer`) before querying GitHub for duplicate PRs.
+2. **TS/JS `snake_to_camel` Duplicate Query Expansion (`hunt.rs`)**: Automatically expands `snake_case` filenames/symbols (e.g. `multiple_of`) to `camelCase` (`multipleOf`) when querying GitHub PRs on `.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs` repos.
+3. **Zero-Shard Fail-Fast Guard (`hunt.rs`)**: Fails closed immediately if the slicer yields 0 shards (preventing wasted empty-input swarm invocations on incomplete checkouts).
+4. **Wave 23–31 Adversarial Policy Gate (`policy.rs`)**: Added `.mdx` link crawling, `CONTRIBUTING.rst`, `.github/workflows/issue-manager.yml` `"maybe-ai"` detection, `tiangolo.com/open-source/contributing`, and Wave 23–27 rules (`tree-sitter`, `turso`, `narwhals`, `image-rs`, `aiohttp`, `cargo-deny`, `fastmcp`), backed by **39 unit tests** (0 `unsafe`, 0 clippy warnings).
