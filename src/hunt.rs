@@ -10,8 +10,25 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
+use crate::autopilot::{self, DecisionTrail};
+use crate::falsify::{self, FalsifyBackend, FalsifyOptions, FalsifyVerdict};
+use crate::provider::{self, ProviderConfig};
+use crate::report::{self, HtmlReportInput};
+use crate::slicer::SliceOptions;
 use crate::{json, pipeline, policy, slicer};
+
+#[derive(Debug, Clone)]
+pub enum HuntBackend {
+    DsFast {
+        bin: PathBuf,
+    },
+    OpenAi {
+        primary: Box<ProviderConfig>,
+        secondary: Option<Box<ProviderConfig>>,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct HuntConfig {
@@ -19,9 +36,13 @@ pub struct HuntConfig {
     pub slug: String,
     pub out_dir: PathBuf,
     pub max_shards: usize,
-    pub ds_fast_bin: PathBuf,
+    pub backend: HuntBackend,
     pub dry_run: bool,
     pub check_github: bool,
+    pub run_falsifier: bool,
+    pub falsifier_model: Option<String>,
+    pub emit_html: bool,
+    pub raw_baseline: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +52,10 @@ pub struct ConsensusCandidate {
     pub shard: String,
     pub file: String,
     pub summary: String,
+}
+
+pub fn parse_top_candidates_pub(consensus_json: &str) -> Vec<ConsensusCandidate> {
+    parse_top_candidates(consensus_json)
 }
 
 fn parse_top_candidates(consensus_json: &str) -> Vec<ConsensusCandidate> {
@@ -737,8 +762,86 @@ fn fetch_g7_file_commits(slug: &str, rel_file: &str) -> Vec<String> {
     commits
 }
 
+/// Convert falsified candidates into zero-noise SARIF 2.1.0 (dropping `KILLED_FP` while
+/// preserving any un-falsified tail candidates beyond `max_candidates` as `DEEPBUG-CONSENSUS`).
+pub fn falsified_to_sarif(
+    slug: &str,
+    rep: &falsify::FalsifyReport,
+    all_candidates: &[ConsensusCandidate],
+) -> String {
+    let mut results = Vec::new();
+    for (idx, e) in rep.entries.iter().enumerate() {
+        if e.verdict == FalsifyVerdict::KilledFp {
+            continue;
+        }
+        let (rule_id, level) = match e.verdict {
+            FalsifyVerdict::ConfirmedBug => ("DEEPBUG-CONFIRMED", "error"),
+            FalsifyVerdict::NeedsManualReview => ("DEEPBUG-CONSENSUS", "warning"),
+            FalsifyVerdict::KilledFp => continue,
+        };
+        let msg = format!(
+            "[{} votes={} conf={} falsifier_conf={} shard={}] {} | Falsifier: {}",
+            e.verdict.as_str(),
+            e.votes,
+            e.max_conf,
+            e.confidence,
+            e.shard,
+            e.summary,
+            e.reason
+        );
+        results.push(format!(
+            "{{\"ruleId\":{},\"level\":{},\"message\":{{\"text\":{}}},\"locations\":[{{\"physicalLocation\":{{\"artifactLocation\":{{\"uri\":{}}},\"region\":{{\"startLine\":{}}}}}}}],\"partialFingerprints\":{{\"primaryLocationLineHash\":{}}}}}",
+            json::escape_str(rule_id),
+            json::escape_str(level),
+            json::escape_str(&msg),
+            json::escape_str(&e.file),
+            e.line.max(1),
+            json::escape_str(&format!("{slug}:{}:{}:{idx}", e.file, e.line))
+        ));
+    }
+    for (offset, c) in all_candidates.iter().skip(rep.entries.len()).enumerate() {
+        let idx = rep.entries.len() + offset;
+        let msg = format!(
+            "[UNFALSIFIED_CAP votes={} max_conf={} shard={}] {}",
+            c.votes, c.max_conf, c.shard, c.summary
+        );
+        results.push(format!(
+            "{{\"ruleId\":\"DEEPBUG-CONSENSUS\",\"level\":\"warning\",\"message\":{{\"text\":{}}},\"locations\":[{{\"physicalLocation\":{{\"artifactLocation\":{{\"uri\":{}}}}}}}],\"partialFingerprints\":{{\"primaryLocationLineHash\":{}}}}}",
+            json::escape_str(&msg),
+            json::escape_str(&c.file),
+            json::escape_str(&format!("{slug}:{}:{idx}", c.file))
+        ));
+    }
+    format!(
+        "{{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{{\"tool\":{{\"driver\":{{\"name\":\"deepbug\",\"version\":\"{}\",\"informationUri\":\"https://github.com/wndi1130-dot/deepbug\",\"rules\":[{{\"id\":\"DEEPBUG-CONFIRMED\",\"shortDescription\":{{\"text\":\"8-Gate Alibi-D4 confirmed defect candidate\"}}}},{{\"id\":\"DEEPBUG-CONSENSUS\",\"shortDescription\":{{\"text\":\"Cross-family multi-model consensus defect candidate\"}}}}]}}}},\"results\":[{}]}}]}}",
+        env!("CARGO_PKG_VERSION"),
+        results.join(",")
+    )
+}
+
+fn sanitize_model_filename(label: &str) -> String {
+    let s: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        "model".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
 pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     fs::create_dir_all(&cfg.out_dir).map_err(|e| format!("create out_dir: {e}"))?;
+    let trail_path = cfg.out_dir.join("decision_trail.tsv");
+    let trail = DecisionTrail::new(&trail_path);
 
     let effective_slug = if cfg.check_github {
         resolve_canonical_slug(&cfg.slug)
@@ -747,6 +850,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     };
 
     // Stage 0: Policy & Anti-Slop Eligibility Gate
+    let t0 = Instant::now();
     let mut policy_rep = policy::audit_repo(&cfg.repo_dir);
     if cfg.check_github
         && !matches!(
@@ -774,23 +878,74 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     let policy_json = policy::report_to_json(&policy_rep);
     let policy_path = cfg.out_dir.join("policy.json");
     fs::write(&policy_path, format!("{policy_json}\n")).map_err(|e| e.to_string())?;
+    let _ = trail.append(
+        "stage0_policy",
+        policy_rep.eligibility.as_str(),
+        policy_rep
+            .matched_rules
+            .first()
+            .map(String::as_str)
+            .unwrap_or("no blocking policy rules matched"),
+        &effective_slug,
+        if matches!(
+            policy_rep.eligibility,
+            policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
+        ) {
+            "ABORT"
+        } else {
+            "PASS"
+        },
+        t0.elapsed().as_millis() as u64,
+    );
 
     if matches!(
         policy_rep.eligibility,
         policy::Eligibility::HardBlocked | policy::Eligibility::HumanDescOnly
     ) {
         return Ok(format!(
-            "{{\"status\":\"aborted_by_policy\",\"slug\":{},\"eligibility\":{},\"policy_file\":{}}}",
+            "{{\"status\":\"aborted_by_policy\",\"slug\":{},\"eligibility\":{},\"policy_file\":{},\"decision_trail\":{}}}",
             json::escape_str(&effective_slug),
             json::escape_str(policy_rep.eligibility.as_str()),
             json::escape_str(&policy_path.display().to_string()),
+            json::escape_str(&trail_path.display().to_string()),
         ));
     }
 
     // Stage 1: Neuro-Symbolic Context-Enriched Slicing
+    let t1 = Instant::now();
     let shards_path = cfg.out_dir.join("shards.jsonl");
-    let stats =
-        slicer::generate_shards(&cfg.repo_dir, &effective_slug, &shards_path, cfg.max_shards)?;
+    let stats = slicer::generate_shards_with_options(
+        &cfg.repo_dir,
+        &effective_slug,
+        &shards_path,
+        SliceOptions {
+            max_shards: cfg.max_shards,
+            raw_baseline: cfg.raw_baseline,
+            inject_contracts: !cfg.raw_baseline,
+        },
+    )?;
+    let _ = trail.append(
+        "stage1_slice",
+        if cfg.raw_baseline {
+            "RAW_SLICE"
+        } else {
+            "NEURO_SYMBOLIC"
+        },
+        &format!(
+            "files={} symbols={} callees={} callsites={}",
+            stats.files_indexed,
+            stats.symbols_indexed,
+            stats.shards_with_callees,
+            stats.shards_with_callsites
+        ),
+        &shards_path.display().to_string(),
+        if stats.shards_written > 0 {
+            "OK"
+        } else {
+            "EMPTY"
+        },
+        t1.elapsed().as_millis() as u64,
+    );
     if stats.shards_written == 0 {
         return Err(format!(
             "0 shards generated for {} (indexed {} files, {} symbols); verify repository checkout or supported source extensions",
@@ -800,7 +955,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
 
     if cfg.dry_run {
         return Ok(format!(
-            "{{\"status\":\"dry_run_ok\",\"slug\":{},\"eligibility\":{},\"files_indexed\":{},\"symbols_indexed\":{},\"shards_written\":{},\"shards_with_callees\":{},\"shards_with_callsites\":{},\"shards_file\":{}}}",
+            "{{\"status\":\"dry_run_ok\",\"slug\":{},\"eligibility\":{},\"files_indexed\":{},\"symbols_indexed\":{},\"shards_written\":{},\"shards_with_callees\":{},\"shards_with_callsites\":{},\"shards_file\":{},\"decision_trail\":{}}}",
             json::escape_str(&effective_slug),
             json::escape_str(policy_rep.eligibility.as_str()),
             stats.files_indexed,
@@ -809,83 +964,209 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
             stats.shards_with_callees,
             stats.shards_with_callsites,
             json::escape_str(&shards_path.display().to_string()),
+            json::escape_str(&trail_path.display().to_string()),
         ));
     }
 
-    // Stage 2: Parallel Asymmetric Dual-Model Cloud Swarm (GLM-5.4 max 16k x DeepSeek-1214 high 8k)
-    let glm_out = cfg.out_dir.join("glm54_results.jsonl");
-    let ds_out = cfg.out_dir.join("deepseek_results.jsonl");
-    let root_str = cfg.repo_dir.display().to_string();
+    // Stage 2: Parallel Open-Weight Swarm Execution (Native OpenAI-compatible OR `ds-fast`)
+    let t2 = Instant::now();
+    let mut result_files: Vec<PathBuf> = Vec::new();
+    let mut models_used: Vec<String> = Vec::new();
 
-    let mut glm_child = Command::new(&cfg.ds_fast_bin)
-        .args([
-            "swarm",
-            "--tasks-file",
-            &shards_path.display().to_string(),
-            "--out",
-            &glm_out.display().to_string(),
-            "--cwd",
-            &root_str,
-            "--allow-root",
-            &root_str,
-            "--model",
-            "glm-5.4",
-            "--effort",
-            "max",
-            "--max-tokens",
-            "16384",
-            "--no-tools",
-            "--timeout",
-            "600",
-            "--resume",
-        ])
-        .spawn()
-        .map_err(|e| format!("failed to spawn glm-5.4 swarm: {e}"))?;
+    match &cfg.backend {
+        HuntBackend::DsFast { bin } => {
+            let glm_out = cfg.out_dir.join("glm54_results.jsonl");
+            let ds_out = cfg.out_dir.join("deepseek_results.jsonl");
+            let root_str = cfg.repo_dir.display().to_string();
 
-    let mut ds_child = Command::new(&cfg.ds_fast_bin)
-        .args([
-            "swarm",
-            "--tasks-file",
-            &shards_path.display().to_string(),
-            "--out",
-            &ds_out.display().to_string(),
-            "--cwd",
-            &root_str,
-            "--allow-root",
-            &root_str,
-            "--model",
-            "flash",
-            "--effort",
-            "high",
-            "--max-tokens",
-            "8192",
-            "--no-tools",
-            "--timeout",
-            "600",
-            "--resume",
-        ])
-        .spawn()
-        .map_err(|e| format!("failed to spawn deepseek swarm: {e}"))?;
+            let mut glm_child = Command::new(bin)
+                .args([
+                    "swarm",
+                    "--tasks-file",
+                    &shards_path.display().to_string(),
+                    "--out",
+                    &glm_out.display().to_string(),
+                    "--cwd",
+                    &root_str,
+                    "--allow-root",
+                    &root_str,
+                    "--model",
+                    "glm-5.4",
+                    "--effort",
+                    "max",
+                    "--max-tokens",
+                    "16384",
+                    "--no-tools",
+                    "--timeout",
+                    "600",
+                    "--resume",
+                ])
+                .spawn()
+                .map_err(|e| format!("failed to spawn glm-5.4 swarm: {e}"))?;
 
-    let glm_status = glm_child.wait().map_err(|e| e.to_string())?;
-    let ds_status = ds_child.wait().map_err(|e| e.to_string())?;
-    if !glm_status.success() || !ds_status.success() {
-        return Err(format!(
-            "swarm exited non-zero: glm={glm_status}, deepseek={ds_status}"
-        ));
+            let mut ds_child = Command::new(bin)
+                .args([
+                    "swarm",
+                    "--tasks-file",
+                    &shards_path.display().to_string(),
+                    "--out",
+                    &ds_out.display().to_string(),
+                    "--cwd",
+                    &root_str,
+                    "--allow-root",
+                    &root_str,
+                    "--model",
+                    "flash",
+                    "--effort",
+                    "high",
+                    "--max-tokens",
+                    "8192",
+                    "--no-tools",
+                    "--timeout",
+                    "600",
+                    "--resume",
+                ])
+                .spawn()
+                .map_err(|e| format!("failed to spawn deepseek swarm: {e}"))?;
+
+            let glm_status = glm_child.wait().map_err(|e| e.to_string())?;
+            let ds_status = ds_child.wait().map_err(|e| e.to_string())?;
+            if !glm_status.success() || !ds_status.success() {
+                return Err(format!(
+                    "swarm exited non-zero: glm={glm_status}, deepseek={ds_status}"
+                ));
+            }
+            result_files.push(glm_out);
+            result_files.push(ds_out);
+            models_used.push("glm-5.4 (max 16k)".into());
+            models_used.push("deepseek-1214 (high 8k)".into());
+        }
+        HuntBackend::OpenAi { primary, secondary } => {
+            let p_out = cfg.out_dir.join(format!(
+                "{}_results.jsonl",
+                sanitize_model_filename(&primary.model)
+            ));
+            models_used.push(format!("{}:{}", primary.provider_name, primary.model));
+
+            if let Some(sec) = secondary {
+                let s_name = {
+                    let base = sanitize_model_filename(&sec.model);
+                    if base == sanitize_model_filename(&primary.model) {
+                        format!("{base}_b")
+                    } else {
+                        base
+                    }
+                };
+                let s_out = cfg.out_dir.join(format!("{s_name}_results.jsonl"));
+                models_used.push(format!("{}:{}", sec.provider_name, sec.model));
+
+                let (r1, r2) = std::thread::scope(|s| {
+                    let h1 =
+                        s.spawn(|| provider::run_openai_swarm(primary, &shards_path, &p_out, true));
+                    let h2 =
+                        s.spawn(|| provider::run_openai_swarm(sec, &shards_path, &s_out, true));
+                    (
+                        h1.join()
+                            .unwrap_or_else(|_| Err("primary swarm thread panicked".into())),
+                        h2.join()
+                            .unwrap_or_else(|_| Err("secondary swarm thread panicked".into())),
+                    )
+                });
+                let st1 = r1?;
+                let st2 = r2?;
+                if st1.ok == 0 && st2.ok == 0 {
+                    return Err("all open-weight swarm shards failed on both models".into());
+                }
+                result_files.push(p_out);
+                result_files.push(s_out);
+            } else {
+                let st = provider::run_openai_swarm(primary, &shards_path, &p_out, true)?;
+                if st.ok == 0 {
+                    return Err(format!(
+                        "all {} shards failed on {}:{}",
+                        st.total, primary.provider_name, primary.model
+                    ));
+                }
+                result_files.push(p_out);
+            }
+        }
     }
+    let _ = trail.append(
+        "stage2_swarm",
+        "COMPLETED",
+        &format!("models={}", models_used.join(" x ")),
+        &format!("shards={}", stats.shards_written),
+        "OK",
+        t2.elapsed().as_millis() as u64,
+    );
 
-    // Stage 3: Cross-Family Consensus
-    let consensus_json = pipeline::summarize_consensus(&[glm_out.as_path(), ds_out.as_path()])?;
+    // Stage 3A: Cross-Family Consensus
+    let t3 = Instant::now();
+    let result_refs: Vec<&Path> = result_files.iter().map(PathBuf::as_path).collect();
+    let consensus_json = pipeline::summarize_consensus(&result_refs)?;
     let consensus_path = cfg.out_dir.join("consensus.json");
     fs::write(&consensus_path, format!("{consensus_json}\n")).map_err(|e| e.to_string())?;
+    let candidates = parse_top_candidates(&consensus_json);
+    let both_count = candidates.iter().filter(|c| c.votes >= 2).count();
+    let _ = trail.append(
+        "stage3_consensus",
+        "RANKED",
+        &format!(
+            "candidates={} multi_model_both={both_count}",
+            candidates.len()
+        ),
+        &consensus_path.display().to_string(),
+        "OK",
+        t3.elapsed().as_millis() as u64,
+    );
 
-    // Stage 4: SARIF 2.1.0 + Markdown Report (with optional G7 Blame & Open-PR Dupe Check)
-    let sarif_json = consensus_to_sarif(&effective_slug, &consensus_json);
+    // Stage 3B: Optional Automated 8-Gate Alibi-D4 Falsifier
+    let mut falsify_report: Option<falsify::FalsifyReport> = None;
+    let mut falsified_path_str = String::new();
+    if cfg.run_falsifier && !candidates.is_empty() {
+        let f_backend = match &cfg.backend {
+            HuntBackend::DsFast { bin } => FalsifyBackend::DsFast {
+                bin: bin.clone(),
+                model: cfg
+                    .falsifier_model
+                    .clone()
+                    .unwrap_or_else(|| "flash".to_string()),
+            },
+            HuntBackend::OpenAi { primary, secondary } => {
+                let mut fcfg = secondary
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| (**primary).clone());
+                if let Some(ref fm) = cfg.falsifier_model {
+                    fcfg.model = fm.clone();
+                }
+                fcfg.max_tokens = fcfg.max_tokens.min(2048);
+                FalsifyBackend::OpenAi(Box::new(fcfg))
+            }
+        };
+        let fopts = FalsifyOptions {
+            repo_dir: cfg.repo_dir.clone(),
+            max_candidates: 10,
+            strip_comments: true,
+            backend: f_backend,
+            trail_path: Some(trail_path.clone()),
+        };
+        let frep = falsify::falsify_candidates(&candidates, &fopts)?;
+        let fpath = cfg.out_dir.join("falsified.json");
+        fs::write(&fpath, format!("{}\n", falsify::report_to_json(&frep)))
+            .map_err(|e| e.to_string())?;
+        falsified_path_str = fpath.display().to_string();
+        falsify_report = Some(frep);
+    }
+
+    // Stage 5: SARIF 2.1.0 + Markdown + Self-Contained HTML Dashboard
+    let sarif_json = match &falsify_report {
+        Some(frep) => falsified_to_sarif(&effective_slug, frep, &candidates),
+        None => consensus_to_sarif(&effective_slug, &consensus_json),
+    };
     let sarif_path = cfg.out_dir.join("report.sarif");
     fs::write(&sarif_path, format!("{sarif_json}\n")).map_err(|e| e.to_string())?;
 
-    let candidates = parse_top_candidates(&consensus_json);
     let hints_line = if policy_rep.test_hints.is_empty() {
         String::new()
     } else {
@@ -894,16 +1175,27 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
             policy_rep.test_hints.join("`, `")
         )
     };
+    let falsify_line = match &falsify_report {
+        Some(frep) => format!(
+            "- **Stage 3 8-Gate Falsifier ({})**: `{}` confirmed, `{}` FP killed, `{}` needs review\n",
+            frep.verifier_label, frep.confirmed, frep.killed_fp, frep.needs_review
+        ),
+        None => String::new(),
+    };
     let mut md = format!(
         "# deepbug v{} Hunt Report — {}\n\n\
          - **Policy Eligibility**: `{}`\n\
+         - **Models**: `{}`\n\
+         {}\
          {}\
          - **Indexed**: {} files, {} symbols -> {} shards (callees: {}, call-sites: {})\n\
          - **Top Candidates**: {}\n\n",
         env!("CARGO_PKG_VERSION"),
         effective_slug,
         policy_rep.eligibility.as_str(),
+        models_used.join(" x "),
         hints_line,
+        falsify_line,
         stats.files_indexed,
         stats.symbols_indexed,
         stats.shards_written,
@@ -935,6 +1227,17 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
             c.shard,
             c.summary
         ));
+        if let Some(ref frep) = falsify_report
+            && let Some(fe) = frep.entries.get(i)
+        {
+            md.push_str(&format!(
+                "- **8-Gate Alibi D4 Verdict**: `{}` (failed_gate=`{}`, conf={}) — {}\n",
+                fe.verdict.as_str(),
+                fe.failed_gate,
+                fe.confidence,
+                fe.reason
+            ));
+        }
         if cfg.check_github && !c.file.is_empty() && i < 8 {
             if let Some(q) = candidate_dupe_search_query(&c.file, &c.summary) {
                 let matches = fetch_candidate_dupe_prs(&effective_slug, &q);
@@ -965,14 +1268,57 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
     let md_path = cfg.out_dir.join("report.md");
     fs::write(&md_path, md).map_err(|e| e.to_string())?;
 
+    let mut html_path_str = String::new();
+    if cfg.emit_html {
+        let html_path = cfg.out_dir.join("report.html");
+        let trail_rows = autopilot::load_trail_rows(&trail_path);
+        let repro_cmd = format!(
+            "deepbug hunt <repo_dir> --slug {effective_slug} --max-shards {}",
+            cfg.max_shards
+        );
+        report::write_html_report(
+            &html_path,
+            &HtmlReportInput {
+                slug: &effective_slug,
+                eligibility: policy_rep.eligibility.as_str(),
+                files_indexed: stats.files_indexed,
+                symbols_indexed: stats.symbols_indexed,
+                shards_written: stats.shards_written,
+                shards_with_callees: stats.shards_with_callees,
+                shards_with_callsites: stats.shards_with_callsites,
+                models_used: &models_used,
+                candidates: &candidates,
+                falsify: falsify_report.as_ref(),
+                trail_rows: &trail_rows,
+                repro_command: &repro_cmd,
+            },
+        )?;
+        html_path_str = html_path.display().to_string();
+    }
+
+    let _ = trail.append(
+        "stage5_report",
+        "EMITTED",
+        &format!("sarif+md+html(={})", cfg.emit_html),
+        &sarif_path.display().to_string(),
+        "OK",
+        0,
+    );
+
     Ok(format!(
-        "{{\"status\":\"ok\",\"slug\":{},\"eligibility\":{},\"candidates\":{},\"consensus_file\":{},\"sarif_file\":{},\"report_md\":{}}}",
+        "{{\"status\":\"ok\",\"slug\":{},\"eligibility\":{},\"models\":{},\"candidates\":{},\"falsified_confirmed\":{},\"falsified_killed\":{},\"consensus_file\":{},\"falsified_file\":{},\"sarif_file\":{},\"report_md\":{},\"report_html\":{},\"decision_trail\":{}}}",
         json::escape_str(&effective_slug),
         json::escape_str(policy_rep.eligibility.as_str()),
+        json::str_array(&models_used),
         candidates.len(),
+        falsify_report.as_ref().map_or(0, |f| f.confirmed),
+        falsify_report.as_ref().map_or(0, |f| f.killed_fp),
         json::escape_str(&consensus_path.display().to_string()),
+        json::escape_str(&falsified_path_str),
         json::escape_str(&sarif_path.display().to_string()),
         json::escape_str(&md_path.display().to_string()),
+        json::escape_str(&html_path_str),
+        json::escape_str(&trail_path.display().to_string()),
     ))
 }
 
@@ -1023,9 +1369,15 @@ mod tests {
             slug: "org/blocked".into(),
             out_dir: out.clone(),
             max_shards: 5,
-            ds_fast_bin: PathBuf::from("ds-fast.exe"),
+            backend: HuntBackend::DsFast {
+                bin: PathBuf::from("ds-fast.exe"),
+            },
             dry_run: true,
             check_github: false,
+            run_falsifier: false,
+            falsifier_model: None,
+            emit_html: true,
+            raw_baseline: false,
         };
         let res = run_hunt(&cfg).unwrap();
         assert!(res.contains("\"status\":\"aborted_by_policy\""));
@@ -1129,9 +1481,15 @@ mod tests {
             slug: "example/empty".into(),
             out_dir: out.clone(),
             max_shards: 5,
-            ds_fast_bin: PathBuf::from("ds-fast.exe"),
+            backend: HuntBackend::DsFast {
+                bin: PathBuf::from("ds-fast.exe"),
+            },
             dry_run: true,
             check_github: false,
+            run_falsifier: false,
+            falsifier_model: None,
+            emit_html: true,
+            raw_baseline: false,
         };
         let err = run_hunt(&cfg).unwrap_err();
         assert!(err.contains("0 shards generated"));
@@ -1220,5 +1578,143 @@ mod tests {
             ),
             2
         );
+    }
+
+    #[test]
+    fn full_v3_hunt_end_to_end_with_native_open_weight_falsify_html_and_trail() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let repo = tmp_dir("e2e-repo");
+        let out = tmp_dir("e2e-out");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("src/app.py"),
+            "def slice_head(s: str) -> str:\n    return helper(s)\ndef helper(x: str) -> str:\n    return x[0]\n",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bg = std::thread::spawn(move || {
+            let mut count = 0;
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 8192];
+                while let Ok(k) = s.read(&mut buf) {
+                    if k == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..k]);
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&req[..pos]);
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                l.split_once(':')
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let body = if count == 0 {
+                    // Stage 2 scout finding
+                    r#"{"choices":[{"message":{"content":"{\"findings\":[{\"file\":\"src/app.py\",\"lines\":\"L4\",\"symbol\":\"helper\",\"confidence\":9,\"summary\":\"IndexError on empty string\"}]}"}}]}"#
+                } else {
+                    // Stage 3 8-Gate falsifier confirmation
+                    r#"{"choices":[{"message":{"content":"{\"verdict\":\"CONFIRMED_BUG\",\"failed_gate\":\"NONE\",\"confidence\":9,\"reason\":\"slice_head('') raises IndexError at x[0]\"}"}}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                count += 1;
+                if count >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let pcfg = ProviderConfig {
+            provider_name: "ollama".into(),
+            endpoint: format!("http://{addr}/v1/chat/completions"),
+            model: "qwen3-coder:30b".into(),
+            api_key: None,
+            max_tokens: 2048,
+            temperature: 0.0,
+            timeout_secs: 15,
+            concurrency: 1,
+            max_retries: 0,
+        };
+        let cfg = HuntConfig {
+            repo_dir: repo.clone(),
+            slug: "org/e2e".into(),
+            out_dir: out.clone(),
+            max_shards: 5,
+            backend: HuntBackend::OpenAi {
+                primary: Box::new(pcfg),
+                secondary: None,
+            },
+            dry_run: false,
+            check_github: false,
+            run_falsifier: true,
+            falsifier_model: None,
+            emit_html: true,
+            raw_baseline: false,
+        };
+
+        let summary = run_hunt(&cfg).unwrap();
+        assert!(summary.contains("\"status\":\"ok\""));
+        assert!(summary.contains("\"falsified_confirmed\":1"));
+        assert!(out.join("policy.json").is_file());
+        assert!(out.join("shards.jsonl").is_file());
+        assert!(out.join("consensus.json").is_file());
+        assert!(out.join("falsified.json").is_file());
+        assert!(out.join("report.sarif").is_file());
+        assert!(out.join("report.md").is_file());
+        assert!(out.join("report.html").is_file());
+        assert!(out.join("decision_trail.tsv").is_file());
+        let sarif = fs::read_to_string(out.join("report.sarif")).unwrap();
+        assert!(sarif.contains("DEEPBUG-CONFIRMED"));
+        let html = fs::read_to_string(out.join("report.html")).unwrap();
+        assert!(html.contains("CONFIRMED BUG"));
+        assert!(html.contains("decision_trail.tsv"));
+
+        // Verify tail candidates beyond `frep.entries.len()` are preserved in SARIF
+        let empty_frep = falsify::FalsifyReport {
+            verifier_label: "mock".into(),
+            candidates_in: 0,
+            confirmed: 0,
+            killed_fp: 0,
+            needs_review: 0,
+            kills_by_gate: std::collections::BTreeMap::new(),
+            entries: Vec::new(),
+        };
+        let tail_sarif = falsified_to_sarif(
+            "org/e2e",
+            &empty_frep,
+            &[ConsensusCandidate {
+                votes: 2,
+                max_conf: 9,
+                shard: "s-11".into(),
+                file: "src/tail.rs".into(),
+                summary: "tail candidate beyond cap".into(),
+            }],
+        );
+        assert!(tail_sarif.contains("src/tail.rs"));
+        assert!(tail_sarif.contains("UNFALSIFIED_CAP"));
+
+        let _ = bg.join();
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&out);
     }
 }

@@ -1,11 +1,11 @@
 [package]
 name = "deepbug"
-version = "2.8.0"
+version = "3.0.0"
 edition = "2024"
-description = "Zero-unsafe, zero-dependency multi-language neuro-symbolic OSS bug-hunting orchestrator, policy gate, and SARIF 2.1.0 reporter"
+description = "Zero-unsafe, zero-dependency autonomous neuro-symbolic OSS bug hunter for open-weight models (Ollama/vLLM/DeepSeek/GLM/Qwen/OpenRouter) with immutable F->P verification, 8-Gate falsifier, SARIF 2.1.0, and HTML evidence reports"
 repository = "https://github.com/wndi1130-dot/deepbug"
 readme = "README.md"
-keywords = ["bug-hunting", "static-analysis", "sarif", "neuro-symbolic", "security"]
+keywords = ["bug-hunting", "static-analysis", "sarif", "open-weight", "verification"]
 categories = ["command-line-utilities", "development-tools::testing"]
 
 [lints.rust]

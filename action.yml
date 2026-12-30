@@ -1,0 +1,107 @@
+name: 'deepbug — Neuro-Symbolic Open-Weight Bug Hunter'
+description: 'Zero-unsafe Rust neuro-symbolic bug hunter for open-weight LLMs (Ollama, OpenRouter, DeepSeek, GLM, Qwen) with policy-gate, 8-Gate falsifier, SARIF 2.1.0, and HTML evidence report.'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  repo-dir:
+    description: 'Repository path to scan'
+    required: false
+    default: '.'
+  slug:
+    description: 'Repository slug (owner/repo); defaults to GITHUB_REPOSITORY'
+    required: false
+    default: ''
+  provider:
+    description: 'Open-weight provider preset (openrouter, deepseek, glm, ollama, together, fireworks, groq, openai, custom)'
+    required: false
+    default: 'openrouter'
+  base-url:
+    description: 'Optional custom OpenAI-compatible base URL'
+    required: false
+    default: ''
+  model:
+    description: 'Primary open-weight model ID'
+    required: false
+    default: ''
+  model-b:
+    description: 'Optional orthogonal secondary model ID for cross-family consensus'
+    required: false
+    default: ''
+  max-shards:
+    description: 'Maximum number of neuro-symbolic shards to audit'
+    required: false
+    default: '20'
+  falsify:
+    description: 'Run automated Stage 3 8-Gate Alibi-D4 falsifier (true/false)'
+    required: false
+    default: 'true'
+  dry-run:
+    description: 'Run Stage 0 policy-gate + Stage 1 neuro-symbolic slice offline with 0 API calls (true/false)'
+    required: false
+    default: 'false'
+  out-dir:
+    description: 'Output directory for SARIF, HTML report, consensus.json, and decision_trail.tsv'
+    required: false
+    default: 'deepbug_out'
+
+outputs:
+  sarif-file:
+    description: 'Path to generated SARIF 2.1.0 report'
+    value: ${{ inputs.out-dir }}/report.sarif
+  html-report:
+    description: 'Path to self-contained HTML evidence dashboard'
+    value: ${{ inputs.out-dir }}/report.html
+  decision-trail:
+    description: 'Path to append-only decision_trail.tsv'
+    value: ${{ inputs.out-dir }}/decision_trail.tsv
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Build deepbug (zero-dependency pure Rust)
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        cargo build --release --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" --target-dir "${GITHUB_ACTION_PATH}/target"
+
+    - name: Run deepbug advisory scan
+      shell: bash
+      env:
+        INPUT_REPO_DIR: ${{ inputs.repo-dir }}
+        INPUT_SLUG: ${{ inputs.slug }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_MODEL_B: ${{ inputs.model-b }}
+        INPUT_MAX_SHARDS: ${{ inputs.max-shards }}
+        INPUT_FALSIFY: ${{ inputs.falsify }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+      run: |
+        SLUG="${INPUT_SLUG:-${GITHUB_REPOSITORY:-local/repo}}"
+        ARGS=(
+          hunt "$INPUT_REPO_DIR"
+          --slug "$SLUG"
+          --out-dir "$INPUT_OUT_DIR"
+          --max-shards "$INPUT_MAX_SHARDS"
+          --provider "$INPUT_PROVIDER"
+          --no-github
+        )
+        if [ -n "$INPUT_BASE_URL" ]; then
+          ARGS+=(--base-url "$INPUT_BASE_URL")
+        fi
+        if [ -n "$INPUT_MODEL" ]; then
+          ARGS+=(--model "$INPUT_MODEL")
+        fi
+        if [ -n "$INPUT_MODEL_B" ]; then
+          ARGS+=(--model-b "$INPUT_MODEL_B")
+        fi
+        if [ "$INPUT_FALSIFY" = "true" ] && [ "$INPUT_DRY_RUN" != "true" ]; then
+          ARGS+=(--falsify)
+        fi
+        if [ "$INPUT_DRY_RUN" = "true" ]; then
+          ARGS+=(--dry-run)
+        fi
+        "${GITHUB_ACTION_PATH}/target/release/deepbug" "${ARGS[@]}"
