@@ -91,11 +91,13 @@ pub struct FalsifyOptions {
     pub trail_path: Option<PathBuf>,
 }
 
-/// Extract `(symbol, start_line)` from a consensus detail string like
+/// Extract `(symbol, optional_start_line)` from a consensus detail string like
 /// `"[glm54 c=9 EncoderWriter::finish L210-L225] leaves buffer populated"`.
-pub fn parse_candidate_symbol_and_line(summary: &str) -> (String, usize) {
+/// Returns `None` for the line number when no explicit `L<num>` marker is present,
+/// preventing file-wide wildcard certificate matching.
+pub fn parse_candidate_symbol_and_line_opt(summary: &str) -> (String, Option<usize>) {
     let mut symbol = String::new();
-    let mut line = 1usize;
+    let mut line: Option<usize> = None;
     if let Some(after_c) = summary.split(" c=").nth(1) {
         let header = after_c.split(']').next().unwrap_or(after_c);
         let parts: Vec<&str> = header.split_whitespace().collect();
@@ -107,7 +109,7 @@ pub fn parse_candidate_symbol_and_line(summary: &str) -> (String, usize) {
                 && let Ok(n) = first_num.parse::<usize>()
                 && n > 0
             {
-                line = n;
+                line = Some(n);
                 continue;
             }
             if symbol.is_empty() && !trimmed.is_empty() {
@@ -121,7 +123,13 @@ pub fn parse_candidate_symbol_and_line(summary: &str) -> (String, usize) {
     (symbol, line)
 }
 
-fn verify_path_contained(repo_dir: &Path, rel_file: &str) -> Result<PathBuf, String> {
+/// Extract `(symbol, start_line)` from a consensus detail string (defaulting missing line to `1`).
+pub fn parse_candidate_symbol_and_line(summary: &str) -> (String, usize) {
+    let (sym, line) = parse_candidate_symbol_and_line_opt(summary);
+    (sym, line.unwrap_or(1))
+}
+
+fn verify_path_contained(repo_dir: &Path, rel_file: &str) -> Result<(PathBuf, String), String> {
     if rel_file.trim().is_empty() {
         return Err("empty candidate file path".into());
     }
@@ -141,7 +149,11 @@ fn verify_path_contained(repo_dir: &Path, rel_file: &str) -> Result<PathBuf, Str
     if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
         return Err(format!("path escapes repo root: `{rel_file}`"));
     }
-    Ok(canon_file)
+    let norm_rel = canon_file
+        .strip_prefix(&canon_root)
+        .map(|p| proof::normalize_rel_path(&p.to_string_lossy()))
+        .unwrap_or_else(|_| proof::normalize_rel_path(rel_file));
+    Ok((canon_file, norm_rel))
 }
 
 fn parse_llm_falsify_verdict(raw_answer: &str) -> (FalsifyVerdict, String, u32, String) {
@@ -278,48 +290,59 @@ pub fn falsify_candidates(
 
     for (idx, c) in candidates.iter().take(opts.max_candidates).enumerate() {
         let started = Instant::now();
-        let (symbol, line) = parse_candidate_symbol_and_line(&c.summary);
+        let (symbol, line_opt) = parse_candidate_symbol_and_line_opt(&c.summary);
+        let line = line_opt.unwrap_or(1);
 
-        // Deterministic Gate G0: File must exist strictly inside repo_dir
-        if let Err(err) = verify_path_contained(&opts.repo_dir, &c.file) {
-            killed_fp += 1;
-            *kills_by_gate.entry("G0".into()).or_insert(0) += 1;
-            let lat = started.elapsed().as_millis() as u64;
-            if let Some(ref t) = trail {
-                let _ = t.append(
-                    "stage3_falsify",
-                    "KILLED_FP",
-                    &err,
-                    &format!("{}:L{line} ({symbol})", c.file),
-                    "G0",
-                    lat,
-                );
+        // Deterministic Gate G0: File must exist strictly inside repo_dir (returns normalized rel path)
+        let norm_file = match verify_path_contained(&opts.repo_dir, &c.file) {
+            Ok((_, norm)) => norm,
+            Err(err) => {
+                killed_fp += 1;
+                *kills_by_gate.entry("G0".into()).or_insert(0) += 1;
+                let lat = started.elapsed().as_millis() as u64;
+                if let Some(ref t) = trail {
+                    let _ = t.append(
+                        "stage3_falsify",
+                        "KILLED_FP",
+                        &err,
+                        &format!("{}:L{line} ({symbol})", c.file),
+                        "G0",
+                        lat,
+                    );
+                }
+                entries.push(FalsifyEntry {
+                    file: c.file.clone(),
+                    line,
+                    symbol,
+                    votes: c.votes,
+                    max_conf: c.max_conf,
+                    shard: c.shard.clone(),
+                    summary: c.summary.clone(),
+                    verdict: FalsifyVerdict::KilledFp,
+                    failed_gate: "G0".into(),
+                    confidence: 10,
+                    reason: err,
+                    caller_count: 0,
+                    variant_note: String::new(),
+                    formal_status: FormalStatus::Discharged.as_str().into(),
+                    posterior_prob: 0.0,
+                    epistemic_entropy_bits: 0.0,
+                    evoi_action: EvoiAction::AutoPruneFp.as_str().into(),
+                    latency_ms: lat,
+                });
+                continue;
             }
-            entries.push(FalsifyEntry {
-                file: c.file.clone(),
-                line,
-                symbol,
-                votes: c.votes,
-                max_conf: c.max_conf,
-                shard: c.shard.clone(),
-                summary: c.summary.clone(),
-                verdict: FalsifyVerdict::KilledFp,
-                failed_gate: "G0".into(),
-                confidence: 10,
-                reason: err,
-                caller_count: 0,
-                variant_note: String::new(),
-                formal_status: FormalStatus::Discharged.as_str().into(),
-                posterior_prob: 0.0,
-                epistemic_entropy_bits: 0.0,
-                evoi_action: EvoiAction::AutoPruneFp.as_str().into(),
-                latency_ms: lat,
-            });
-            continue;
-        }
+        };
 
-        // Formal Proof + Correlated Bayesian EVOI calibration
-        let fstatus = proof::lookup_formal_status(&proof_report, &c.file, line);
+        // Formal Proof + Correlated Bayesian EVOI calibration (strict normalized path + symbol/law relevance)
+        let matched_cert = proof::match_relevant_certificate(
+            &proof_report,
+            &norm_file,
+            line_opt,
+            &symbol,
+            &c.summary,
+        );
+        let fstatus = matched_cert.map_or(FormalStatus::Neutral, |cert| cert.status);
         let mut synth_signals = Vec::new();
         for v_idx in 0..c.votes.clamp(1, 3) {
             let label = match v_idx {
@@ -336,17 +359,12 @@ pub fn falsify_candidates(
         let cal = bayesian::calibrate_posterior(&synth_signals, fstatus, &corr_matrix, evoi_policy);
 
         // Deterministic Gate G-PROOF-DISCHARGE: mathematical negative-control proof kills FP at 0 tokens
-        if fstatus == FormalStatus::Discharged && c.votes < 2 {
-            let discharge_msg = proof_report
-                .certificates
-                .iter()
-                .find(|cert| {
-                    cert.file == c.file
-                        && cert.status == FormalStatus::Discharged
-                        && (cert.line.abs_diff(line) <= 15 || line <= 1)
-                })
-                .map(|cert| format!("{} ({})", cert.summary, cert.discharge_reason))
-                .unwrap_or_else(|| "mathematically discharged by formal static verifier".into());
+        // ONLY when a symbol- and law-relevant Discharged certificate matches the candidate.
+        if let Some(cert) = matched_cert
+            && cert.status == FormalStatus::Discharged
+            && c.votes < 2
+        {
+            let discharge_msg = format!("{} ({})", cert.summary, cert.discharge_reason);
             killed_fp += 1;
             *kills_by_gate.entry("G-PROOF-DISCHARGE".into()).or_insert(0) += 1;
             let lat = started.elapsed().as_millis() as u64;
@@ -355,13 +373,13 @@ pub fn falsify_candidates(
                     "stage3_falsify",
                     "KILLED_FP",
                     &discharge_msg,
-                    &format!("{}:L{line} ({symbol})", c.file),
+                    &format!("{norm_file}:L{line} ({symbol})"),
                     "G-PROOF-DISCHARGE",
                     lat,
                 );
             }
             entries.push(FalsifyEntry {
-                file: c.file.clone(),
+                file: norm_file,
                 line,
                 symbol,
                 votes: c.votes,
@@ -386,7 +404,7 @@ pub fn falsify_candidates(
         // Build Alibi-D4 8-Gate packet (deterministic caller lookup + git blame note)
         let packet_json = variant::build_falsify_packet(
             &opts.repo_dir,
-            &c.file,
+            &norm_file,
             line,
             &symbol,
             &c.summary,
@@ -421,27 +439,20 @@ pub fn falsify_candidates(
         };
 
         let (verdict, failed_gate, confidence, reason) = match &opts.backend {
-            FalsifyBackend::DeterministicOnly => match fstatus {
-                FormalStatus::Proven => {
-                    let msg = proof_report
-                        .certificates
-                        .iter()
-                        .find(|cert| {
-                            cert.file == c.file
-                                && cert.status == FormalStatus::Proven
-                                && (cert.line.abs_diff(line) <= 15 || line <= 1)
-                        })
-                        .map(|cert| format!("{} | {}", cert.summary, cert.rme_verification))
-                        .unwrap_or_else(|| "proven by pure-Rust RME / typestate verifier".into());
-                    (FalsifyVerdict::ConfirmedBug, "NONE".into(), 10, msg)
-                }
-                FormalStatus::Discharged => (
+            FalsifyBackend::DeterministicOnly => match matched_cert {
+                Some(cert) if cert.status == FormalStatus::Proven => (
+                    FalsifyVerdict::ConfirmedBug,
+                    "NONE".into(),
+                    10,
+                    format!("{} | {}", cert.summary, cert.rme_verification),
+                ),
+                Some(cert) if cert.status == FormalStatus::Discharged => (
                     FalsifyVerdict::KilledFp,
                     "G-PROOF-DISCHARGE".into(),
                     10,
-                    "mathematically discharged by pure-Rust negative-control verifier".into(),
+                    format!("{} ({})", cert.summary, cert.discharge_reason),
                 ),
-                FormalStatus::Neutral => (
+                _ => (
                     FalsifyVerdict::NeedsManualReview,
                     "NONE".into(),
                     c.max_conf,
@@ -490,7 +501,7 @@ pub fn falsify_candidates(
         }
 
         entries.push(FalsifyEntry {
-            file: c.file.clone(),
+            file: norm_file,
             line,
             symbol,
             votes: c.votes,
@@ -737,6 +748,74 @@ mod tests {
         assert!(trail.contains("stage3_falsify\tCONFIRMED_BUG"));
 
         let _ = bg.join();
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn deterministic_only_requires_symbol_law_match_and_normalizes_paths() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!("deepbug-falsify-neon-{nanos}"));
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn parse(s: &str) -> &str {\n    &s[..1]\n}\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\npub fn safe_slice(s: &str) -> &str {\n    if s.is_char_boundary(1) { &s[..1] } else { s }\n}\n",
+        )
+        .unwrap();
+
+        let cands = vec![
+            // 1. Unrelated claim at same file:line as Proven UTF-8 slice must stay NeedsManualReview
+            ConsensusCandidate {
+                votes: 1,
+                max_conf: 8,
+                shard: "s-1".into(),
+                file: "./src/lib.rs".into(),
+                summary: "[m c=8 parse L2] unreachable claim".into(),
+            },
+            // 2. Relevant claim with unnormalized `./src/lib.rs` matches Proven UTF-8 certificate
+            ConsensusCandidate {
+                votes: 1,
+                max_conf: 9,
+                shard: "s-2".into(),
+                file: "./src/lib.rs".into(),
+                summary: "[m c=9 parse L2] utf8 byte slice panic".into(),
+            },
+            // 3. Missing line number with unrelated symbol must NOT wildcard-match file certificates
+            ConsensusCandidate {
+                votes: 1,
+                max_conf: 7,
+                shard: "s-3".into(),
+                file: "src/lib.rs".into(),
+                summary: "[m c=7 other_fn] unrelated missing line claim".into(),
+            },
+            // 4. Relevant claim against Discharged safe_slice with unnormalized path is killed by G-PROOF-DISCHARGE
+            ConsensusCandidate {
+                votes: 1,
+                max_conf: 8,
+                shard: "s-4".into(),
+                file: "./src/lib.rs".into(),
+                summary: "[m c=8 safe_slice L22] utf8 byte slice panic".into(),
+            },
+        ];
+
+        let opts = FalsifyOptions {
+            repo_dir: repo.clone(),
+            max_candidates: 10,
+            strip_comments: true,
+            backend: FalsifyBackend::DeterministicOnly,
+            trail_path: None,
+        };
+        let rep = falsify_candidates(&cands, &opts).unwrap();
+        assert_eq!(rep.entries[0].verdict, FalsifyVerdict::NeedsManualReview);
+        assert_eq!(rep.entries[1].verdict, FalsifyVerdict::ConfirmedBug);
+        assert_eq!(rep.entries[1].file, "src/lib.rs");
+        assert_eq!(rep.entries[2].verdict, FalsifyVerdict::NeedsManualReview);
+        assert_eq!(rep.entries[3].verdict, FalsifyVerdict::KilledFp);
+        assert_eq!(rep.entries[3].failed_gate, "G-PROOF-DISCHARGE");
+        assert_eq!(rep.entries[3].file, "src/lib.rs");
+
         let _ = fs::remove_dir_all(&repo);
     }
 }

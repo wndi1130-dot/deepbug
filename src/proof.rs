@@ -227,70 +227,32 @@ pub fn verify_untrusted_witness(witness: &Witness) -> Result<String, &'static st
     witness.verify_rme()
 }
 
-/// Check if a regex pattern has an anchor (`^` and/or `$`) broken by a top-level unescaped `|`
-/// at parenthesis depth 0 outside `[...]` character classes (e.g., `^a|b`, `a|b$`, `^a|b$`).
-pub fn has_unparenthesized_anchored_alternation(pattern: &str) -> bool {
-    let trimmed = pattern.trim();
-    let starts_anchor = trimmed.starts_with('^');
-    let ends_anchor = trimmed.ends_with('$') && !trimmed.ends_with("\\$");
-    if (!starts_anchor && !ends_anchor) || trimmed.len() < 3 {
+/// Check whether `s` ends with an unescaped `$` (i.e. preceded by an even number of backslashes).
+fn ends_with_unescaped_dollar(s: &str) -> bool {
+    if !s.ends_with('$') {
         return false;
     }
-    let start_idx = if starts_anchor { 1 } else { 0 };
-    let end_idx = if ends_anchor {
-        trimmed.len() - 1
-    } else {
-        trimmed.len()
-    };
-    let inner = &trimmed[start_idx..end_idx];
-    let mut paren_depth = 0i32;
-    let mut in_class = false;
-    let mut esc = false;
-    for ch in inner.chars() {
-        if esc {
-            esc = false;
-            continue;
-        }
-        if ch == '\\' {
-            esc = true;
-            continue;
-        }
-        if in_class {
-            if ch == ']' {
-                in_class = false;
-            }
-            continue;
-        }
-        match ch {
-            '[' => in_class = true,
-            '(' => paren_depth += 1,
-            ')' => paren_depth = (paren_depth - 1).max(0),
-            '|' if paren_depth == 0 => return true,
-            _ => {}
-        }
-    }
-    false
+    let bs = s[..s.len() - 1]
+        .chars()
+        .rev()
+        .take_while(|&c| c == '\\')
+        .count();
+    bs % 2 == 0
 }
 
-/// Extract top-level anchored alternation branches for deterministic RME witness synthesis.
-fn split_top_level_regex_branches(pattern: &str) -> Vec<String> {
+/// Split a full regex pattern on top-level unescaped `|` outside `(...)` and `[...]`,
+/// preserving each branch's own `^` and `$` anchors.
+fn split_full_top_level_regex_branches(pattern: &str) -> Vec<String> {
     let trimmed = pattern.trim();
-    let start_idx = if trimmed.starts_with('^') { 1 } else { 0 };
-    let end_idx = if trimmed.ends_with('$') && !trimmed.ends_with("\\$") {
-        trimmed.len() - 1
-    } else {
-        trimmed.len()
-    };
-    if start_idx == 0 && end_idx == trimmed.len() {
+    if trimmed.is_empty() {
         return Vec::new();
     }
-    let inner = &trimmed[start_idx..end_idx];
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut paren_depth = 0i32;
     let mut in_class = false;
     let mut esc = false;
-    for ch in inner.chars() {
+    for ch in trimmed.chars() {
         if esc {
             cur.push(ch);
             esc = false;
@@ -331,6 +293,37 @@ fn split_top_level_regex_branches(pattern: &str) -> Vec<String> {
     out
 }
 
+/// Check if a regex pattern has an anchor (`^` and/or `$`) broken by a top-level unescaped `|`
+/// at parenthesis depth 0 outside `[...]` character classes (e.g., `^a|b`, `a|b$`, `^a|b$`),
+/// while allowing properly per-branch anchored patterns like `^foo$|^bar$`, `^foo|^bar`, `foo$|bar$`.
+pub fn has_unparenthesized_anchored_alternation(pattern: &str) -> bool {
+    let branches = split_full_top_level_regex_branches(pattern);
+    if branches.len() < 2 {
+        return false;
+    }
+    let any_start = branches.iter().any(|b| b.starts_with('^'));
+    let all_start = branches.iter().all(|b| b.starts_with('^'));
+    let any_end = branches.iter().any(|b| ends_with_unescaped_dollar(b));
+    let all_end = branches.iter().all(|b| ends_with_unescaped_dollar(b));
+    (any_start && !all_start) || (any_end && !all_end)
+}
+
+/// Extract top-level anchored alternation branches (with outer anchors trimmed) for RME witnesses.
+fn split_top_level_regex_branches(pattern: &str) -> Vec<String> {
+    split_full_top_level_regex_branches(pattern)
+        .into_iter()
+        .map(|b| {
+            let s = b.strip_prefix('^').unwrap_or(&b);
+            let s = if ends_with_unescaped_dollar(s) {
+                &s[..s.len() - 1]
+            } else {
+                s
+            };
+            s.to_string()
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct FnBlock {
     name: String,
@@ -347,6 +340,305 @@ fn is_comment_line(trimmed: &str, lang: &str) -> bool {
         || trimmed.starts_with("/*")
         || trimmed.starts_with('*')
         || (lang == "python" && trimmed.starts_with('#'))
+}
+
+/// Strip inline comments (`//` for C-style, `#` for Python) outside quoted string literals.
+fn strip_inline_comment(line: &str, lang: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut quote = '\0';
+    let mut esc = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript")) {
+                esc = true;
+            } else if c == quote {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if lang == "python" && c == '#' {
+            break;
+        }
+        if lang != "python" && c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        }
+        if matches!(c, '"' | '\'' | '`') {
+            if c == '\'' && lang == "rust" {
+                if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                    out.push(chars[i]);
+                    out.push(chars[i + 1]);
+                    out.push(chars[i + 2]);
+                    i += 3;
+                    continue;
+                }
+                if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
+                    out.push(chars[i]);
+                    out.push(chars[i + 1]);
+                    out.push(chars[i + 2]);
+                    out.push(chars[i + 3]);
+                    i += 4;
+                    continue;
+                }
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            in_str = true;
+            quote = c;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Remove comment lines, inline comments, and C-style `/* ... */` block comments while preserving
+/// quoted string literals (so `// TODO: add is_char_boundary` cannot discharge a real bug).
+fn strip_comments_only_lines(lines: &[String], lang: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut in_block = false;
+    for raw in lines {
+        if lang == "python" {
+            let trimmed = raw.trim();
+            if trimmed.starts_with('#') {
+                out.push(String::new());
+            } else {
+                out.push(strip_inline_comment(raw, lang));
+            }
+            continue;
+        }
+        let chars: Vec<char> = raw.chars().collect();
+        let mut cleaned = String::with_capacity(raw.len());
+        let mut i = 0;
+        let mut in_str = false;
+        let mut quote = '\0';
+        let mut esc = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if in_block {
+                if c == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_str {
+                cleaned.push(c);
+                if esc {
+                    esc = false;
+                } else if c == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript"))
+                {
+                    esc = true;
+                } else if c == quote {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+            if matches!(c, '"' | '\'' | '`') {
+                if c == '\'' && lang == "rust" {
+                    if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                        cleaned.push(chars[i]);
+                        cleaned.push(chars[i + 1]);
+                        cleaned.push(chars[i + 2]);
+                        i += 3;
+                        continue;
+                    }
+                    if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
+                        cleaned.push(chars[i]);
+                        cleaned.push(chars[i + 1]);
+                        cleaned.push(chars[i + 2]);
+                        cleaned.push(chars[i + 3]);
+                        i += 4;
+                        continue;
+                    }
+                    cleaned.push(c);
+                    i += 1;
+                    continue;
+                }
+                in_str = true;
+                quote = c;
+            }
+            cleaned.push(c);
+            i += 1;
+        }
+        out.push(cleaned);
+    }
+    out
+}
+
+/// Find the byte offset of the function body opening `{` across a potentially multi-line header,
+/// ignoring `{` inside parameter lists (e.g. Go `interface{}` or inline TS object types).
+fn find_brace_body_open(
+    lines: &[String],
+    start: usize,
+    lang: &str,
+    name: &str,
+) -> Option<(usize, usize, String)> {
+    let n = lines.len();
+    let max_j = (start + 15).min(n);
+    let mut full_header = String::new();
+    let mut seen_name = false;
+    let mut seen_param_open = false;
+    let mut param_closed = false;
+    let mut paren_depth = 0i32;
+    let mut angle_depth = 0i32;
+
+    for (j, line_j) in lines.iter().enumerate().take(max_j).skip(start) {
+        let code_j = strip_inline_comment(line_j, lang);
+        let tj = code_j.trim();
+        if !full_header.is_empty() {
+            full_header.push(' ');
+        }
+        full_header.push_str(tj);
+
+        // Locate where to begin scanning parameter parens on the first line.
+        let mut scan_byte = 0usize;
+        if !seen_name {
+            let search_start = if lang == "go" {
+                if let Some(after_func) = line_j.find("func ") {
+                    let rest = &line_j[after_func + 5..];
+                    let trimmed_r = rest.trim_start();
+                    let ws_off = rest.len() - trimmed_r.len();
+                    if trimmed_r.starts_with('(') {
+                        if let Some(close) = trimmed_r.find(')') {
+                            after_func + 5 + ws_off + close + 1
+                        } else {
+                            after_func + 5
+                        }
+                    } else {
+                        after_func + 5
+                    }
+                } else {
+                    0
+                }
+            } else if lang == "rust" {
+                line_j.find("fn ").map_or(0, |p| p + 3)
+            } else {
+                0
+            };
+            if let Some(rel_pos) = line_j[search_start..].find(name) {
+                scan_byte = search_start + rel_pos + name.len();
+                seen_name = true;
+            } else {
+                seen_name = true;
+            }
+        }
+
+        let mut in_str = false;
+        let mut quote = '\0';
+        let mut esc = false;
+        let mut prev_ch = '\0';
+        let iter_chars: Vec<(usize, char)> = code_j[scan_byte..]
+            .char_indices()
+            .map(|(off, c)| (scan_byte + off, c))
+            .collect();
+        let mut idx = 0usize;
+        while idx < iter_chars.len() {
+            let (bpos, c) = iter_chars[idx];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript"))
+                {
+                    esc = true;
+                } else if c == quote {
+                    in_str = false;
+                }
+                prev_ch = c;
+                idx += 1;
+                continue;
+            }
+            if matches!(c, '"' | '\'' | '`') {
+                if c == '\'' && lang == "rust" {
+                    if idx + 2 < iter_chars.len() && iter_chars[idx + 2].1 == '\'' {
+                        prev_ch = '\'';
+                        idx += 3;
+                        continue;
+                    }
+                    if idx + 3 < iter_chars.len()
+                        && iter_chars[idx + 1].1 == '\\'
+                        && iter_chars[idx + 3].1 == '\''
+                    {
+                        prev_ch = '\'';
+                        idx += 4;
+                        continue;
+                    }
+                    prev_ch = c;
+                    idx += 1;
+                    continue;
+                }
+                in_str = true;
+                quote = c;
+                prev_ch = c;
+                idx += 1;
+                continue;
+            }
+
+            if !seen_param_open && matches!(lang, "rust" | "typescript" | "javascript") {
+                if c == '<' {
+                    angle_depth += 1;
+                    prev_ch = c;
+                    idx += 1;
+                    continue;
+                }
+                if c == '>' && angle_depth > 0 && prev_ch != '-' {
+                    angle_depth -= 1;
+                    prev_ch = c;
+                    idx += 1;
+                    continue;
+                }
+                if angle_depth > 0 {
+                    prev_ch = c;
+                    idx += 1;
+                    continue;
+                }
+            }
+
+            if c == '(' {
+                seen_param_open = true;
+                paren_depth += 1;
+            } else if c == ')' && paren_depth > 0 {
+                paren_depth -= 1;
+                if paren_depth == 0 && seen_param_open {
+                    param_closed = true;
+                }
+            } else if c == '>'
+                && prev_ch == '='
+                && paren_depth == 0
+                && matches!(lang, "typescript" | "javascript")
+            {
+                // Single-arg arrow function without parens (`const f = x => {`)
+                param_closed = true;
+            } else if c == '{' && param_closed && paren_depth == 0 {
+                return Some((j, bpos, full_header));
+            } else if c == ';' && param_closed && paren_depth == 0 && !tj.contains("=>") {
+                return None;
+            }
+
+            prev_ch = c;
+            idx += 1;
+        }
+    }
+    None
 }
 
 /// Extract function/method blocks cleanly across Rust, Python, TypeScript/JS, and Go.
@@ -375,8 +667,54 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                     .collect();
                 if !name.is_empty() {
                     let is_public = !name.starts_with('_');
-                    let params = parse_params_between_parens(after_def, "python");
-                    let mut end = i + 1;
+                    // Accumulate multi-line Python `def` signature until parens close and line ends with `:`
+                    let mut sig_end = i;
+                    let mut full_header = String::new();
+                    let mut pdepth = 0i32;
+                    let max_sig = (i + 20).min(n);
+                    while sig_end < max_sig {
+                        let code_s = strip_inline_comment(&file.lines[sig_end], "python");
+                        let ts = code_s.trim();
+                        if !full_header.is_empty() {
+                            full_header.push(' ');
+                        }
+                        full_header.push_str(ts);
+                        let mut in_str = false;
+                        let mut quote = '\0';
+                        let mut esc = false;
+                        for ch in ts.chars() {
+                            if in_str {
+                                if esc {
+                                    esc = false;
+                                } else if ch == '\\' {
+                                    esc = true;
+                                } else if ch == quote {
+                                    in_str = false;
+                                }
+                                continue;
+                            }
+                            if ch == '"' || ch == '\'' {
+                                in_str = true;
+                                quote = ch;
+                                continue;
+                            }
+                            match ch {
+                                '(' | '[' | '{' => pdepth += 1,
+                                ')' | ']' | '}' => pdepth = (pdepth - 1).max(0),
+                                _ => {}
+                            }
+                        }
+                        if pdepth == 0 && ts.ends_with(':') {
+                            break;
+                        }
+                        sig_end += 1;
+                    }
+                    let after_full = full_header
+                        .strip_prefix("async def ")
+                        .or_else(|| full_header.strip_prefix("def "))
+                        .unwrap_or(&full_header);
+                    let params = parse_params_between_parens(after_full, "python");
+                    let mut end = (sig_end + 1).min(n);
                     while end < n {
                         let l = &file.lines[end];
                         let t = l.trim();
@@ -393,10 +731,10 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                         is_public,
                         start_line: i,
                         end_line: end,
-                        header: trimmed.to_string(),
+                        header: full_header,
                         params,
                     });
-                    i += 1;
+                    i = (sig_end + 1).min(n);
                     continue;
                 }
             }
@@ -411,53 +749,42 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
             "typescript" | "javascript" => extract_ts_fn_name(trimmed),
             _ => None,
         };
-        if let Some((name, is_public)) = fn_header {
-            // Find opening `{` within next 6 lines (skip trait/interface declarations ending in `;`).
-            let mut open_line = None;
-            let mut full_header = String::new();
-            for (j, line_j) in file.lines.iter().enumerate().take((i + 6).min(n)).skip(i) {
-                let tj = line_j.trim();
-                if !full_header.is_empty() {
-                    full_header.push(' ');
-                }
-                full_header.push_str(tj);
-                if tj.contains('{') {
-                    open_line = Some(j);
-                    break;
-                }
-                if tj.ends_with(';') && !tj.contains("=>") {
+        if let Some((name, is_public)) = fn_header
+            && let Some((ol, open_col, full_header)) =
+                find_brace_body_open(&file.lines, i, file.lang, &name)
+        {
+            let mut depth = 0i32;
+            let mut end = ol + 1;
+            for (j, line_j) in file.lines.iter().enumerate().skip(ol) {
+                let seg = if j == ol && open_col < line_j.len() {
+                    &line_j[open_col..]
+                } else {
+                    line_j.as_str()
+                };
+                depth += count_brace_delta(seg, file.lang);
+                end = j + 1;
+                if depth <= 0 {
                     break;
                 }
             }
-            if let Some(ol) = open_line {
-                let mut depth = 0i32;
-                let mut end = ol + 1;
-                for (j, line_j) in file.lines.iter().enumerate().skip(ol) {
-                    depth += count_brace_delta(line_j);
-                    end = j + 1;
-                    if depth <= 0 {
-                        break;
-                    }
-                }
-                let params = parse_params_between_parens(&full_header, file.lang);
-                out.push(FnBlock {
-                    name,
-                    is_public,
-                    start_line: i,
-                    end_line: end,
-                    header: full_header,
-                    params,
-                });
-                i = ol + 1;
-                continue;
-            }
+            let params = parse_params_between_parens(&full_header, file.lang);
+            out.push(FnBlock {
+                name,
+                is_public,
+                start_line: i,
+                end_line: end,
+                header: full_header,
+                params,
+            });
+            i = ol + 1;
+            continue;
         }
         i += 1;
     }
     out
 }
 
-fn count_brace_delta(line: &str) -> i32 {
+fn count_brace_delta(line: &str, lang: &str) -> i32 {
     let mut delta = 0i32;
     let mut in_str = false;
     let mut quote = '\0';
@@ -469,7 +796,7 @@ fn count_brace_delta(line: &str) -> i32 {
         if in_str {
             if esc {
                 esc = false;
-            } else if c == '\\' && quote != '`' {
+            } else if c == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript")) {
                 esc = true;
             } else if c == quote {
                 in_str = false;
@@ -481,8 +808,8 @@ fn count_brace_delta(line: &str) -> i32 {
             break;
         }
         if matches!(c, '"' | '\'' | '`') {
-            // Avoid Rust lifetimes like `'a` triggering char-literal mode
-            if c == '\'' {
+            // Avoid Rust lifetimes like `'a` triggering char-literal mode (Rust only!)
+            if c == '\'' && lang == "rust" {
                 if i + 2 < chars.len() && chars[i + 2] == '\'' {
                     i += 3;
                     continue;
@@ -578,17 +905,8 @@ fn extract_ts_fn_name(trimmed: &str) -> Option<(String, bool)> {
             return Some((name, is_pub));
         }
     }
-    // Class method `foo(x: string) {`
-    if !s.starts_with("if")
-        && !s.starts_with("for")
-        && !s.starts_with("while")
-        && !s.starts_with("switch")
-        && !s.starts_with("catch")
-        && !s.starts_with("return")
-        && s.contains('(')
-        && s.contains('{')
-        && !s.contains('=')
-    {
+    // Class method `foo(x: string) {` (exact keyword exclusion so `formatKey`/`returnPath` work)
+    if s.contains('(') && s.contains('{') && !s.contains('=') {
         let cleaned = s
             .strip_prefix("public ")
             .or_else(|| s.strip_prefix("private "))
@@ -602,7 +920,10 @@ fn extract_ts_fn_name(trimmed: &str) -> Option<(String, bool)> {
             .collect();
         if !name.is_empty()
             && cleaned[name.len()..].trim_start().starts_with('(')
-            && !matches!(name.as_str(), "if" | "for" | "while" | "switch" | "catch")
+            && !matches!(
+                name.as_str(),
+                "if" | "for" | "while" | "switch" | "catch" | "return"
+            )
         {
             return Some((name, !s.starts_with("private ")));
         }
@@ -612,12 +933,53 @@ fn extract_ts_fn_name(trimmed: &str) -> Option<(String, bool)> {
 
 fn parse_params_between_parens(header: &str, lang: &str) -> Vec<(String, String)> {
     // For Go methods `func (r *Recv) Name(a int, b map[string]int)`, skip receiver parens.
+    // For Rust `pub(crate) fn f<F: Fn(usize)>(a: &str)`, skip visibility parens, fn name, and `<...>`.
     let search_from = if lang == "go" {
         if let Some(after_func) = header.strip_prefix("func ")
             && after_func.starts_with('(')
             && let Some(close) = after_func.find(')')
         {
             5 + close + 1
+        } else {
+            0
+        }
+    } else if lang == "rust" {
+        if let Some(fn_pos) = header.find("fn ") {
+            let mut idx = fn_pos + 3;
+            let bytes = header.as_bytes();
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            for (off, ch) in header[idx..].char_indices() {
+                if !(ch.is_alphanumeric() || ch == '_') {
+                    idx += off;
+                    break;
+                }
+                if idx + off + ch.len_utf8() == header.len() {
+                    idx = header.len();
+                }
+            }
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            // Skip balanced `<...>` generic bounds (ignoring `->` in `Fn(usize) -> bool`)
+            if header[idx..].starts_with('<') {
+                let mut adepth = 0i32;
+                let mut prev = '\0';
+                for (off, ch) in header[idx..].char_indices() {
+                    if ch == '<' {
+                        adepth += 1;
+                    } else if ch == '>' && prev != '-' {
+                        adepth -= 1;
+                        if adepth == 0 {
+                            idx += off + 1;
+                            break;
+                        }
+                    }
+                    prev = ch;
+                }
+            }
+            idx
         } else {
             0
         }
@@ -754,7 +1116,7 @@ fn extract_string_literals(line: &str) -> Vec<String> {
     out
 }
 
-/// Extract JS/TS `/regex/flags` literals on a line.
+/// Extract JS/TS `/regex/flags` literals on a line, skipping quoted strings and inline `//` comments.
 fn extract_js_regex_literals(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let trimmed = line.trim();
@@ -764,8 +1126,31 @@ fn extract_js_regex_literals(line: &str) -> Vec<String> {
     let bytes = trimmed.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'/' {
-            // Avoid `//` comments or `/*` or division `a / b`
+        let b = bytes[i];
+        // Skip quoted string literals (`"`, `'`, `` ` ``) with backslash escapes
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let q = b;
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[i] == b'\\' {
+                    esc = true;
+                } else if bytes[i] == q {
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        // Stop immediately on inline `//` comment outside strings
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if b == b'/' {
+            // Avoid `/*` comments or division `a / b`
             let before = trimmed[..i].trim_end();
             let prev = before.chars().last();
             let valid_prev = matches!(
@@ -779,16 +1164,16 @@ fn extract_js_regex_literals(line: &str) -> Vec<String> {
                 let mut esc = false;
                 let mut in_cls = false;
                 while j < bytes.len() {
-                    let b = bytes[j];
+                    let bj = bytes[j];
                     if esc {
                         esc = false;
-                    } else if b == b'\\' {
+                    } else if bj == b'\\' {
                         esc = true;
-                    } else if b == b'[' {
+                    } else if bj == b'[' {
                         in_cls = true;
-                    } else if b == b']' {
+                    } else if bj == b']' {
                         in_cls = false;
-                    } else if b == b'/' && !in_cls {
+                    } else if bj == b'/' && !in_cls {
                         let pat = &trimmed[start..j];
                         if !pat.is_empty() {
                             out.push(pat.to_string());
@@ -805,11 +1190,22 @@ fn extract_js_regex_literals(line: &str) -> Vec<String> {
     out
 }
 
+/// Extract the lower bound `K` from a `.max(K)` expression if present.
+fn parse_dot_max_constant(expr: &str) -> Option<i64> {
+    let max_pos = expr.find(".max(")?;
+    let after = &expr[max_pos + 5..];
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().ok()
+}
+
 /// Collect constructor lower-bound invariants for private Rust struct fields (`field: arg.max(K)`).
-/// Soundness guard (AIS Audit §2): never discharge if struct derives `Default`/`Deserialize`
-/// or exposes the field as `pub` (which bypasses the constructor invariant).
+/// Soundness guards (AIS Audit §2 + Neon XHigh review):
+/// - Never discharge if struct derives `Default`/`Deserialize` or exposes the field as `pub`.
+/// - Combine bounds across constructors/branches with `.min(k)` (greatest common lower bound).
+/// - Invalidate any field initialized or assigned anywhere without a `.max(K)` lower bound.
 fn collect_constructor_min_invariants(file: &SourceFile, fns: &[FnBlock]) -> BTreeMap<String, i64> {
     let mut mins: BTreeMap<String, i64> = BTreeMap::new();
+    let mut invalidated: BTreeSet<String> = BTreeSet::new();
     let full_text = file.lines.join("\n");
     if full_text.contains("Deserialize")
         || full_text.contains("derive(Default")
@@ -817,55 +1213,269 @@ fn collect_constructor_min_invariants(file: &SourceFile, fns: &[FnBlock]) -> BTr
     {
         return mins;
     }
+
     for f in fns {
-        if !matches!(
+        let is_ctor = matches!(
             f.name.as_str(),
             "new" | "default" | "with_width" | "with_capacity"
-        ) && !f.name.starts_with("with_")
-            && !f.name.starts_with("new_")
-        {
-            continue;
-        }
-        for l in &file.lines[f.start_line..f.end_line] {
-            let t = l.trim();
-            // Pattern: `field: arg.max(10)` or `self.field = arg.max(10)`
-            if let Some(max_pos) = t.find(".max(") {
-                let after = &t[max_pos + 5..];
-                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(k) = digits.parse::<i64>() {
-                    if let Some((lhs, _)) = t.split_once(':') {
-                        let after_brace = lhs.rsplit_once('{').map_or(lhs, |(_, a)| a);
-                        let field = after_brace
-                            .rsplit_once(',')
-                            .map_or(after_brace, |(_, a)| a)
-                            .trim();
-                        if !field.is_empty()
-                            && field.chars().all(|c| c.is_alphanumeric() || c == '_')
-                            && !full_text.contains(&format!("pub {field}:"))
-                        {
+        ) || f.name.starts_with("with_")
+            || f.name.starts_with("new_")
+            || f.name.starts_with("from_");
+        let clean_lines = strip_comments_only_lines(&file.lines[f.start_line..f.end_line], "rust");
+        for (off, l) in clean_lines.iter().enumerate() {
+            // For single-line functions, skip the signature before the body `{`.
+            let slice = if off == 0 {
+                match l.find('{') {
+                    Some(pos) => &l[pos + 1..],
+                    None => continue,
+                }
+            } else {
+                l.as_str()
+            };
+            let t = slice.trim();
+            if t.is_empty()
+                || t.starts_with("let ")
+                || t.starts_with("const ")
+                || t.starts_with("static ")
+            {
+                continue;
+            }
+
+            // Pattern A: `self.field = expr` (without `==`)
+            if let Some((lhs, rhs)) = t.split_once('=')
+                && !rhs.starts_with('=')
+                && !lhs.ends_with(['!', '<', '>'])
+                && let Some(raw_field) = lhs.trim().strip_prefix("self.")
+            {
+                let field = raw_field.trim();
+                if !field.is_empty() && field.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    if let Some(k) = parse_dot_max_constant(rhs) {
+                        if is_ctor && !full_text.contains(&format!("pub {field}:")) {
                             mins.entry(field.to_string())
-                                .and_modify(|v| *v = (*v).max(k))
+                                .and_modify(|v| *v = (*v).min(k))
                                 .or_insert(k);
                         }
-                    } else if let Some((lhs, _)) = t.split_once('=') {
-                        let field = lhs.trim().trim_start_matches("self.");
-                        if !field.is_empty()
-                            && field.chars().all(|c| c.is_alphanumeric() || c == '_')
-                            && !full_text.contains(&format!("pub {field}:"))
-                        {
+                    } else {
+                        invalidated.insert(field.to_string());
+                    }
+                }
+                continue;
+            }
+
+            // Pattern B: struct literal initializers `Self { field: expr, ... }` or `field: expr,`
+            let inner = if let Some((_, after_brace)) = t.split_once('{') {
+                after_brace.split('}').next().unwrap_or(after_brace)
+            } else {
+                t.split('}').next().unwrap_or(t)
+            };
+            for part in inner.split(',') {
+                let seg = part.trim();
+                if let Some((lhs, rhs)) = seg.split_once(':')
+                    && !rhs.starts_with(':')
+                {
+                    let field = lhs.trim();
+                    let rhs_t = rhs.trim();
+                    if field.is_empty()
+                        || !field.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        || matches!(field, "pub" | "crate" | "super" | "self" | "Self")
+                    {
+                        continue;
+                    }
+                    if let Some(k) = parse_dot_max_constant(rhs_t) {
+                        if is_ctor && !full_text.contains(&format!("pub {field}:")) {
                             mins.entry(field.to_string())
-                                .and_modify(|v| *v = (*v).max(k))
+                                .and_modify(|v| *v = (*v).min(k))
                                 .or_insert(k);
                         }
+                    } else if !rhs_t.is_empty() {
+                        invalidated.insert(field.to_string());
                     }
                 }
             }
         }
     }
+
+    for bad in invalidated {
+        mins.remove(&bad);
+    }
     mins
 }
 
-/// Check across all files whether every call site to `fn_name` passes only ASCII string literals
+/// Extract the balanced argument substring inside `(...)` starting right after `(`.
+fn extract_balanced_paren_args(after_open: &str, lang: &str) -> Option<String> {
+    let mut depth = 1i32;
+    let mut in_str = false;
+    let mut quote = '\0';
+    let mut esc = false;
+    let chars: Vec<char> = after_open.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript")) {
+                esc = true;
+            } else if c == quote {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(c, '"' | '\'' | '`') {
+            if c == '\'' && lang == "rust" {
+                if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                    out.push(chars[i]);
+                    out.push(chars[i + 1]);
+                    out.push(chars[i + 2]);
+                    i += 3;
+                    continue;
+                }
+                if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
+                    out.push(chars[i]);
+                    out.push(chars[i + 1]);
+                    out.push(chars[i + 2]);
+                    out.push(chars[i + 3]);
+                    i += 4;
+                    continue;
+                }
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            in_str = true;
+            quote = c;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            depth += 1;
+            out.push(c);
+        } else if c == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(out);
+            }
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split an argument list on top-level commas (outside quotes and nested brackets).
+fn split_top_level_call_args(args: &str, lang: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut nest = 0i32;
+    let mut in_str = false;
+    let mut quote = '\0';
+    let mut esc = false;
+    let chars: Vec<char> = args.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            cur.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript")) {
+                esc = true;
+            } else if c == quote {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(c, '"' | '\'' | '`') {
+            if c == '\'' && lang == "rust" {
+                if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                    cur.push(chars[i]);
+                    cur.push(chars[i + 1]);
+                    cur.push(chars[i + 2]);
+                    i += 3;
+                    continue;
+                }
+                if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
+                    cur.push(chars[i]);
+                    cur.push(chars[i + 1]);
+                    cur.push(chars[i + 2]);
+                    cur.push(chars[i + 3]);
+                    i += 4;
+                    continue;
+                }
+                cur.push(c);
+                i += 1;
+                continue;
+            }
+            in_str = true;
+            quote = c;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => {
+                nest += 1;
+                cur.push(c);
+            }
+            ')' | ']' | '}' => {
+                nest = (nest - 1).max(0);
+                cur.push(c);
+            }
+            ',' if nest == 0 => {
+                out.push(std::mem::take(&mut cur).trim().to_string());
+            }
+            _ => cur.push(c),
+        }
+        i += 1;
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Return true iff `expr` is a standalone quoted ASCII string literal with no surrounding calls,
+/// operators, or variables (e.g. `"hello"` -> true, `user.trim_start_matches("a")` -> false).
+fn is_standalone_ascii_string_literal(expr: &str) -> bool {
+    let t = expr.trim();
+    if t.len() < 2 {
+        return false;
+    }
+    let inner = if let Some(rest) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        rest
+    } else if let Some(rest) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        rest
+    } else {
+        return false;
+    };
+    let quote = t.chars().next().unwrap_or('"');
+    // Verify no unescaped closing quote occurs before the end (rejects `"a" + "b"`).
+    let mut esc = false;
+    for ch in inner.chars() {
+        if !ch.is_ascii() {
+            return false;
+        }
+        if esc {
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == quote {
+            return false;
+        }
+    }
+    !esc
+}
+
+/// Check across all files whether every call site to `fn_name` passes only standalone ASCII string
+/// literals to string parameters (or all parameters when `str_param_indices` is empty),
 /// or guards a numeric argument against `<= 0` / `== 0`.
 struct InterproceduralCallerInfo {
     callsite_count: usize,
@@ -879,6 +1489,7 @@ fn inspect_repo_callers(
     target_file_idx: usize,
     target_fn_start: usize,
     target_fn_end: usize,
+    str_param_indices: &[usize],
 ) -> InterproceduralCallerInfo {
     let needle = format!("{target_fn}(");
     let mut callsite_count = 0usize;
@@ -890,43 +1501,71 @@ fn inspect_repo_callers(
             if fidx == target_file_idx && lidx >= target_fn_start && lidx < target_fn_end {
                 continue;
             }
-            let t = raw.trim();
-            if is_comment_line(t, f.lang) {
+            let code_line = strip_inline_comment(raw, f.lang);
+            let t = code_line.trim();
+            if t.is_empty() || is_comment_line(t, f.lang) {
                 continue;
             }
-            if let Some(pos) = t.find(&needle) {
-                // Ensure word boundary before `target_fn(` and not a function definition
-                let prev_ok = pos == 0
-                    || !t[..pos]
-                        .chars()
-                        .last()
-                        .is_some_and(|c| c.is_alphanumeric() || c == '_');
-                let is_decl = t.starts_with("fn ")
-                    || t.starts_with("pub fn ")
-                    || t.starts_with("def ")
-                    || t.starts_with("func ")
-                    || t.starts_with("function ")
-                    || t.starts_with("export function ");
-                if !prev_ok || is_decl {
+            let is_decl = t.starts_with("fn ")
+                || t.starts_with("pub fn ")
+                || t.starts_with("pub(")
+                || t.starts_with("def ")
+                || t.starts_with("async def ")
+                || t.starts_with("func ")
+                || t.starts_with("function ")
+                || t.starts_with("export function ");
+            if is_decl {
+                continue;
+            }
+            // Scan EVERY occurrence of `target_fn(` on the line
+            let mut search_from = 0usize;
+            while let Some(rel_pos) = t[search_from..].find(&needle) {
+                let pos = search_from + rel_pos;
+                let step = t[pos..].chars().next().map_or(1, char::len_utf8);
+                search_from = pos + step;
+
+                let prev_ok = t[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                if !prev_ok {
                     continue;
                 }
                 callsite_count += 1;
                 let after = &t[pos + needle.len()..];
-                let arg_slice = after.split(')').next().unwrap_or("");
-                let lits = extract_string_literals(arg_slice);
-                if lits.is_empty() || !lits.iter().all(|s| s.is_ascii()) {
-                    all_ascii = false;
+                match extract_balanced_paren_args(after, f.lang) {
+                    Some(arg_slice) => {
+                        let args = split_top_level_call_args(&arg_slice, f.lang);
+                        if str_param_indices.is_empty() {
+                            if args.is_empty()
+                                || !args.iter().all(|a| is_standalone_ascii_string_literal(a))
+                            {
+                                all_ascii = false;
+                            }
+                        } else {
+                            let ok = str_param_indices.iter().all(|&pi| {
+                                args.get(pi)
+                                    .is_some_and(|a| is_standalone_ascii_string_literal(a))
+                            });
+                            if !ok {
+                                all_ascii = false;
+                            }
+                        }
+                    }
+                    None => {
+                        all_ascii = false;
+                    }
                 }
                 // Check dominating 6-line caller window for non-zero / positive guard
                 let ctx_start = lidx.saturating_sub(6);
-                let ctx = f.lines[ctx_start..=lidx].join("\n");
+                let ctx = strip_comments_only_lines(&f.lines[ctx_start..=lidx], f.lang).join("\n");
                 let has_guard = ctx.contains("<= 0")
                     || ctx.contains("== 0")
                     || ctx.contains("> 0")
                     || ctx.contains("!= 0")
                     || ctx.contains(".is_empty()")
                     || ctx.contains("max(1")
-                    || ctx.contains("len(") && ctx.contains("== 0");
+                    || (ctx.contains("len(") && ctx.contains("== 0"));
                 if !has_guard {
                     all_guarded = false;
                 }
@@ -1016,25 +1655,82 @@ fn file_non_string_lines(lines: &[String], lang: &str) -> Vec<String> {
         .collect()
 }
 
-/// Check if an identifier appears as a whole word in `haystack`.
+/// Check if an identifier appears as a whole word in `haystack` (UTF-8 boundary safe).
 fn contains_word(haystack: &str, word: &str) -> bool {
     if word.is_empty() {
         return false;
     }
-    let bytes = haystack.as_bytes();
-    let wb = word.as_bytes();
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(word) {
         let abs = start + pos;
-        let left_ok =
-            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
-        let right_idx = abs + wb.len();
-        let right_ok = right_idx >= bytes.len()
-            || !(bytes[right_idx].is_ascii_alphanumeric() || bytes[right_idx] == b'_');
+        let left_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let right_idx = abs + word.len();
+        let right_ok = haystack[right_idx..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
+    }
+    false
+}
+
+/// Check if a code line invokes a local helper `qual(...)` without an external crate/module prefix
+/// (e.g. allows `fs::write(...)` and `crate::fs::write(...)`, rejects `std::fs::write(...)` and `tokio::fs::write(...)`).
+fn line_calls_local_helper(code_no_strings: &str, qual: &str) -> bool {
+    let needle = format!("{qual}(");
+    let mut search_from = 0usize;
+    while let Some(rel) = code_no_strings[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let step = code_no_strings[pos..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        search_from = pos + step;
+
+        let before = &code_no_strings[..pos];
+        if before
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let bt = before.trim_end();
+        if let Some(before_colons) = bt.strip_suffix("::") {
+            let prev_seg: String = before_colons
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if !matches!(prev_seg.as_str(), "crate" | "self" | "super") {
+                continue;
+            }
+        } else if let Some(before_dot) = bt.strip_suffix('.') {
+            let prev_seg: String = before_dot
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if !matches!(prev_seg.as_str(), "self" | "this") {
+                continue;
+            }
+        }
+        return true;
     }
     false
 }
@@ -1067,14 +1763,17 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
         };
         let file_text = file.lines.join("\n");
 
-        // File-level helper-callee discharge check (e.g. calls `fs::write` defined locally with `create_dir_all`)
-        for (lidx, raw) in file.lines.iter().enumerate() {
-            let t = raw.trim();
-            if is_comment_line(t, file.lang) {
+        // File-level helper-callee discharge check (e.g. calls local `fs::write` with `create_dir_all`,
+        // strictly rejecting external crate calls like `std::fs::write` or `tokio::fs::write`).
+        let file_code_lines = strip_comments_only_lines(&file.lines, file.lang);
+        for (lidx, raw) in file_code_lines.iter().enumerate() {
+            let no_str = strip_quoted_literals(raw);
+            let t = no_str.trim();
+            if t.is_empty() {
                 continue;
             }
             for (qual, (def_path, def_line)) in &safe_fs_helpers {
-                if def_path != &file.rel_path && t.contains(&format!("{qual}(")) {
+                if def_path != &file.rel_path && line_calls_local_helper(t, qual) {
                     push_cert(ProofCertificate {
                         law: ProofLaw::HelperInvariantDischarge,
                         status: FormalStatus::Discharged,
@@ -1095,7 +1794,8 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
 
         for func in &fns {
             let body_lines = &file.lines[func.start_line..func.end_line];
-            let body = body_lines.join("\n");
+            let code_lines = strip_comments_only_lines(body_lines, file.lang);
+            let body = code_lines.join("\n");
             let fn_low = func.name.to_ascii_lowercase();
 
             // -----------------------------------------------------------------
@@ -1190,8 +1890,21 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                     || body.contains("floor_char_boundary")
                     || body.contains("ceil_char_boundary")
                     || body.contains(".chars()");
-                let caller_info =
-                    inspect_repo_callers(files, &func.name, fidx, func.start_line, func.end_line);
+                let str_param_indices: Vec<usize> = func
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, ty))| ty.contains("str") || ty.contains("String"))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let caller_info = inspect_repo_callers(
+                    files,
+                    &func.name,
+                    fidx,
+                    func.start_line,
+                    func.end_line,
+                    &str_param_indices,
+                );
                 for (off, raw) in body_lines.iter().enumerate() {
                     let t = raw.trim();
                     if is_comment_line(t, file.lang) {
@@ -1314,9 +2027,35 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                                 && (body.contains("filepath.Clean")
                                     || body.contains("filepath.Abs")
                                     || body.contains("filepath.Join")))
-                            || (file.lang == "rust"
-                                && t.contains(".starts_with(")
-                                && (body.contains("to_string_lossy") || body.contains("to_str("))));
+                            || (file.lang == "rust" && t.contains(".starts_with(") && {
+                                let recv: String = t
+                                    .split_once(".starts_with(")
+                                    .map(|(lhs, _)| {
+                                        lhs.trim_end()
+                                            .chars()
+                                            .rev()
+                                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                                            .collect::<String>()
+                                            .chars()
+                                            .rev()
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let recv_is_path = !recv.is_empty()
+                                    && (body.contains(&format!("let {recv} = fs::canonicalize"))
+                                        || body.contains(&format!(
+                                            "let {recv} = std::fs::canonicalize"
+                                        ))
+                                        || body.contains(&format!("let {recv}: &Path"))
+                                        || body.contains(&format!("let {recv}: PathBuf")));
+                                !recv_is_path
+                                    && (t.contains("to_string_lossy()")
+                                        || t.contains("to_str(")
+                                        || (!recv.is_empty()
+                                            && body.contains(&format!("let {recv} ="))
+                                            && (body.contains("to_string_lossy")
+                                                || body.contains("to_str("))))
+                            }));
                     if uses_raw_string_prefix {
                         if has_segment_guard {
                             push_cert(ProofCertificate {
@@ -1523,6 +2262,7 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                             fidx,
                             func.start_line,
                             func.end_line,
+                            &[],
                         );
                         if cinfo.all_callers_guard_positive_or_nonzero {
                             push_cert(ProofCertificate {
@@ -1569,8 +2309,12 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                     continue;
                 }
                 for pat in candidates {
-                    let has_anchor =
-                        pat.starts_with('^') || (pat.ends_with('$') && !pat.ends_with("\\$"));
+                    let branches = split_full_top_level_regex_branches(&pat);
+                    let has_anchor = pat.starts_with('^')
+                        || ends_with_unescaped_dollar(&pat)
+                        || branches
+                            .iter()
+                            .any(|b| b.starts_with('^') || ends_with_unescaped_dollar(b));
                     if has_anchor && pat.contains('|') {
                         if has_unparenthesized_anchored_alternation(&pat) {
                             let branches = split_top_level_regex_branches(&pat);
@@ -2167,75 +2911,100 @@ fn detect_rust_str_slice(
     params: &[(String, String)],
     body: &str,
 ) -> Option<(String, String)> {
-    // Look for `&var[..expr]` or `&var[a..b]`
-    let pos = trimmed.find('&')?;
-    let after = &trimmed[pos + 1..];
-    let lb = after.find('[')?;
-    let target = after[..lb].trim();
-    if target.is_empty()
-        || !target
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
-    {
-        return None;
-    }
-    let rest = &after[lb + 1..];
-    let rb = rest.find(']')?;
-    let slice_expr = rest[..rb].trim();
-    if !slice_expr.contains("..") {
-        return None;
-    }
-    // Verify `target` is string-typed (`&str` / `String`), NOT a byte/Vec slice!
-    let base_var = target.split('.').next().unwrap_or(target);
-    let is_str_param = params
-        .iter()
-        .any(|(n, ty)| n == base_var && (ty.contains("str") || ty.contains("String")));
-    let is_str_local = body.contains(&format!("let {base_var}: &str"))
-        || body.contains(&format!("let {base_var}: String"))
-        || body.contains(&format!("let {base_var} = format!("))
-        || body.contains(&format!("let mut {base_var} = String::"))
-        || body.lines().any(|l| {
-            let lt = l.trim();
-            (lt.starts_with(&format!("let {base_var} = "))
-                || lt.starts_with(&format!("let mut {base_var} = ")))
-                && (lt.contains(".trim(")
-                    || lt.contains(".trim_start(")
-                    || lt.contains(".trim_end(")
-                    || lt.contains(".as_str(")
-                    || lt.contains(".to_string(")
-                    || lt.contains(".to_lowercase(")
-                    || lt.contains(".to_uppercase("))
+    // Scan every `&var[..expr]` or `&var[a..b]` occurrence on the line (handles single-line fns).
+    for (pos, _) in trimmed.match_indices('&') {
+        let after = &trimmed[pos + 1..];
+        let Some(lb) = after.find('[') else {
+            continue;
+        };
+        let target = after[..lb].trim();
+        if target.is_empty()
+            || !target
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+        {
+            continue;
+        }
+        let rest = &after[lb + 1..];
+        let Some(rb) = rest.find(']') else {
+            continue;
+        };
+        let slice_expr = rest[..rb].trim();
+        if !slice_expr.contains("..") {
+            continue;
+        }
+        // Verify `target` is string-typed (`&str` / `String`), NOT a byte/Vec slice!
+        let base_var = target.split('.').next().unwrap_or(target);
+        let is_str_param = params
+            .iter()
+            .any(|(n, ty)| n == base_var && (ty.contains("str") || ty.contains("String")));
+        let is_str_local = body.contains(&format!("let {base_var}: &str"))
+            || body.contains(&format!("let {base_var}: String"))
+            || body.contains(&format!("let {base_var} = format!("))
+            || body.contains(&format!("let mut {base_var} = String::"))
+            || body.lines().any(|l| {
+                let lt = l.trim();
+                (lt.starts_with(&format!("let {base_var} = "))
+                    || lt.starts_with(&format!("let mut {base_var} = ")))
+                    && (lt.contains(".trim(")
+                        || lt.contains(".trim_start(")
+                        || lt.contains(".trim_end(")
+                        || lt.contains(".as_str(")
+                        || lt.contains(".to_string(")
+                        || lt.contains(".to_lowercase(")
+                        || lt.contains(".to_uppercase("))
+            });
+        let is_non_str = params.iter().any(|(n, ty)| {
+            n == base_var && (ty.contains("Vec<") || ty.contains("[u8]") || ty.contains("&["))
         });
-    let is_non_str = params.iter().any(|(n, ty)| {
-        n == base_var && (ty.contains("Vec<") || ty.contains("[u8]") || ty.contains("&["))
-    });
-    if (!is_str_param && !is_str_local) || is_non_str {
-        return None;
+        if (!is_str_param && !is_str_local) || is_non_str {
+            continue;
+        }
+        // Skip trivial `&s[..]` full slice or `&s[..0]`
+        if slice_expr == ".." || slice_expr == "..0" || slice_expr == "0.." {
+            continue;
+        }
+        // UTF-8 Char-Boundary Theorem:
+        // 1. If `pos` comes from `str::find(pat)` / `rfind(pat)`, BOTH `pos` and `pos + pat.len()`
+        //    are guaranteed UTF-8 char boundaries.
+        // 2. If `len` comes from counting a leading run of ASCII bytes (`bytes().take_while(...is_ascii...)`),
+        //    `len` is guaranteed a UTF-8 char boundary.
+        // 3. If `i` is the byte offset of a matched ASCII byte (`b'{'`, `b'}'`, `b':'`, `b'"'`, `b'['`, `b']'`, `b','`),
+        //    then `i`, `..=i`, and `i + 1` are guaranteed UTF-8 char boundaries.
+        let single_bound_var = slice_expr
+            .strip_suffix("..")
+            .or_else(|| slice_expr.strip_prefix(".."))
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_'));
+        if let Some(bv) = single_bound_var {
+            let from_find = body.contains(&format!("Some({bv}) ="))
+                && (body.contains(".find(") || body.contains(".rfind("));
+            let from_ascii_bytes = body.contains(&format!("let {bv} ="))
+                && body.contains(".bytes()")
+                && body.contains(".take_while(")
+                && body.contains("is_ascii");
+            if from_find || from_ascii_bytes {
+                continue;
+            }
+        }
+        if (slice_expr.contains(".len()..") || slice_expr.ends_with(".len()"))
+            && body.contains(".find(")
+            && !slice_expr.contains(" + 1")
+        {
+            continue;
+        }
+        if (slice_expr.ends_with("..=i") || slice_expr == "i + 1.." || slice_expr.ends_with("..i"))
+            && (body.contains("as_bytes()")
+                && (body.contains("b'{")
+                    || body.contains("b'}")
+                    || body.contains("b':")
+                    || body.contains("b'\"")))
+        {
+            continue;
+        }
+        return Some((target.to_string(), slice_expr.to_string()));
     }
-    // Skip trivial `&s[..]` full slice or `&s[..0]`
-    if slice_expr == ".." || slice_expr == "..0" || slice_expr == "0.." {
-        return None;
-    }
-    // UTF-8 Char-Boundary Theorem:
-    // 1. If `pos` comes from `str::find(pat)`, BOTH `pos` and `pos + pat.len()` are guaranteed UTF-8 char boundaries.
-    // 2. If `i` is the byte offset of a matched ASCII byte (`b'{'`, `b'}'`, `b':'`, `b'"'`, `b'['`, `b']'`, `b','`),
-    //    then `i`, `..=i`, and `i + 1` are guaranteed UTF-8 char boundaries.
-    if (slice_expr.contains(".len()..") || slice_expr.ends_with(".len()"))
-        && body.contains(".find(")
-        && !slice_expr.contains(" + 1")
-    {
-        return None;
-    }
-    if (slice_expr.ends_with("..=i") || slice_expr == "i + 1.." || slice_expr.ends_with("..i"))
-        && (body.contains("as_bytes()")
-            && (body.contains("b'{")
-                || body.contains("b'}")
-                || body.contains("b':")
-                || body.contains("b'\"")))
-    {
-        return None;
-    }
-    Some((target.to_string(), slice_expr.to_string()))
+    None
 }
 
 fn detect_js_shallow_spread(body_lines: &[String]) -> Option<(usize, String, String)> {
@@ -2628,15 +3397,223 @@ pub fn format_file_proof_context(report: &RepoProofReport, rel_path: &str) -> St
     lines.join("\n")
 }
 
-/// Lookup the aggregate `FormalStatus` for a `(file, line)` candidate.
-pub fn lookup_formal_status(report: &RepoProofReport, rel_path: &str, line: usize) -> FormalStatus {
-    let mut saw_discharged = false;
+/// Normalize a repository-relative path so `./src\lib.rs` matches `src/lib.rs`.
+pub fn normalize_rel_path(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+fn leaf_symbol(sym: &str) -> &str {
+    sym.rsplit("::")
+        .next()
+        .unwrap_or(sym)
+        .rsplit('.')
+        .next()
+        .unwrap_or(sym)
+}
+
+fn symbols_compatible(cert_sym: &str, cand_sym: &str) -> bool {
+    if cand_sym.is_empty() || cand_sym.eq_ignore_ascii_case("unknown") || cert_sym.is_empty() {
+        return true;
+    }
+    let cl = leaf_symbol(cert_sym);
+    let kl = leaf_symbol(cand_sym);
+    cert_sym.eq_ignore_ascii_case(cand_sym) || cl.eq_ignore_ascii_case(kl)
+}
+
+/// Check whether a candidate bug claim (`summary`) is semantically relevant to a formal `ProofLaw`,
+/// preventing unrelated candidates at the same `(file, line)` from being wrongly auto-confirmed
+/// or wrongly auto-discharged.
+pub fn claim_matches_law(law: ProofLaw, summary: &str) -> bool {
+    let low = summary.to_ascii_lowercase();
+    if low.contains(&law.as_str().to_ascii_lowercase()) {
+        return true;
+    }
+    match law {
+        ProofLaw::InjectivityViolation => [
+            "inject",
+            "collis",
+            "delim",
+            "concat",
+            "cache_key",
+            "cache key",
+            "escape",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::PathContainmentEscape => [
+            "path",
+            "travers",
+            "prefix",
+            "sibling",
+            "contain",
+            "starts_with",
+            "startswith",
+            "escape",
+            "dir",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::CharBoundaryViolation => [
+            "utf",
+            "utf8",
+            "utf-8",
+            "char",
+            "boundary",
+            "byte",
+            "slice",
+            "multibyte",
+            "unicode",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::DomainEmptiness => [
+            "nan",
+            "clamp",
+            "float",
+            "partial_cmp",
+            "div",
+            "zero",
+            "underflow",
+            "sub",
+            "overflow",
+            "inf",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::RegexAnchorEscape => ["regex", "regexp", "anchor", "alternat", "pattern"]
+            .iter()
+            .any(|k| low.contains(k)),
+        ProofLaw::NilMapPanic => ["nil", "map", "make("].iter().any(|k| low.contains(k)),
+        ProofLaw::PrototypeLookup => [
+            "proto",
+            "prototype",
+            "constructor",
+            "tostring",
+            "hasown",
+            "object",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::MutableDefault => [
+            "default", "mutable", "shared", "leak", "append", "list", "dict",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::ShallowMutationEscape => [
+            "shallow", "spread", "alias", "mutat", "clone", "copy", "nested",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::IdempotenceViolation => [
+            "idempoten",
+            "backup",
+            "overwrite",
+            "twice",
+            "restore",
+            "orig",
+            "patch",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::LockReentrancyHazard => [
+            "lock",
+            "deadlock",
+            "reentran",
+            "drop",
+            "__del__",
+            "destructor",
+            "decref",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::PostFallibleStateCommit => [
+            "flush", "buffer", "pending", "clear", "stale", "error", "fallible", "retry", "write",
+            "reset", "state",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::ComparatorAxiomViolation => [
+            "compar",
+            "sort",
+            "order",
+            "transitiv",
+            "irreflex",
+            "nan",
+            "partial_cmp",
+            "total_cmp",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        ProofLaw::HelperInvariantDischarge => [
+            "dir",
+            "parent",
+            "create_dir",
+            "mkdir",
+            "enoent",
+            "exist",
+            "write",
+            "fs::",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+    }
+}
+
+/// Find the strongest relevant formal certificate (`Proven` over `Discharged`) for a specific
+/// candidate `(file, optional_line, symbol, summary)`. Never uses a line-1 file-wide wildcard
+/// and requires both symbol compatibility and defect-law relevance.
+pub fn match_relevant_certificate<'a>(
+    report: &'a RepoProofReport,
+    rel_path: &str,
+    line: Option<usize>,
+    symbol: &str,
+    summary: &str,
+) -> Option<&'a ProofCertificate> {
+    let norm = normalize_rel_path(rel_path);
+    let mut best_discharged: Option<&'a ProofCertificate> = None;
     for c in &report.certificates {
-        if c.file != rel_path {
+        if normalize_rel_path(&c.file) != norm {
             continue;
         }
-        let near = c.line.abs_diff(line) <= 15 || line <= 1;
-        if !near {
+        let loc_ok = match line {
+            Some(l) => c.line.abs_diff(l) <= 15,
+            None => !symbol.is_empty() && !symbol.eq_ignore_ascii_case("unknown"),
+        };
+        if !loc_ok {
+            continue;
+        }
+        if !symbols_compatible(&c.symbol, symbol) {
+            continue;
+        }
+        if !claim_matches_law(c.law, summary) {
+            continue;
+        }
+        if c.status == FormalStatus::Proven {
+            return Some(c);
+        }
+        if c.status == FormalStatus::Discharged && best_discharged.is_none() {
+            best_discharged = Some(c);
+        }
+    }
+    best_discharged
+}
+
+/// Lookup the aggregate `FormalStatus` for a `(file, line)` candidate.
+pub fn lookup_formal_status(report: &RepoProofReport, rel_path: &str, line: usize) -> FormalStatus {
+    if line == 0 {
+        return FormalStatus::Neutral;
+    }
+    let norm = normalize_rel_path(rel_path);
+    let mut saw_discharged = false;
+    for c in &report.certificates {
+        if normalize_rel_path(&c.file) != norm {
+            continue;
+        }
+        if c.line.abs_diff(line) > 15 {
             continue;
         }
         if c.status == FormalStatus::Proven {
@@ -3042,5 +4019,246 @@ mod tests {
             ts_rep.certificates[0].law,
             ProofLaw::ComparatorAxiomViolation
         );
+    }
+
+    #[test]
+    fn neon_review_regressions_all_twelve_proof_engine_fixes() {
+        // 1. UTF-8 multibyte contains_word must never panic and must respect Unicode word boundaries
+        assert!(!contains_word("xα", "α"));
+        assert!(!contains_word("αx", "x"));
+        assert!(contains_word("a + α + b", "α"));
+        assert!(contains_word("한글_x + y", "y"));
+
+        // 2. Per-branch anchored regex alternations (`^foo$|^bar$`, `^foo|^bar`, `foo$|bar$`) are valid,
+        // while escaped backslash before `$` (`foo|bar\\$`) IS an ungrouped end anchor!
+        assert!(!has_unparenthesized_anchored_alternation("^foo$|^bar$"));
+        assert!(!has_unparenthesized_anchored_alternation("^foo|^bar"));
+        assert!(!has_unparenthesized_anchored_alternation("foo$|bar$"));
+        assert!(has_unparenthesized_anchored_alternation(r"foo|bar\\$"));
+        assert!(!has_unparenthesized_anchored_alternation(r"foo|bar\$"));
+
+        // 3. Rust pub(crate) fn & Fn(usize) generic bounds parse real parameters
+        let rs_pub_crate = vec![SourceFile {
+            rel_path: "cache.rs".into(),
+            lang: "rust",
+            lines: vec![
+                "pub(crate) fn make_cache_key(tenant: &str, user: &str) -> String {".into(),
+                "    format!(\"{tenant}:{user}\")".into(),
+                "}".into(),
+                "pub fn slice_with_cb<F: Fn(usize) -> bool>(s: &str, n: usize, _cb: F) -> &str {"
+                    .into(),
+                "    &s[..n]".into(),
+                "}".into(),
+            ],
+        }];
+        let rep_pc = analyze_files(&rs_pub_crate);
+        assert_eq!(
+            rep_pc.proven_count, 2,
+            "pub(crate) & generic Fn: {rep_pc:?}"
+        );
+
+        // 4. Multi-line Python `def` signature keeps params and full body
+        let py_multi = vec![SourceFile {
+            rel_path: "key.py".into(),
+            lang: "python",
+            lines: vec![
+                "def make_cache_key(".into(),
+                "    tenant: str,".into(),
+                "    user: str,".into(),
+                ") -> str:".into(),
+                "    return f\"{tenant}:{user}\"".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&py_multi).proven_count,
+            1,
+            "multi-line python def must be analyzed"
+        );
+
+        // 5. Multi-line Go `interface{}` and TS inline object-type params must NOT truncate body
+        let go_iface = vec![SourceFile {
+            rel_path: "h.go".into(),
+            lang: "go",
+            lines: vec![
+                "package h".into(),
+                "func Handle(".into(),
+                "    v interface{},".into(),
+                "    m map[string]int,".into(),
+                ") {".into(),
+                "    m[\"k\"] = 1".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&go_iface).proven_count,
+            1,
+            "multi-line Go interface{{}} param must not truncate body"
+        );
+        let ts_obj = vec![SourceFile {
+            rel_path: "serve.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "export function servePath(".into(),
+                "  opts: { base: string; target: string },".into(),
+                ") {".into(),
+                "  const resolved = path.resolve(opts.base, opts.target);".into(),
+                "  return resolved.startsWith(opts.base);".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&ts_obj).proven_count,
+            1,
+            "multi-line TS inline object param must not truncate body"
+        );
+
+        // 6. Constructor min invariants combine with `.min(k)` and invalidate unguarded constructors
+        let rs_ctor_min = vec![SourceFile {
+            rel_path: "w.rs".into(),
+            lang: "rust",
+            lines: vec![
+                "pub struct Boxed { width: usize }".into(),
+                "impl Boxed {".into(),
+                "    pub fn new(w: usize) -> Self { Self { width: w.max(10) } }".into(),
+                "    pub fn with_width(w: usize) -> Self { Self { width: w.max(0) } }".into(),
+                "    pub fn pad(&self) -> usize { self.width - 4 }".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&rs_ctor_min).discharged_count,
+            0,
+            "min(10, 0) = 0 must NOT discharge `self.width - 4`"
+        );
+        let rs_ctor_unguarded = vec![SourceFile {
+            rel_path: "w2.rs".into(),
+            lang: "rust",
+            lines: vec![
+                "pub struct Boxed { width: usize }".into(),
+                "impl Boxed {".into(),
+                "    pub fn new(w: usize) -> Self { Self { width: w.max(10) } }".into(),
+                "    pub fn from_raw(w: usize) -> Self { Self { width: w } }".into(),
+                "    pub fn pad(&self) -> usize { self.width - 4 }".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&rs_ctor_unguarded).discharged_count,
+            0,
+            "unguarded constructor must invalidate field lower-bound invariant"
+        );
+
+        // 7. inspect_repo_callers must reject runtime var + ASCII literal and inspect all calls on a line
+        let rs_mixed_caller = vec![SourceFile {
+            rel_path: "call.rs".into(),
+            lang: "rust",
+            lines: vec![
+                "fn take_prefix(s: &str, tag: &str) -> &str { let _ = tag; &s[..4] }".into(),
+                "pub fn run(user_input: &str) -> &str { take_prefix(\"ok\", \"a\"); take_prefix(user_input, \"ok\") }".into(),
+            ],
+        }];
+        let rep_mc = analyze_files(&rs_mixed_caller);
+        assert_eq!(
+            rep_mc.proven_count, 1,
+            "runtime var mixed with ASCII literal must stay PROVEN: {rep_mc:?}"
+        );
+        let rs_method_call_arg = vec![SourceFile {
+            rel_path: "call2.rs".into(),
+            lang: "rust",
+            lines: vec![
+                "fn take_prefix(s: &str) -> &str { &s[..4] }".into(),
+                "pub fn run(user_input: &str) -> &str { take_prefix(user_input.trim_start_matches(\"http://\")) }".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&rs_method_call_arg).proven_count,
+            1,
+            "method call containing ASCII literal must NOT discharge"
+        );
+
+        // 8. HelperInvariantDischarge must NOT discharge `std::fs::write` or `tokio::fs::write`
+        let rs_std_fs = vec![
+            SourceFile {
+                rel_path: "src/fs.rs".into(),
+                lang: "rust",
+                lines: vec![
+                    "pub fn write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {"
+                        .into(),
+                    "    if let Some(p) = path.parent() { std::fs::create_dir_all(p)?; }".into(),
+                    "    std::fs::write(path, data)".into(),
+                    "}".into(),
+                ],
+            },
+            SourceFile {
+                rel_path: "src/cache.rs".into(),
+                lang: "rust",
+                lines: vec![
+                    "pub fn save(path: &std::path::Path) -> std::io::Result<()> {".into(),
+                    "    std::fs::write(path, b\"x\")".into(),
+                    "}".into(),
+                ],
+            },
+        ];
+        assert!(
+            !analyze_files(&rs_std_fs)
+                .certificates
+                .iter()
+                .any(|c| c.file == "src/cache.rs" && c.law == ProofLaw::HelperInvariantDischarge),
+            "std::fs::write must NOT receive local HelperInvariantDischarge"
+        );
+
+        // 9. JS/TS single-quoted strings with braces must not break count_brace_delta
+        assert_eq!(
+            count_brace_delta("const open = 'prefix{';", "typescript"),
+            0
+        );
+        assert_eq!(
+            count_brace_delta("const close = 'suffix}';", "javascript"),
+            0
+        );
+
+        // 10. TS class methods starting with `for`/`if`/`return` (`formatKey`, `returnPath`) work
+        let ts_cls = vec![SourceFile {
+            rel_path: "cls.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "class Cache {".into(),
+                "  formatKey(tenant: string, user: string) {".into(),
+                "    return `${tenant}:${user}`;".into(),
+                "  }".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&ts_cls).proven_count,
+            1,
+            "formatKey class method must be extracted and checked"
+        );
+
+        // 11. JS regex extraction ignores strings and inline comments
+        assert!(extract_js_regex_literals("const ok = true; // note: /^a|b$/").is_empty());
+        assert!(extract_js_regex_literals("const msg = \"fmt: /^a|b$/\";").is_empty());
+        assert_eq!(
+            extract_js_regex_literals("const re = /^a|b$/;"),
+            vec!["^a|b$".to_string()]
+        );
+
+        // 12. Comments mentioning guards (`// TODO: add is_char_boundary`) must NOT discharge real bugs
+        let rs_comment_todo = vec![SourceFile {
+            rel_path: "todo.rs".into(),
+            lang: "rust",
+            lines: vec![
+                "pub fn truncate(s: &str, n: usize) -> &str {".into(),
+                "    // TODO: add is_char_boundary check".into(),
+                "    &s[..n]".into(),
+                "}".into(),
+            ],
+        }];
+        let rep_todo = analyze_files(&rs_comment_todo);
+        assert_eq!(
+            rep_todo.proven_count, 1,
+            "TODO comment must NOT discharge UTF-8 slice panic: {rep_todo:?}"
+        );
+        assert_eq!(rep_todo.discharged_count, 0);
     }
 }

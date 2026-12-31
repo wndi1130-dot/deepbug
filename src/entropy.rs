@@ -410,12 +410,15 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoEntropyReport {
                     }
                 }
             }
-            let self_vec: Vec<f64> = guards.iter().map(|&b| if b { 1.0 } else { 0.05 }).collect();
-            let peer_vec: Vec<f64> = peer_counts
-                .iter()
-                .map(|&c| (c as f64 / peer_n) + 0.05)
-                .collect();
-            peer_jsd_bits = jensen_shannon_divergence(&self_vec, &peer_vec);
+            // Mean per-guard 2-state Bernoulli Jensen-Shannon divergence in [0.0, 1.0] bits:
+            // identical guard profiles yield exactly 0.0; 0-vs-6 guard absence yields exactly 1.0.
+            let mut jsd_sum = 0.0_f64;
+            for k in 0..6 {
+                let g_k = if guards[k] { 1.0 } else { 0.0 };
+                let r_k = (peer_counts[k] as f64 / peer_n).clamp(0.0, 1.0);
+                jsd_sum += jensen_shannon_divergence(&[g_k, 1.0 - g_k], &[r_k, 1.0 - r_k]);
+            }
+            peer_jsd_bits = (jsd_sum / 6.0).clamp(0.0, 1.0);
 
             if group.len() >= 3 {
                 for (k, &cnt) in peer_counts.iter().enumerate() {
@@ -643,5 +646,60 @@ mod tests {
             rep.files[0].missing_peer_guards
         );
         assert!(rep.files[0].dual_entropy_score > rep.files.last().unwrap().dual_entropy_score);
+    }
+
+    #[test]
+    fn bernoulli_peer_jsd_is_zero_when_identical_and_one_on_total_absence() {
+        let all_six = vec![
+            "pub fn f(p: &std::path::Path, x: f64) {".into(),
+            "    if p.canonicalize().is_ok() && x.is_finite() && !p.as_os_str().is_empty() {"
+                .into(),
+            "        if let Some(_) = Some(1) { let _ = Object.create(null); defer x; }".into(),
+            "    }".into(),
+            "}".into(),
+        ];
+        let files = vec![
+            SourceFile {
+                rel_path: "src/p1.rs".into(),
+                lang: "rust",
+                lines: all_six.clone(),
+            },
+            SourceFile {
+                rel_path: "src/p2.rs".into(),
+                lang: "rust",
+                lines: all_six,
+            },
+            SourceFile {
+                rel_path: "src/naked.rs".into(),
+                lang: "rust",
+                lines: vec!["pub fn f() { let y = 1; }".into()],
+            },
+        ];
+        let rep = analyze_files(&files);
+        let naked = rep
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/naked.rs")
+            .unwrap();
+        assert!(
+            (naked.peer_jsd_bits - 1.0).abs() < 1e-9,
+            "0 vs 6 guards must yield peer_jsd_bits == 1.0, got {}",
+            naked.peer_jsd_bits
+        );
+
+        let same_files = vec![
+            SourceFile {
+                rel_path: "src/a.rs".into(),
+                lang: "rust",
+                lines: vec!["pub fn f(s: &str) { if s.is_ascii() {} }".into()],
+            },
+            SourceFile {
+                rel_path: "src/b.rs".into(),
+                lang: "rust",
+                lines: vec!["pub fn f(s: &str) { if s.is_ascii() {} }".into()],
+            },
+        ];
+        let same_rep = analyze_files(&same_files);
+        assert!(same_rep.files[0].peer_jsd_bits.abs() < 1e-12);
     }
 }

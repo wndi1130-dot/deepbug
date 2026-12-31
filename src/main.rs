@@ -183,20 +183,53 @@ fn main() -> ExitCode {
             }
             let mut signals = Vec::new();
             for item in signals_raw.split(',').filter(|s| !s.trim().is_empty()) {
-                let parts: Vec<&str> = item.trim().split(':').collect();
-                if parts.len() >= 2 {
-                    let lane = parts[0].trim();
-                    let flagged = matches!(parts[1].trim(), "1" | "true" | "yes" | "bug");
-                    let conf = parts
-                        .get(2)
-                        .and_then(|c| c.trim().parse::<u32>().ok())
-                        .unwrap_or(9);
-                    signals.push(DetectorSignal::with_confidence(
-                        bayesian::default_profile_for_label(lane),
-                        flagged,
-                        conf,
-                    ));
-                }
+                let raw = item.trim();
+                let parse_flag = |tok: &str| -> Option<bool> {
+                    match tok.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "bug" => Some(true),
+                        "0" | "false" | "no" | "clean" => Some(false),
+                        _ => None,
+                    }
+                };
+                // Parse from right to preserve colons in model tags (e.g. `qwen3-coder:30b:1:9`).
+                let parsed = if let Some((rest, last)) = raw.rsplit_once(':') {
+                    if let Some(flag) = parse_flag(last) {
+                        if rest.trim().is_empty() {
+                            None
+                        } else {
+                            Some((rest.trim(), flag, 9u32))
+                        }
+                    } else if let Ok(conf) = last.trim().parse::<u32>() {
+                        if let Some((lane, flag_tok)) = rest.rsplit_once(':') {
+                            if let Some(flag) = parse_flag(flag_tok) {
+                                if lane.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some((lane.trim(), flag, conf))
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let Some((lane, flagged, conf)) = parsed else {
+                    eprintln!(
+                        "invalid --signals item `{raw}`: expected `<lane>:<0|1|true|false>[:<conf>]`"
+                    );
+                    return ExitCode::from(2);
+                };
+                signals.push(DetectorSignal::with_confidence(
+                    bayesian::default_profile_for_label(lane),
+                    flagged,
+                    conf,
+                ));
             }
             let res = bayesian::calibrate_with_confounder(
                 &signals,

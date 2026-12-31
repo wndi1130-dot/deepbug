@@ -111,28 +111,42 @@ impl CorrelationMatrix {
         }
         let fa = normalize_family(&a.family);
         let fb = normalize_family(&b.family);
-        if fa == fb {
-            return self.same_family_default;
+        let key = if fa <= fb {
+            (fa.clone(), fb.clone())
+        } else {
+            (fb.clone(), fa.clone())
+        };
+        if let Some(&v) = self.pairs.get(&key) {
+            return v;
         }
-        let key = if fa <= fb { (fa, fb) } else { (fb, fa) };
-        self.pairs
-            .get(&key)
-            .copied()
-            .unwrap_or(self.cross_family_default)
+        if fa == fb {
+            self.same_family_default
+        } else {
+            self.cross_family_default
+        }
     }
+}
+
+fn contains_token(haystack: &str, token: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
 }
 
 /// Normalize a model/lane identifier into its canonical model family for correlation lookup.
 pub fn normalize_family(name: &str) -> String {
     let low = name.to_ascii_lowercase();
-    if low.contains("formal") || low.contains("proof") || low.contains("rme") {
+    if contains_token(&low, "formal")
+        || contains_token(&low, "proof")
+        || contains_token(&low, "rme")
+    {
         "formal".to_string()
-    } else if low.contains("glm") || low.contains("zhipu") {
-        "glm".to_string()
-    } else if low.contains("deepseek") || low.contains("flash") && !low.contains("gemini") {
-        "deepseek".to_string()
     } else if low.contains("gemini") || low.contains("vertex") || low.contains("neon") {
         "gemini".to_string()
+    } else if low.contains("glm") || low.contains("zhipu") {
+        "glm".to_string()
+    } else if low.contains("deepseek") || contains_token(&low, "flash") {
+        "deepseek".to_string()
     } else if low.contains("claude") || low.contains("opus") || low.contains("sonnet") {
         "claude".to_string()
     } else if low.contains("qwen") {
@@ -447,7 +461,7 @@ pub fn calibrate_with_confounder(
         && alibi_d4_stripped_flagged.is_none()
         && posterior_prob >= policy.confirm_prob_threshold;
     if comment_capped {
-        let ceiling = (policy.confirm_prob_threshold - 0.06).clamp(0.51, 0.84);
+        let ceiling = clamp_finite(policy.confirm_prob_threshold - 0.06, 0.51, 0.84, 0.79);
         posterior_prob = posterior_prob.min(ceiling);
         posterior_log_odds = logit(posterior_prob);
     }
@@ -462,9 +476,7 @@ pub fn calibrate_with_confounder(
         EvoiAction::AutoPruneFp
     } else if posterior_prob >= policy.confirm_prob_threshold {
         EvoiAction::AutoConfirm
-    } else if posterior_prob <= policy.prune_prob_threshold
-        && epistemic_entropy_bits < policy.escalate_entropy_threshold
-    {
+    } else if posterior_prob <= policy.prune_prob_threshold {
         EvoiAction::AutoPruneFp
     } else if epistemic_entropy_bits >= policy.escalate_entropy_threshold {
         EvoiAction::EscalateFalsifier
@@ -741,5 +753,36 @@ mod tests {
         );
         assert_eq!(after_d4_clean.action, EvoiAction::AutoPruneFp);
         assert!(after_d4_clean.posterior_prob < 0.20);
+    }
+
+    #[test]
+    fn neon_review_regressions_prune_threshold_same_family_phi_and_family_tokens() {
+        let mut corr = CorrelationMatrix::empirical_default();
+        // 1. P1: prune_prob_threshold must take effect directly (symmetric with confirm_prob_threshold)
+        let qwen_clean = calibrate_posterior(
+            &[DetectorSignal::binary(
+                default_profile_for_label("qwen"),
+                false,
+            )],
+            FormalStatus::Neutral,
+            &corr,
+            EvoiPolicy::default(),
+        );
+        assert!(qwen_clean.posterior_prob <= EvoiPolicy::default().prune_prob_threshold);
+        assert_eq!(qwen_clean.action, EvoiAction::AutoPruneFp);
+
+        // 2. P2: explicit same-family corr.set("glm", "glm", 0.95) must override same_family_default
+        corr.set("glm", "glm", 0.95);
+        let g1 = default_profile_for_label("glm-5.4");
+        let g2 = default_profile_for_label("zhipu-glm");
+        assert!((corr.phi(&g1, &g2) - 0.95).abs() < 1e-12);
+
+        // 3. P2: "hermes-3-llama" must NOT match "rme" as formal oracle; "vertex-flash" -> "gemini"
+        let hermes = default_profile_for_label("hermes-3-llama");
+        assert!(!hermes.is_formal_oracle);
+        assert_eq!(hermes.family, "ollama");
+        assert_eq!(normalize_family("vertex-flash"), "gemini");
+        assert_eq!(normalize_family("neon-flash"), "gemini");
+        assert_eq!(normalize_family("formal-rme"), "formal");
     }
 }
