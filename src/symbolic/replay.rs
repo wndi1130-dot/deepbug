@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::symbolic::lex::{Kind, Lang, close_of, unescape};
-use crate::symbolic::module::{ConstVal, Module, parse_num, split_commas};
+use crate::symbolic::module::{ConstVal, Module, is_exact_f64_int, parse_num, split_commas};
 
 const MAX_REC: usize = 64;
 
@@ -133,14 +133,24 @@ impl<'m, 'a> Eval<'m, 'a> {
         }
     }
 
-    /// `Tainted` when the range uses a witness-dependent name, `Free` otherwise.
+    /// `Tainted` when the range uses a witness-dependent name, module constant/global, or `f32` literal; `Free` otherwise.
     fn mix(&self, lo: usize, hi: usize) -> Val {
         let uses = |i: usize| {
             let t = &self.m.toks[i];
             match t.kind {
                 Kind::Ident => {
                     !matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
-                        && self.env.contains_key(t.text)
+                        && (self.env.contains_key(t.text) || self.m.consts.contains_key(t.text))
+                }
+                Kind::Num => {
+                    let clean = t.text.replace('_', "");
+                    let base = clean.starts_with("0x")
+                        || clean.starts_with("0X")
+                        || clean.starts_with("0b")
+                        || clean.starts_with("0B")
+                        || clean.starts_with("0o")
+                        || clean.starts_with("0O");
+                    !base && clean.ends_with("f32")
                 }
                 Kind::Template | Kind::Str => t
                     .text
@@ -224,7 +234,14 @@ impl<'m, 'a> Eval<'m, 'a> {
                     Tri::True => left,
                     Tri::False => other,
                     Tri::Unknown => Val::Tainted,
-                    Tri::Free => self.fallback(&[&left, &c, &other], start, *pos),
+                    Tri::Free => {
+                        if matches!((&left, &other), (Val::Free, Val::Free)) {
+                            self.fallback(&[&left, &c, &other], start, *pos)
+                        } else {
+                            // Constrained choice (e.g. `1 if flag else 2`) is NOT unconstrained Free!
+                            Val::Tainted
+                        }
+                    }
                 };
                 continue;
             }
@@ -240,11 +257,22 @@ impl<'m, 'a> Eval<'m, 'a> {
                     Tri::True => yes,
                     Tri::False => no,
                     Tri::Unknown => Val::Tainted,
-                    Tri::Free => self.fallback(&[&left, &yes, &no], start, *pos),
+                    Tri::Free => {
+                        if matches!((&yes, &no), (Val::Free, Val::Free)) {
+                            self.fallback(&[&left, &yes, &no], start, *pos)
+                        } else {
+                            Val::Tainted
+                        }
+                    }
                 };
                 continue;
             }
-            let Some((power, mut op)) = self.power(*pos) else {
+            // Handle 2-token `>>` (and JS `>>>`) right-shift without breaking nested generics `Vec<Option<T>>`!
+            let (power, mut op) = if self.m.text(*pos) == ">" && self.m.text(*pos + 1) == ">" {
+                (7, ">>")
+            } else if let Some(pair) = self.power(*pos) {
+                pair
+            } else {
                 break;
             };
             if power < min.max(1) {
@@ -252,7 +280,12 @@ impl<'m, 'a> Eval<'m, 'a> {
             }
             let at = *pos;
             *pos += 1;
-            if op == "is" && self.m.text(*pos) == "not" {
+            if op == ">>" {
+                *pos += 1;
+                if self.m.lang == Lang::Web && self.m.text(*pos) == ">" {
+                    *pos += 1;
+                }
+            } else if op == "is" && self.m.text(*pos) == "not" {
                 op = "is not";
                 *pos += 1;
             } else if op == "not" {
@@ -415,9 +448,11 @@ impl<'m, 'a> Eval<'m, 'a> {
         }
     }
 
-    fn give_up(&self, start: usize, pos: &mut usize, hi: usize) -> Val {
+    fn give_up(&self, _start: usize, pos: &mut usize, hi: usize) -> Val {
         *pos = hi;
-        self.mix(start, hi)
+        // Unmodeled syntax (`~0`, `size_of::<u32>()`, `match 1 { ... }`, `new Foo()`) is opaque
+        // (`Val::Tainted`), NEVER an unconstrained caller-chosen `Val::Free`!
+        Val::Tainted
     }
 
     fn args(&mut self, open: usize, close: usize) -> Vec<Val> {
@@ -473,7 +508,10 @@ impl<'m, 'a> Eval<'m, 'a> {
                 } else {
                     Num::Int
                 };
-                parse_num(t.text).map_or(Val::Free, |n| Val::Num(n, kind))
+                if kind != Num::Real && !is_exact_f64_int(t.text) {
+                    return Val::Tainted;
+                }
+                parse_num(t.text).map_or(Val::Tainted, |n| Val::Num(n, kind))
             }
             Kind::Str | Kind::Char => Val::Str(unescape(&t)),
             Kind::Template if !t.text.contains('{') => Val::Str(unescape(&t)),
@@ -489,9 +527,13 @@ impl<'m, 'a> Eval<'m, 'a> {
                     if let [(a, b)] = parts[..] {
                         let mut inner = a;
                         let v = self.expr(&mut inner, b, 0);
-                        if inner >= b { v } else { self.mix(a, b) }
+                        if inner >= b {
+                            v
+                        } else {
+                            self.fallback(&[&v], a, b)
+                        }
                     } else {
-                        self.mix(start, close)
+                        Val::Tainted
                     }
                 }
                 "[" | "{" => {
@@ -506,7 +548,7 @@ impl<'m, 'a> Eval<'m, 'a> {
                             Val::Empty
                         }
                     } else {
-                        self.mix(start, close)
+                        Val::Tainted
                     }
                 }
                 _ => self.give_up(start, pos, hi),
@@ -594,7 +636,9 @@ impl<'m, 'a> Eval<'m, 'a> {
         if path {
             return match (name, last) {
                 ("f64" | "f32" | "math" | "np", "NAN" | "nan") => Val::Num(f64::NAN, Num::Real),
-                _ => Val::Free,
+                // Qualified constants (`u32::MAX`, `f64::INFINITY`, `Math.PI`) are fixed values,
+                // never unconstrained `Val::Free`!
+                _ => Val::Tainted,
             };
         }
         if let Some(v) = self.env.get(name) {
@@ -628,15 +672,14 @@ impl<'m, 'a> Eval<'m, 'a> {
                     return if plain {
                         self.nested().range(body.0, body.1)
                     } else {
-                        self.mix(start, *pos)
+                        Val::Tainted
                     };
                 }
                 Tri::False => {}
-                Tri::Unknown => return Val::Tainted,
-                _ => return self.mix(start, *pos),
+                _ => return Val::Tainted,
             }
         }
-        self.mix(start, *pos)
+        Val::Tainted
     }
 
     fn function(&self, head: &str, name: &str, args: &[Val]) -> Option<Val> {
@@ -1229,52 +1272,125 @@ const EXITS: &[&str] = &[
     "goto",
 ];
 
-/// Collect all variables explicitly typed `f32`/`float32` (in function params or body declarations)
-/// so reassignments, split declarations, and `let ... else` destructuring never fall back to `f64`.
+/// Collect all variables typed or inferred as `f32`/`float32` (in function params or body
+/// declarations) without over-tainting return types (`-> f32`) or RHS casts (`denom as f32`).
 fn collect_f32_vars<'a>(m: &Module<'a>, body: Range) -> HashSet<&'a str> {
     let mut out = HashSet::new();
-    // Scan function parameter list immediately preceding `body.0` plus `body` itself.
-    let scan_lo = m
-        .funcs
-        .iter()
-        .find(|f| f.body == body)
-        .map_or(body.0, |f| f.sig);
-    let scan_hi = body.1.min(m.toks.len());
-    for k in scan_lo..scan_hi {
-        if !matches!(m.text(k), "f32" | "float32") {
-            continue;
-        }
-        // Walk backwards to the start of the enclosing declaration/param item and taint its bindings.
-        let mut s = k;
-        let mut depth = 0i32;
-        while s > scan_lo {
-            let prev = m.text(s - 1);
-            match prev {
-                ")" | "]" | "}" | ">" => depth += 1,
-                "(" | "[" | "{" | "<" => {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                }
-                ";" | "," | "=" | "let" | "var" | "const" | "fn" | "func" if depth == 0 => {
-                    break;
-                }
-                _ => {}
-            }
-            s -= 1;
-        }
-        let colon = (s..k).find(|&j| m.text(j) == ":");
-        let bind_hi = colon.unwrap_or(k);
-        for j in s..bind_hi {
+    let push_binding_idents = |lo: usize, hi: usize, out: &mut HashSet<&'a str>| {
+        for j in lo..hi {
             if let Some(name) = m.ident(j)
                 && !is_keyword(name)
+                && !matches!(
+                    name,
+                    "f32" | "float32" | "mut" | "ref" | "let" | "var" | "const"
+                )
                 && name.starts_with(|c: char| c.is_lowercase() || c == '_')
                 && name != "_"
             {
                 out.insert(name);
             }
         }
+    };
+    // 1. Function parameters: check `f.params` directly AND Go shared-type params `func F(x, y float32)`.
+    if let Some(f) = m.funcs.iter().find(|f| f.body == body) {
+        for p in &f.params {
+            if p.ty.contains("f32") || p.ty.contains("float32") {
+                out.insert(p.name);
+            }
+        }
+        if m.lang == Lang::Go
+            && let Some(open_p) = (f.sig..body.0).find(|&k| m.text(k) == "(")
+            && let Some(close_p) = close_of(&m.toks, open_p)
+        {
+            for (a, b) in split_commas(&m.toks, open_p + 1, close_p - 1, false) {
+                if (a..b).any(|k| m.text(k) == "float32") {
+                    push_binding_idents(a, b, &mut out);
+                }
+            }
+            // In Go `func F(x, y float32)`, `split_commas` separates `x` and `y float32`:
+            // propagate `float32` backwards across untyped comma-separated sibling params!
+            let parts = split_commas(&m.toks, open_p + 1, close_p - 1, false);
+            for idx in (0..parts.len()).rev() {
+                let (a, b) = parts[idx];
+                if (a..b).any(|k| m.text(k) == "float32") {
+                    let mut back = idx;
+                    while back > 0 {
+                        back -= 1;
+                        let (pa, pb) = parts[back];
+                        if pb - pa == 1 && m.ident(pa).is_some() {
+                            push_binding_idents(pa, pb, &mut out);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Body declarations: scan statement by statement (`;` / `{` / `}`), separating LHS vs RHS so
+    // `let y = denom as f32;` taints ONLY `y` (never `denom`), and `let Some(mut x): Option<f32> = ...`
+    // or `var x, y float32` taints ONLY LHS bindings!
+    let hi = body.1.min(m.toks.len());
+    let mut i = body.0;
+    while i < hi {
+        let mut end = i;
+        let mut depth = 0i32;
+        while end < hi {
+            match m.text(end) {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth = (depth - 1).max(0),
+                "{" | "}" if depth == 0 => break,
+                ";" if depth == 0 => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        if end > i {
+            let mut eq = i;
+            let mut d = 0i32;
+            while eq < end {
+                match m.text(eq) {
+                    "(" | "[" | "{" => d += 1,
+                    ")" | "]" | "}" => d = (d - 1).max(0),
+                    "=" | ":=" if d == 0 => break,
+                    _ => {}
+                }
+                eq += 1;
+            }
+            let lhs_lo = i;
+            let lhs_hi = eq.min(end);
+            let is_decl = matches!(m.text(lhs_lo), "let" | "var" | "const")
+                || (eq < end && m.text(eq) == ":=");
+            if is_decl {
+                let lhs_has_f32 = (lhs_lo..lhs_hi).any(|k| matches!(m.text(k), "f32" | "float32"));
+                let rhs_has_f32 = eq < end
+                    && (eq + 1..end).any(|k| {
+                        let t = &m.toks[k];
+                        (t.kind == Kind::Num && {
+                            let c = t.text.replace('_', "");
+                            !(c.starts_with("0x") || c.starts_with("0X")) && c.ends_with("f32")
+                        }) || (t.text == "as" && m.text(k + 1) == "f32")
+                            || (t.text == "float32" && m.text(k + 1) == "(")
+                    });
+                if lhs_has_f32 || rhs_has_f32 {
+                    let colon = {
+                        let mut cd = 0i32;
+                        (lhs_lo..lhs_hi).find(|&k| {
+                            match m.text(k) {
+                                "(" | "[" | "{" | "<" => cd += 1,
+                                ")" | "]" | "}" | ">" => cd = (cd - 1).max(0),
+                                ":" if cd == 0 => return true,
+                                _ => {}
+                            }
+                            false
+                        })
+                    };
+                    let bind_hi = colon.unwrap_or(lhs_hi);
+                    push_binding_idents(lhs_lo, bind_hi, &mut out);
+                }
+            }
+        }
+        i = end + 1;
     }
     out
 }
@@ -1468,10 +1584,33 @@ impl<'a> Replay<'_, 'a> {
         result
     }
 
-    /// Detect comparisons with overlapping free variables (e.g. `tag != tag`, `(tag == tag)`,
-    /// `tag == tag + 1`) that may be unsatisfiable under the required truth value `want`.
-    fn has_overlapping_free_cmp(&self, mut r: Range, want: bool) -> bool {
-        // Strip outer balanced parentheses so `assert!((tag != tag))` is unwrapped.
+    fn free_idents_in(&self, sub: Range) -> Vec<&'a str> {
+        (sub.0..sub.1.min(self.m.toks.len()))
+            .filter_map(|i| {
+                let n = self.m.ident(i)?;
+                if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
+                    || self.env.contains_key(n)
+                    || self.m.consts.contains_key(n)
+                    || is_keyword(n)
+                {
+                    return None;
+                }
+                Some(n)
+            })
+            .collect()
+    }
+
+    /// Detect comparisons or correlated compound clauses with overlapping free variables
+    /// (e.g. `tag != tag`, `tag == 0 || tag != 0`, `assert!(tag == 0 && tag != 0)`) that may be
+    /// unsatisfiable under the required truth value `want`. Depth-capped at `MAX_REC` against DoS.
+    fn has_overlapping_free_cmp(&self, r: Range, want: bool) -> bool {
+        self.has_overlapping_free_cmp_rec(r, want, 0)
+    }
+
+    fn has_overlapping_free_cmp_rec(&self, mut r: Range, want: bool, rec: usize) -> bool {
+        if rec >= MAX_REC {
+            return true;
+        }
         while r.1 >= r.0 + 2 && self.m.text(r.0) == "(" && close_of(&self.m.toks, r.0) == Some(r.1)
         {
             r = (r.0 + 1, r.1 - 1);
@@ -1479,20 +1618,50 @@ impl<'a> Replay<'_, 'a> {
         if r.0 >= r.1 {
             return false;
         }
-        if matches!(self.m.text(r.0), "!" | "not") {
-            return self.has_overlapping_free_cmp((r.0 + 1, r.1), !want);
-        }
+        // Scan low-precedence logical operators BEFORE stripping leading `!`/`not` so
+        // `!flag() || tag == tag` parses as `(!flag()) || (tag == tag)`, NOT `!(flag() || tag == tag)`!
         let mut depth = 0i32;
         for k in r.0..r.1 {
             match self.m.text(k) {
                 "(" | "[" | "{" => depth += 1,
                 ")" | "]" | "}" => depth -= 1,
-                "&&" | "and" | "||" | "or" if depth == 0 => {
-                    return self.has_overlapping_free_cmp((r.0, k), want)
-                        || self.has_overlapping_free_cmp((k + 1, r.1), want);
+                "||" | "or" if depth == 0 => {
+                    let (lhs, rhs) = ((r.0, k), (k + 1, r.1));
+                    if !want {
+                        let fa = self.free_idents_in(lhs);
+                        let fb = self.free_idents_in(rhs);
+                        if fa.iter().any(|n| fb.contains(n)) {
+                            return true;
+                        }
+                    }
+                    return self.has_overlapping_free_cmp_rec(lhs, want, rec + 1)
+                        || self.has_overlapping_free_cmp_rec(rhs, want, rec + 1);
                 }
                 _ => {}
             }
+        }
+        depth = 0;
+        for k in r.0..r.1 {
+            match self.m.text(k) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                "&&" | "and" if depth == 0 => {
+                    let (lhs, rhs) = ((r.0, k), (k + 1, r.1));
+                    if want {
+                        let fa = self.free_idents_in(lhs);
+                        let fb = self.free_idents_in(rhs);
+                        if fa.iter().any(|n| fb.contains(n)) {
+                            return true;
+                        }
+                    }
+                    return self.has_overlapping_free_cmp_rec(lhs, want, rec + 1)
+                        || self.has_overlapping_free_cmp_rec(rhs, want, rec + 1);
+                }
+                _ => {}
+            }
+        }
+        if matches!(self.m.text(r.0), "!" | "not") {
+            return self.has_overlapping_free_cmp_rec((r.0 + 1, r.1), !want, rec + 1);
         }
         depth = 0;
         let cmp_pos = (r.0..r.1).find(|&k| {
@@ -1519,22 +1688,8 @@ impl<'a> Replay<'_, 'a> {
         if identical && is_eq && want {
             return false;
         }
-        let free_in = |sub: Range| -> Vec<&'a str> {
-            (sub.0..sub.1.min(self.m.toks.len()))
-                .filter_map(|i| {
-                    let n = self.m.ident(i)?;
-                    if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
-                        || self.env.contains_key(n)
-                        || is_keyword(n)
-                    {
-                        return None;
-                    }
-                    Some(n)
-                })
-                .collect()
-        };
-        let fa = free_in(a);
-        let fb = free_in(b);
+        let fa = self.free_idents_in(a);
+        let fb = self.free_idents_in(b);
         fa.iter().any(|n| fb.contains(n))
     }
 
@@ -1731,10 +1886,16 @@ impl<'a> Replay<'_, 'a> {
         let mut i = r.0;
         while i < r.1 {
             let txt = self.m.text(i);
-            // Skip nested function/class definitions (their `return` does not exit the outer function),
-            // ignoring Rust `fn(...)` function-pointer types (which have no ident after `fn`).
-            let is_nested_fn = (txt == "fn" && self.m.ident(i + 1).is_some())
-                || matches!(txt, "def" | "class" | "function");
+            let prev_dot = matches!(self.m.text(i.wrapping_sub(1)), "." | "?.");
+            // Strictly language-gated nested function/class skips so normal identifiers like
+            // `class` in Rust or `mod` in Go never swallow outer `if`/`return` blocks!
+            let is_nested_fn = !prev_dot
+                && match self.m.lang {
+                    Lang::Rust => txt == "fn" && self.m.ident(i + 1).is_some(),
+                    Lang::Python => matches!(txt, "def" | "class"),
+                    Lang::Web => matches!(txt, "function" | "class"),
+                    Lang::Go => txt == "func",
+                };
             if is_nested_fn
                 && let Some(open) = block_open(self.m, i + 1)
                 && open < r.1
@@ -1777,7 +1938,7 @@ impl<'a> Replay<'_, 'a> {
     fn writes(&self, i: usize) -> bool {
         match self.m.text(i + 1) {
             "=" | ":=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>="
-            | "&&=" | "||=" | "??=" | "**=" | "++" | "--" => true,
+            | ">>>=" | "&&=" | "||=" | "??=" | "**=" | "//=" | "&^=" | "++" | "--" => true,
             "." => matches!(
                 self.m.text(i + 2),
                 "push"
@@ -1797,16 +1958,20 @@ impl<'a> Replay<'_, 'a> {
             ),
             "[" => close_of(&self.m.toks, i + 1).is_some_and(|c| self.m.text(c) == "="),
             _ => {
-                // Multi-target / destructuring assignment LHS: `d, _ = 1, 0`, `(d, _) = ...`, `[k] = ...`
+                // Multi-target / destructuring assignment LHS: `d, _ = 1, 0`, `(d, (x, y)) = ...`,
+                // `d, s[0] = 1, 2`, `d, obj.x = 1, 2`
                 let mut k = i + 1;
-                let lim = (i + 16).min(self.m.toks.len());
+                let lim = (i + 24).min(self.m.toks.len());
                 while k < lim {
                     let t = self.m.text(k);
                     if matches!(t, "=" | ":=") {
                         return true;
                     }
-                    if matches!(t, "," | ")" | "]" | "}" | "_" | "*" | "&" | ":")
-                        || self.m.ident(k).is_some()
+                    if matches!(
+                        t,
+                        "," | "(" | ")" | "[" | "]" | "{" | "}" | "." | "_" | "*" | "&" | ":"
+                    ) || self.m.ident(k).is_some()
+                        || self.m.toks[k].kind == Kind::Num
                     {
                         k += 1;
                     } else {
@@ -1869,7 +2034,30 @@ impl<'a> Replay<'_, 'a> {
                         continue;
                     }
                 }
-                "fn" | "def" | "class" | "impl" | "struct" | "enum" | "mod" => {
+                "fn" | "impl" | "struct" | "enum" | "mod" if self.m.lang == Lang::Rust => {
+                    if (head != "fn" || self.m.ident(i + 1).is_some())
+                        && let Some(open) = block_open(self.m, i + 1)
+                        && let Some(close) = close_of(&self.m.toks, open)
+                    {
+                        if self.has((i, close)) {
+                            return self.walk_scoped(open + 1, close - 1);
+                        }
+                        i = close;
+                        continue;
+                    }
+                }
+                "def" | "class" if self.m.lang == Lang::Python => {
+                    if let Some(open) = block_open(self.m, i + 1)
+                        && let Some(close) = close_of(&self.m.toks, open)
+                    {
+                        if self.has((i, close)) {
+                            return self.walk_scoped(open + 1, close - 1);
+                        }
+                        i = close;
+                        continue;
+                    }
+                }
+                "function" | "class" if self.m.lang == Lang::Web => {
                     if let Some(open) = block_open(self.m, i + 1)
                         && let Some(close) = close_of(&self.m.toks, open)
                     {
@@ -2169,6 +2357,29 @@ impl<'a> Replay<'_, 'a> {
         }
     }
 
+    fn has_direct_fallthrough(&self, r: Range) -> bool {
+        if self.m.lang != Lang::Go {
+            return false;
+        }
+        let mut i = r.0;
+        while i < r.1 {
+            let txt = self.m.text(i);
+            if txt == "switch"
+                && let Some(ob) = block_open(self.m, i + 1)
+                && ob < r.1
+                && let Some(cl) = close_of(&self.m.toks, ob)
+            {
+                i = cl;
+                continue;
+            }
+            if txt == "fallthrough" {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn switch(&mut self, at: usize) -> Option<(Step, usize)> {
         if self.depth >= MAX_REC {
             self.tainted = true;
@@ -2177,10 +2388,45 @@ impl<'a> Replay<'_, 'a> {
         let rust = self.m.text(at) == "match";
         let open = block_open(self.m, at + 1)?;
         let close = close_of(&self.m.toks, open)?;
-        let subject = (at + 1, open);
-        if self.has(subject) {
-            return Some((self.enter(subject.0, subject.1), close));
+        let mut subject = (at + 1, open);
+        let mut go_switch_scoped = false;
+        if self.m.lang == Lang::Go {
+            let semi = statement_end(self.m, subject.0, subject.1);
+            if semi < subject.1 {
+                if self.has((subject.0, semi)) {
+                    return Some((self.enter(subject.0, semi), close));
+                }
+                self.push_scope();
+                go_switch_scoped = true;
+                if let Some(step) = self.effect((subject.0, semi)) {
+                    self.pop_scope();
+                    return Some((step, close));
+                }
+                subject = (semi + 1, subject.1);
+            }
         }
+        if self.has(subject) {
+            let step = self.enter(subject.0, subject.1);
+            if go_switch_scoped && step != Step::Arrived {
+                self.pop_scope();
+            }
+            return Some((step, close));
+        }
+        let out = self.switch_body(at, rust, open, close, subject);
+        if go_switch_scoped && !matches!(out, Some((Step::Arrived, _))) {
+            self.pop_scope();
+        }
+        out
+    }
+
+    fn switch_body(
+        &mut self,
+        at: usize,
+        rust: bool,
+        open: usize,
+        close: usize,
+        subject: Range,
+    ) -> Option<(Step, usize)> {
         let arms = if rust {
             match_arms(self.m, open + 1, close - 1)
         } else {
@@ -2196,10 +2442,19 @@ impl<'a> Replay<'_, 'a> {
         let mut any_arm_free = false;
         let mut any_unknown_arm = false;
         let mut free_guard_ranges: Vec<Range> = Vec::new();
+        let mut seen_true_arm = false;
+        let mut seen_false_arm = false;
         for (arm_idx, arm) in arms.iter().enumerate() {
             if self.has(arm.head) || arm.guard.is_some_and(|g| self.has(g)) {
                 self.tainted = true;
                 return Some((Step::Arrived, close));
+            }
+            if arm.head.1 - arm.head.0 == 1 {
+                match self.m.text(arm.head.0) {
+                    "true" => seen_true_arm = true,
+                    "false" => seen_false_arm = true,
+                    _ => {}
+                }
             }
             let saved = self.env.clone();
             self.push_scope();
@@ -2219,10 +2474,14 @@ impl<'a> Replay<'_, 'a> {
             if hit == Tri::Free {
                 any_arm_free = true;
                 if subject.0 < subject.1 {
+                    // Self-matching `switch tag { case tag: return 0 }` is always true!
+                    let fs = self.free_idents_in(subject);
+                    let fh = self.free_idents_in(arm.head);
+                    if fs.iter().any(|n| fh.contains(n)) {
+                        self.tainted = true;
+                    }
                     free_guard_ranges.push(subject);
                 } else {
-                    // Tagless Go `switch { case cond1: ... case cond2: ... }`: each case is an
-                    // independent predicate (like if/else-if), so record per-arm without deduping!
                     if self.has_overlapping_free_cmp(arm.head, true)
                         || self.has_overlapping_free_cmp(arm.head, false)
                     {
@@ -2230,8 +2489,6 @@ impl<'a> Replay<'_, 'a> {
                     }
                     self.record_free_guard(arm.head);
                 }
-                // Rust `match` guards (`_ if tag == 0`, `_ if tag != 0`) are independent predicates:
-                // record each arm's guard individually (NEVER dedup across arms!).
                 if let Some(g) = arm.guard {
                     if self.has_overlapping_free_cmp(g, true)
                         || self.has_overlapping_free_cmp(g, false)
@@ -2241,8 +2498,7 @@ impl<'a> Replay<'_, 'a> {
                     self.record_free_guard(g);
                 }
             }
-            let go_fall = self.m.lang == Lang::Go
-                && (arm.body.0..arm.body.1).any(|k| self.m.text(k) == "fallthrough");
+            let go_fall = self.has_direct_fallthrough(arm.body);
             if inside {
                 if self.has(arm.body) {
                     if !falling && hit == Tri::False {
@@ -2252,6 +2508,9 @@ impl<'a> Replay<'_, 'a> {
                             return Some((self.walk_scoped(arm.body.0, arm.body.1), close));
                         }
                         return Some((Step::Blocked(self.line(arm.head.0)), close));
+                    }
+                    if maybe_fall {
+                        self.existential = true;
                     }
                     if !free_guard_ranges.is_empty() {
                         self.record_free_guard_many(&free_guard_ranges);
@@ -2294,8 +2553,6 @@ impl<'a> Replay<'_, 'a> {
                     falling = true;
                     continue;
                 }
-                // A JS/Go `break` only leaves the switch; if both `break` and `return`/`assert`
-                // exist in the same arm, be conservative (taint rather than misclassifying).
                 let has_break = (arm.body.0..arm.body.1).any(|k| self.m.text(k) == "break");
                 let has_ret = self.returns(arm.body);
                 let left = !rust && matches!(step, Step::Blocked(_)) && has_break && !has_ret;
@@ -2357,9 +2614,7 @@ impl<'a> Replay<'_, 'a> {
                     if arm_left {
                         true
                     } else if cur_step == Step::Passed {
-                        // Simulate JS/TS implicit fallthrough or Go explicit `fallthrough`.
                         let mut escaped = true;
-                        let mut prev_go_fall = go_fall;
                         for next_arm in &arms[arm_idx + 1..] {
                             cur_step = self.walk(next_arm.body.0, next_arm.body.1);
                             arm_has_break = (next_arm.body.0..next_arm.body.1)
@@ -2379,16 +2634,13 @@ impl<'a> Replay<'_, 'a> {
                                 escaped = false;
                                 break;
                             }
-                            if self.m.lang == Lang::Go {
-                                prev_go_fall = (next_arm.body.0..next_arm.body.1)
-                                    .any(|k| self.m.text(k) == "fallthrough");
-                                if !prev_go_fall {
-                                    escaped = true;
-                                    break;
-                                }
+                            if self.m.lang == Lang::Go
+                                && !self.has_direct_fallthrough(next_arm.body)
+                            {
+                                escaped = true;
+                                break;
                             }
                         }
-                        let _ = prev_go_fall;
                         escaped
                     } else {
                         false
@@ -2426,9 +2678,10 @@ impl<'a> Replay<'_, 'a> {
         if !free_guard_ranges.is_empty() {
             self.record_free_guard_many(&free_guard_ranges);
         }
-        // Rust `match` is always exhaustive even without a `_` wildcard (e.g. Option/Result/enum):
-        // if no arm passed cleanly, either taint (if any arm passed/blocked tainted or unknown) or block!
-        if rust && (any_arm_free || any_unknown_arm) && !free_passed_clean {
+        // Exhaustive `match` (Rust) or exhaustive boolean `switch` (`case true` + `case false`):
+        // if no arm passed cleanly, either taint or block!
+        let exhaustive = rust || (seen_true_arm && seen_false_arm);
+        if exhaustive && (any_arm_free || any_unknown_arm) && !free_passed_clean {
             if free_passed_tainted || any_free_tainted || any_unknown_arm {
                 self.tainted = true;
                 return Some((Step::Passed, close));
@@ -2694,10 +2947,13 @@ impl<'a> Replay<'_, 'a> {
                     | "^="
                     | "<<="
                     | ">>="
+                    | ">>>="
                     | "&&="
                     | "||="
                     | "??="
                     | "**="
+                    | "//="
+                    | "&^="
             )
         {
             eq = match self.m.text(eq) {
@@ -2772,7 +3028,7 @@ impl<'a> Replay<'_, 'a> {
                         hi,
                     )
                 }
-                "|=" | "&=" | "^=" | "<<=" | ">>=" | "**=" => Val::Tainted,
+                "|=" | "&=" | "^=" | "<<=" | ">>=" | ">>>=" | "**=" | "//=" | "&^=" => Val::Tainted,
                 op => {
                     let old = self.env.get(name).cloned().unwrap_or(Val::Free);
                     Eval::new(self.m, &self.env).binary(
@@ -2796,11 +3052,9 @@ impl<'a> Replay<'_, 'a> {
             self.taint_writes((lo, hi));
             return None;
         }
-        let bound = if value == Val::Free {
-            Val::Free
-        } else {
-            Val::Tainted
-        };
+        // Destructuring / multi-target assignments (`let (x, y) = (1, 2)`, `x, y := 1, 2`) ALWAYS
+        // taint their LHS bindings conservatively rather than exposing fixed constants as `Val::Free`!
+        let bound = Val::Tainted;
         for i in target.0..target.1 {
             if let Some(name) = self.m.ident(i) {
                 if block_decl {

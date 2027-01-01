@@ -122,6 +122,7 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
             "<" if allow_angles
                 && depth == 0
                 && (in_type
+                    || angle_depth > 0
                     || (in_default && {
                         // Treat `<` inside a default value as a generic type-argument opener when
                         // a balanced `>` closes it with no top-level operators/assignments inside,
@@ -967,10 +968,62 @@ pub fn parse_num(text: &str) -> Option<f64> {
     body.parse::<f64>().ok()
 }
 
+/// True when an integer literal text represents an exact IEEE-754 f64 integer (`< 2^53`).
+pub fn is_exact_f64_int(raw: &str) -> bool {
+    let clean = raw.replace('_', "");
+    let base_prefix = clean.starts_with("0x")
+        || clean.starts_with("0X")
+        || clean.starts_with("0b")
+        || clean.starts_with("0B")
+        || clean.starts_with("0o")
+        || clean.starts_with("0O");
+    let mut body = clean.as_str();
+    if base_prefix {
+        for suffix in [
+            "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+            "n",
+        ] {
+            if let Some(rest) = body.strip_suffix(suffix)
+                && !rest.is_empty()
+            {
+                body = rest;
+                break;
+            }
+        }
+        let (radix, digits) = match &body[..2] {
+            "0x" | "0X" => (16, &body[2..]),
+            "0b" | "0B" => (2, &body[2..]),
+            _ => (8, &body[2..]),
+        };
+        return u128::from_str_radix(digits, radix).is_ok_and(|n| n < (1u128 << 53));
+    }
+    if body.contains('.') || body.contains('e') || body.contains('E') {
+        return true;
+    }
+    for suffix in [
+        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+        "f64", "f32", "n",
+    ] {
+        if let Some(rest) = body.strip_suffix(suffix)
+            && !rest.is_empty()
+        {
+            body = rest;
+            break;
+        }
+    }
+    body.parse::<u128>().is_ok_and(|n| n < (1u128 << 53))
+}
+
 fn module_consts<'a>(toks: &[Tok<'a>], funcs: &[Func<'a>]) -> HashMap<&'a str, ConstVal> {
     let mut out = HashMap::new();
+    let mut brace_depth = 0i32;
     for (i, t) in toks.iter().enumerate() {
-        if i < 2 || !(t.is("=") || t.is(":=")) {
+        match t.text {
+            "{" => brace_depth += 1,
+            "}" => brace_depth = (brace_depth - 1).max(0),
+            _ => {}
+        }
+        if i < 1 || !(t.is("=") || t.is(":=")) || brace_depth != 0 {
             continue;
         }
         if funcs.iter().any(|f| f.contains(i)) {
@@ -982,6 +1035,7 @@ fn module_consts<'a>(toks: &[Tok<'a>], funcs: &[Func<'a>]) -> HashMap<&'a str, C
         let mut saw_mutable_kw = false;
         let mut is_f32_ty = false;
         let mut is_f64_ty = false;
+        let mut valid_lhs = true;
         for left in toks[..i].iter().rev() {
             if left.line != t.line {
                 break;
@@ -1000,10 +1054,13 @@ fn module_consts<'a>(toks: &[Tok<'a>], funcs: &[Func<'a>]) -> HashMap<&'a str, C
                 "f64" | "float64" => is_f64_ty = true,
                 _ if left.is_ident() => name = Some(left.text),
                 _ if left.is(":") => {}
-                _ => break,
+                _ => {
+                    valid_lhs = false;
+                    break;
+                }
             }
         }
-        let Some(name) = name else {
+        let Some(name) = name.filter(|_| valid_lhs) else {
             continue;
         };
         let Some(rhs) = toks.get(i + 1) else {
@@ -1014,24 +1071,35 @@ fn module_consts<'a>(toks: &[Tok<'a>], funcs: &[Func<'a>]) -> HashMap<&'a str, C
                 .get(i + 2)
                 .is_none_or(|n| n.is(";") || n.is(")") || n.line > rhs.line);
         if saw_const && !saw_mutable_kw && single_num && t.is("=") {
-            let is_f32_lit = rhs.text.ends_with("f32");
-            let is_float_lit = rhs.text.contains('.')
-                || rhs.text.contains('e')
-                || rhs.text.contains('E')
-                || rhs.text.ends_with("f64");
+            let clean = rhs.text.replace('_', "");
+            let base_prefix = clean.starts_with("0x")
+                || clean.starts_with("0X")
+                || clean.starts_with("0b")
+                || clean.starts_with("0B")
+                || clean.starts_with("0o")
+                || clean.starts_with("0O");
+            let is_f32_lit = !base_prefix && clean.ends_with("f32");
+            let is_float_lit = !base_prefix
+                && (clean.contains('.')
+                    || clean.contains('e')
+                    || clean.contains('E')
+                    || clean.ends_with("f64"));
             if is_f32_ty || is_f32_lit {
                 out.insert(name, ConstVal::Opaque);
             } else if let Some(value) = parse_num(rhs.text) {
                 if is_f64_ty || is_float_lit {
                     out.insert(name, ConstVal::Real(value));
-                } else {
+                } else if is_exact_f64_int(rhs.text) {
                     out.insert(name, ConstVal::Int(value));
+                } else {
+                    // Integer constant >= 2^53 cannot be represented exactly in f64!
+                    out.insert(name, ConstVal::Opaque);
                 }
             } else {
                 out.insert(name, ConstVal::Opaque);
             }
-        } else if saw_const || saw_mutable_kw || single_num {
-            // Mutable module globals (`var enabled = 0`, `static ...`, Python top-level globals)
+        } else {
+            // Top-level mutable globals (`var enabled = 0`, `FLAG = 1`, `FLAG = True`, `static`)
             // and non-literal `const` declarations are opaque (tainted), NEVER `Val::Free`!
             out.insert(name, ConstVal::Opaque);
         }

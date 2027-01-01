@@ -2168,3 +2168,380 @@ fn neon_pass6_all_18_regressions() {
         "Pass6 P2-18 obj.k++ in inner for"
     );
 }
+
+#[test]
+fn neon_pass7_all_21_regressions() {
+    let rust = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "rust",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let go = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "go",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let ts = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "typescript",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let py = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "python",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+
+    // P0-1: Program::caller respects arrival.existential (no interprocedural false DISCHARGED)
+    assert_eq!(
+        proof::analyze_files(&[rust("p7_p0_1.rs", "fn helper(x: u32, denom: u32) -> u32 { x / denom }\npub fn entry(x: u32, d: u32, tag: i32) -> u32 { let mut denom = 1u32; if tag == 0 { denom = d; } helper(x, denom) }")]).discharged_count,
+        0,
+        "Pass7 P0-1 interprocedural existential no false DISCHARGED"
+    );
+
+    // P0-2: prototype KeyOrigin::Element respects arrival_loop.existential
+    assert_eq!(
+        proof::analyze_files(&[ts("p7_p0_2.ts", "export function bug(items: string[], tag: number) { let safe = true; if (tag === 0) { safe = false; } const m: Record<string, number> = {}; for (const k of items) { if (safe) return m; m[k] = (m[k] || 0) + 1; } return m; }")]).discharged_count,
+        0,
+        "Pass7 P0-2 prototype loop existential no false DISCHARGED"
+    );
+
+    // P0-3: witness_env does not pin unrelated Ty::Uint params to 1
+    for (name, src) in [
+        (
+            "slice_bug",
+            "pub fn slice_bug(s: &str, n: usize) -> &str { if n == 1 { return \"\"; } &s[..1] }",
+        ),
+        (
+            "div_bug",
+            "pub fn div_bug(s: &str, n: usize) -> usize { if n == 1 { return 0; } 100 / s.len() }",
+        ),
+        (
+            "sub_bug",
+            "pub fn sub_bug(s: &str, n: usize) -> usize { if n == 1 { return 0; } s.len() - 1 }",
+        ),
+    ] {
+        let r = proof::analyze_files(&[rust("p7_p0_3.rs", src)]);
+        assert_eq!(
+            r.discharged_count, 0,
+            "Pass7 P0-3 {name} no false DISCHARGED"
+        );
+        assert_eq!(r.proven_count, 1, "Pass7 P0-3 {name} proved");
+    }
+
+    // P0-4: >>= and >> lexed/modeled cleanly without breaking nested generics
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p7_p0_4a.rs",
+            "pub fn bug(a: u32, mut d: u32) -> u32 { d = 1; d >>= 1; a / d }"
+        )])
+        .discharged_count,
+        0,
+        "Pass7 P0-4a d >>= 1 no false DISCHARGED"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p7_p0_4b.rs", "pub fn safe(a: u32, d: u32) -> u32 { let mut x = 2u32; x >>= 1; if x == 1 { return 0; } a / d }")]).proven_count,
+        0,
+        "Pass7 P0-4b x >>= 1 no false PROVEN"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p7_p0_4c.rs",
+            "pub fn safe(a: u32, d: u32) -> u32 { if (8 >> 1) == 4 { return 0; } a / d }"
+        )])
+        .proven_count,
+        0,
+        "Pass7 P0-4c (8 >> 1) == 4 no false PROVEN"
+    );
+
+    // P0-5: Eval monotonicity on paths, give_up, match-expr, if-expr, constrained ternaries
+    for (name, f) in [
+        (
+            "s1",
+            rust(
+                "p7_p0_5a.rs",
+                "pub fn s1(a: u32, d: u32) -> u32 { if (0.1f32..1.0).contains(&0.5) { return 0; } a / d }",
+            ),
+        ),
+        (
+            "s2",
+            rust(
+                "p7_p0_5b.rs",
+                "pub fn s2(a: u32, d: u32) -> u32 { if u32::MAX > 0 { return 0; } a / d }",
+            ),
+        ),
+        (
+            "s3",
+            rust(
+                "p7_p0_5c.rs",
+                "pub fn s3(a: u32, d: u32) -> u32 { if std::mem::size_of::<u32>() == 4 { return 0; } a / d }",
+            ),
+        ),
+        (
+            "s4",
+            rust(
+                "p7_p0_5d.rs",
+                "pub fn s4(a: u32, d: u32) -> u32 { let k = match 1 { 1 => 1, _ => 0 }; if k == 1 { return 0; } a / d }",
+            ),
+        ),
+        (
+            "s5",
+            rust(
+                "p7_p0_5e.rs",
+                "pub fn s5(a: u32, d: u32, tag: i32) -> u32 { let k = if tag == 0 { 0.1f32 } else { 0.2f32 }; if k == 0.1 { return 0; } a / d }",
+            ),
+        ),
+        (
+            "s6",
+            ts(
+                "p7_p0_5f.ts",
+                "export function s6(k: string, flag: number) { const m: Record<string, number> = {}; const v = flag ? 1 : 2; if (v > 0) return 0; return m[k]; }",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[f]).proven_count,
+            0,
+            "Pass7 P0-5 {name}"
+        );
+    }
+
+    // P0-6 & P2-2: type-inferred f32, Option<f32>, Go multi-var float32, no over-tainting on -> f32 / as f32
+    for (name, f) in [
+        (
+            "inferred_f32",
+            rust(
+                "p7_p0_6a.rs",
+                "pub fn bug(a: u32, d: u32) -> u32 { let mut x = 0.0f32; x = 16_777_216.0; if (x + 1.0) != x { return 0; } a / d }",
+            ),
+        ),
+        (
+            "option_f32",
+            rust(
+                "p7_p0_6b.rs",
+                "pub fn bug(a: u32, d: u32) -> u32 { let Some(mut x): Option<f32> = Some(0.0) else { return 0; }; x = 16_777_216.0; if (x + 1.0) != x { return 0; } a / d }",
+            ),
+        ),
+        (
+            "go_multi_f32",
+            go(
+                "p7_p0_6c.go",
+                "package p\nfunc Bug(x, y float32, a, d int) int { x = 16777216.0; if (x + 1.0) != x { return 0 }; _ = y; return a / d }\n",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[f]).discharged_count,
+            0,
+            "Pass7 P0-6 {name}"
+        );
+    }
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p7_p2_2.rs",
+            "pub fn f(d: u32) -> f32 { let d = 0u32; (1u32 / d) as f32 }"
+        )])
+        .proven_count,
+        1,
+        "Pass7 P2-2 -> f32 / as f32 must not over-taint d"
+    );
+
+    // P0-7 & P0-8 & P0-9: switch fallthrough, nested switch fallthrough, bool switch, case tag, Go switch init
+    assert_eq!(
+        proof::analyze_files(&[go("p7_p0_7a.go", "package p\nfunc Bug(x, d, tag int) int { denom := 1; switch tag { case 0: denom = d; fallthrough\ncase 1: return x / denom }; return 0 }\n")]).discharged_count,
+        0,
+        "Pass7 P0-7a Go fallthrough inside"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts("p7_p0_7b.ts", "export function bug(k: string, tag: number) { const m: Record<string, number> = {}; let key = \"safe\"; switch (tag) { case 0: key = k; case 1: return m[key]; } }")]).discharged_count,
+        0,
+        "Pass7 P0-7b TS fallthrough inside"
+    );
+    assert_eq!(
+        proof::analyze_files(&[go("p7_p0_8a.go", "package p\nfunc Bug(x, d int) int { switch d { case 0: switch 1 { case 1: fallthrough\ncase 2: _ = 0 }\ncase 1: return 0 }; return x / d }\n")]).discharged_count,
+        0,
+        "Pass7 P0-8a nested switch fallthrough no false DISCHARGED"
+    );
+    assert_eq!(
+        proof::analyze_files(&[go("p7_p0_8b.go", "package p\nfunc Safe(x, d int) int { switch d { case 0: switch 1 { case 1: fallthrough\ncase 2: _ = 0 }\ncase 1: return x / d }; return 0 }\n")]).proven_count,
+        0,
+        "Pass7 P0-8b nested switch fallthrough no false PROVEN"
+    );
+    for (name, src) in [
+        (
+            "bool_switch",
+            "package p\nfunc Safe(x, d int) int { ok := isReady(); switch ok { case true: return 0; case false: return 0 }; return x / d }\n",
+        ),
+        (
+            "case_self",
+            "package p\nfunc Safe(x, d, tag int) int { switch tag { case tag: return 0 }; return x / d }\n",
+        ),
+        (
+            "init_bind",
+            "package p\nfunc Safe(x, d int) int { switch y := 0; y { case 0: return 0 }; return x / d }\n",
+        ),
+        (
+            "init_assign",
+            "package p\nfunc Safe(x, d int) int { switch d = 1; { default: }; return x / d }\n",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[go("p7_p0_9.go", src)]).proven_count,
+            0,
+            "Pass7 P0-9 {name}"
+        );
+    }
+
+    // P0-10 & P2-1: operator precedence `!flag() || tag == tag`, correlated `tag == 0 || tag != 0` & `&&`
+    for (name, src) in [
+        (
+            "not_or_eq",
+            "pub fn s1(x: u32, d: u32, tag: i32) -> u32 { if !flag() || tag == tag { return 0; } x / d }",
+        ),
+        (
+            "or_taut",
+            "pub fn s2(x: u32, d: u32, tag: i32) -> u32 { if tag == 0 || tag != 0 { return 0; } x / d }",
+        ),
+        (
+            "and_contra",
+            "pub fn s3(x: u32, d: u32, tag: i32) -> u32 { assert!(tag == 0 && tag != 0); x / d }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[rust("p7_p0_10.rs", src)]).proven_count,
+            0,
+            "Pass7 P0-10 {name}"
+        );
+    }
+
+    // P0-11: cross-language keyword gating (`class` in Rust, `mod` in Go)
+    assert_eq!(
+        proof::analyze_files(&[rust("p7_p0_11a.rs", "pub fn safe(a: u32, d: u32, class: u32) -> u32 { if is_zero(d) { if class == 0 { return 0; } } a / d }")]).proven_count,
+        0,
+        "Pass7 P0-11a Rust class ident"
+    );
+    assert_eq!(
+        proof::analyze_files(&[go("p7_p0_11b.go", "package p\nfunc Safe(a, d int) int { mod := 1; if d == 0 { return 0 }; _ = mod; return a / d }\n")]).proven_count,
+        0,
+        "Pass7 P0-11b Go mod ident"
+    );
+
+    // P0-12: destructuring constants & sibling targets `(d, (x, y))`, `d, s[0]`
+    for (name, f) in [
+        (
+            "rs_tuple",
+            rust(
+                "p7_p0_12a.rs",
+                "pub fn safe(a: u32, d: u32) -> u32 { let (x, _y) = (1, 2); if x == 1 { return 0; } a / d }",
+            ),
+        ),
+        (
+            "rs_nested",
+            rust(
+                "p7_p0_12b.rs",
+                "pub fn safe(a: u32, mut d: u32) -> u32 { if is_zero(d) { (d, (x, y)) = (1, (2, 3)); } a / d }",
+            ),
+        ),
+        (
+            "go_multi",
+            go(
+                "p7_p0_12c.go",
+                "package p\nfunc Safe(a, d int) int { x, y := 1, 2; if x == 1 { return 0 }; _ = y; return a / d }\n",
+            ),
+        ),
+        (
+            "go_idx",
+            go(
+                "p7_p0_12d.go",
+                "package p\nfunc Safe(a, d int, s []int) int { if isZero(d) { d, s[0] = 1, 2 }; return a / d }\n",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[f]).proven_count,
+            0,
+            "Pass7 P0-12 {name}"
+        );
+    }
+
+    // P0-13: nested generics inside TS default parameter call
+    assert_eq!(
+        proof::analyze_files(&[ts("p7_p0_13a.ts", "function helper(a = makePair<Map<string, number>, string>(), safeKey: string, badKey: string) { const m: Record<string, number> = {}; return m[safeKey]; }\nexport function clean(userInput: string) { return helper(undefined, \"ok\", userInput); }")]).proven_count,
+        0,
+        "Pass7 P0-13a nested generic default no false PROVEN"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts("p7_p0_13b.ts", "function helper2(a = makePair<Map<string, number>, string>(), badKey: string, safeKey: string) { const m: Record<string, number> = {}; return m[badKey]; }\nexport function entry(userInput: string) { return helper2(undefined, userInput, \"ok\"); }")]).discharged_count,
+        0,
+        "Pass7 P0-13b nested generic default no false DISCHARGED"
+    );
+
+    // P0-14: hex `0x0e` integer const, 64-bit > 2^53 rounding, line-0 Python global `FLAG = 1`
+    assert_eq!(
+        proof::analyze_files(&[rust("p7_p0_14a.rs", "const A: u32 = 0x0e;\nconst B: u32 = 0x04;\npub fn safe(x: u32, d: u32) -> u32 { if A / B == 3 { return 0; } x / d }")]).proven_count,
+        0,
+        "Pass7 P0-14a hex 0x0e safe"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p7_p0_14b.rs", "const A: u32 = 0x0e;\nconst B: u32 = 0x04;\npub fn bug(x: u32, d: u32) -> u32 { if A / B != 3 { return 0; } x / d }")]).discharged_count,
+        0,
+        "Pass7 P0-14b hex 0x0e bug no false DISCHARGED"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p7_p0_14c.rs", "const P: u64 = 9_007_199_254_740_992;\nconst Q: u64 = 9_007_199_254_740_993;\npub fn safe(x: u32, d: u32) -> u32 { if P != Q { return 0; } x / d }")]).proven_count,
+        0,
+        "Pass7 P0-14c >2^53 int const safe"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py("p7_p0_14d.py", "FLAG = 1\ndef safe(xs):\n    if FLAG == 1:\n        return 0\n    return sum(xs) / len(xs)\n")]).proven_count,
+        0,
+        "Pass7 P0-14d line-0 Python global FLAG = 1"
+    );
+
+    // P1-1..P1-4: NotNan filter, a!=a closure, slice Val::Nil on bounds[1], nested [p]/tuple, prototype &&=/[k]/typeof
+    assert_eq!(
+        proof::analyze_files(&[rust("p7_p1_1a.rs", "pub fn bug(xs: &[f64]) -> Vec<f64> { let mut ys: Vec<f64> = xs.iter().copied().filter(|&x| NotNan::new(x).is_err()).collect(); ys.sort_by(|a, b| a.partial_cmp(b).unwrap()); ys }")]).discharged_count,
+        0,
+        "Pass7 P1-1a NotNan::is_err filter no false DISCHARGED"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p7_p1_1b.rs", "pub fn safe(xs: &mut [f64]) { xs.sort_by(|a, b| { if a != a || b != b { return std::cmp::Ordering::Equal; } a.partial_cmp(b).unwrap() }); }")]).proven_count,
+        0,
+        "Pass7 P1-1b closure a != a guard"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p7_p1_2.rs", "pub fn safe(s: &str) -> Option<&str> { if s.contains(\"z\") { return None; } Some(&s[1..s.find(\"z\")?]) }")]).proven_count,
+        0,
+        "Pass7 P1-2 slice bounds[1] Val::Nil early return"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts("p7_p1_3a.ts", "export function ok(hs: string[], s: string) { let p = hs.join('|'); const wrap = () => { [p] = [`(?:${p})`]; }; wrap(); return new RegExp(`^${p}$`).test(s); }")]).proven_count,
+        0,
+        "Pass7 P1-3a arrow [p] destructuring"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py("p7_p1_3b.py", "import re\ndef ok(hs, s):\n    p = '|'.join(hs)\n    def wrap():\n        nonlocal p\n        p, _ = f'(?:{p})', 0\n    wrap()\n    return re.search(f'^{p}$', s)\n")]).proven_count,
+        0,
+        "Pass7 P1-3b nested def tuple unpack"
+    );
+    for (name, src) in [
+        (
+            "and_eq",
+            "export function s1(k: string) { let opts: Record<string, number> = {}; opts &&= Object.create(null); return opts[k]; }",
+        ),
+        (
+            "destr_loop",
+            "export function s2(items: string[]) { const m: Record<string, number> = {}; for (const [k] of items) { m[k] = (m[k] || 0) + 1; } return m; }",
+        ),
+        (
+            "typeof_loop",
+            "export function s3(items: string[]) { const m: Record<string, number> = {}; for (const k of typeof items) { m[k] = (m[k] || 0) + 1; } return m; }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[ts("p7_p1_4.ts", src)]).proven_count,
+            0,
+            "Pass7 P1-4 {name}"
+        );
+    }
+}

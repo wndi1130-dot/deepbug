@@ -865,16 +865,17 @@ impl<'a> Laws<'_, 'a> {
         if !uses(m, &source, p.name) {
             return None;
         }
-        // Only `NotNan` wrapper types guarantee NaN-free elements before `.partial_cmp().unwrap()`;
-        // `total_cmp` or `OrderedFloat` in an upstream filter (e.g. `.filter(|x| x.total_cmp(&0.0).is_ge())`)
-        // still retains NaN, so downgrade them and float-predicate filters to `Status::Open`!
-        if uses_any(m, &source, &["NotNan"]) {
+        // Only a parameter typed directly with `NotNan` guarantees NaN-free elements; upstream
+        // `.filter(|&x| NotNan::new(x).is_err())` or `total_cmp`/`OrderedFloat` filters can
+        // retain NaN, so downgrade all source-level filter/wrapper expressions to `Status::Open`!
+        if p.ty.contains("NotNan") {
             return Some((
                 Status::Discharged,
-                "collection uses a NaN-free wrapper type (`NotNan`)".into(),
+                "collection parameter uses a NaN-free wrapper type (`NotNan`)".into(),
             ));
         }
-        if uses_any(m, &source, &["total_cmp", "OrderedFloat"]) || uses_any(m, &source, NAN_FILTERS)
+        if uses_any(m, &source, &["NotNan", "total_cmp", "OrderedFloat"])
+            || uses_any(m, &source, NAN_FILTERS)
         {
             return Some((
                 Status::Open,
@@ -882,9 +883,16 @@ impl<'a> Laws<'_, 'a> {
                     .into(),
             ));
         }
-        // Check comparator closure body itself (`open..site`) for explicit NaN guards.
+        // Check comparator closure body itself (`open..site`) for explicit NaN guards or
+        // IEEE self-inequality checks (`a != a || b != b`).
         let closure_slice: Vec<usize> = (open..site).collect();
-        if uses_any(m, &closure_slice, NAN_FILTERS) {
+        let closure_self_neq = (open..site).any(|k| {
+            m.text(k) == "!="
+                && k > open
+                && m.ident(k - 1).is_some()
+                && m.ident(k - 1) == m.ident(k + 1)
+        });
+        if uses_any(m, &closure_slice, NAN_FILTERS) || closure_self_neq {
             return Some((
                 Status::Open,
                 "comparator closure checks NaN/finiteness before partial_cmp".into(),
@@ -913,7 +921,7 @@ impl<'a> Laws<'_, 'a> {
         let pre_has_control = (f.body.0..pre_end).any(|j| {
             matches!(
                 m.text(j),
-                "if" | "assert" | "debug_assert" | "ensure" | "return" | "retain"
+                "if" | "assert" | "debug_assert" | "ensure" | "return" | "retain" | "for"
             )
         });
         let mut pre_sort_nan_guard = false;
@@ -921,7 +929,8 @@ impl<'a> Laws<'_, 'a> {
             // Split `f.body.0..pre_end` into top-level statements so an unrelated
             // `if limit.is_nan() { return; }` does not match `xs` from the sort receiver
             // or from an unrelated `let n = xs.len();` statement, while local aliases like
-            // `ys.retain(|x| !x.is_nan());` ARE recognized cleanly!
+            // `ys.retain(|x| !x.is_nan());`, ordering guards (`xs.iter().all(|x| *x >= 0.0)`),
+            // and NaN-scrubbing loops (`for x in xs.iter_mut() { *x = x.max(0.0); }`) stay Open!
             let mut stmt_start = f.body.0;
             let mut bdepth = 0i32;
             let mut idx = f.body.0;
@@ -949,9 +958,17 @@ impl<'a> Laws<'_, 'a> {
                 if end_stmt {
                     let stmt_end = (idx + 1).min(pre_end);
                     let stmt: Vec<usize> = (stmt_start..stmt_end).collect();
-                    if alias_names.iter().any(|&a| uses(m, &stmt, a))
-                        && uses_any(m, &stmt, NAN_FILTERS)
-                    {
+                    let touches_alias = alias_names.iter().any(|&a| uses(m, &stmt, a));
+                    let has_nan_or_order_scrub = uses_any(m, &stmt, NAN_FILTERS)
+                        || (stmt.iter().any(|&t| matches!(m.text(t), "all" | "any"))
+                            && stmt
+                                .iter()
+                                .any(|&t| matches!(m.text(t), ">=" | "<=" | ">" | "<" | "!=")))
+                        || (stmt.iter().any(|&t| m.text(t) == "iter_mut")
+                            && stmt
+                                .iter()
+                                .any(|&t| matches!(m.text(t), "max" | "min" | "clamp")));
+                    if touches_alias && has_nan_or_order_scrub {
                         pre_sort_nan_guard = true;
                         break;
                     }
@@ -1252,9 +1269,18 @@ impl<'a> Laws<'_, 'a> {
             } else {
                 Local::Safe("every offset falls on a character boundary".into())
             };
+            // Evaluate ALL bounds before deciding `Local::Hit`: if ANY bound evaluates to
+            // `Val::Nil` (e.g. `&s[1..s.find("z")?]`), the `?` returns early before slicing runs!
+            let evaluated: Vec<(Val, bool)> = bounds
+                .iter()
+                .map(|&(r, inclusive)| (Eval::new(m, &arrival.env).range(r.0, r.1), inclusive))
+                .collect();
+            if evaluated.iter().any(|(v, _)| *v == Val::Nil) {
+                return verdict;
+            }
             let mut resolved_bounds: Vec<usize> = Vec::new();
-            for &(r, inclusive) in &bounds {
-                match Eval::new(m, &arrival.env).range(r.0, r.1) {
+            for (val, inclusive) in evaluated {
+                match val {
                     Val::Num(n, _) if n >= 0.0 => {
                         let n = n as usize;
                         let end = if inclusive {
@@ -1272,7 +1298,6 @@ impl<'a> Laws<'_, 'a> {
                             return Local::Hit;
                         }
                     }
-                    Val::Nil => {}
                     _ => verdict = Local::Open,
                 }
             }
@@ -1719,7 +1744,12 @@ impl<'a> Laws<'_, 'a> {
                         _ if bdepth == 0
                             && m.ident(j) == Some(name)
                             && (matches!(m.text(j.wrapping_sub(1)), "const" | "let" | "var")
-                                || (m.text(j.wrapping_sub(1)) != "." && m.text(j + 1) == "=")) =>
+                                || (m.text(j.wrapping_sub(1)) != "."
+                                    && matches!(m.text(j + 1), "=" | "&&=" | "||=" | "??="))
+                                || (matches!(m.text(j.wrapping_sub(1)), "[" | "{" | ",")
+                                    && (j + 1..i).take(6).any(|t| {
+                                        matches!(m.text(t), "]" | "}") && m.text(t + 1) == "="
+                                    }))) =>
                         {
                             found = true;
                             break;
@@ -1775,7 +1805,7 @@ impl<'a> Laws<'_, 'a> {
                             )),
                             Reach::Yes => {
                                 let mut any_hit = false;
-                                let mut any_open = false;
+                                let mut any_open = arrival_loop.existential;
                                 for &proto in PROTOTYPE_KEYS {
                                     let mut env = arrival_loop.env.clone();
                                     env.insert(word, Val::Str(proto.into()));
@@ -2309,6 +2339,27 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
         // `def f(cfg={}):` doesn't mistake `{}` in defaults/types for the body). If the skipped
         // body mutates `name` (e.g. JS `const wrap = () => { p = ... }; wrap();` or Python
         // `nonlocal p`), conservatively invalidate any earlier `latest` pipe-join binding!
+        let writes_in_range = |lo_r: usize, hi_r: usize| -> bool {
+            (lo_r..hi_r).any(|t| {
+                m.ident(t) == Some(name)
+                    && m.text(t.wrapping_sub(1)) != "."
+                    && (matches!(m.text(t + 1), "=" | "+=" | ":=" | "&&=" | "||=" | "??=")
+                        || (m.text(t + 1) == ":"
+                            && (t + 2..hi_r)
+                                .take_while(|&u| !matches!(m.text(u), ";" | "{" | "}"))
+                                .any(|u| m.text(u) == "="))
+                        || (matches!(m.text(t.wrapping_sub(1)), "{" | "[" | ",")
+                            && (t + 1..hi_r)
+                                .take_while(|&u| m.text(u) != ";")
+                                .take(6)
+                                .any(|u| matches!(m.text(u), "}" | "]") && m.text(u + 1) == "="))
+                        || (m.text(t + 1) == ","
+                            && (t + 2..hi_r)
+                                .take_while(|&u| !matches!(m.text(u), ";" | "{" | "}" | "(" | ")"))
+                                .take(12)
+                                .any(|u| m.text(u) == "=")))
+            })
+        };
         if matches!(txt, "def" | "fn" | "function") && k > start {
             let mut j = k + 1;
             while j < end && m.text(j) != "{" {
@@ -2323,11 +2374,7 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                 && let Some(cl) = close_of(&m.toks, j)
                 && cl <= end
             {
-                if (j + 1..cl).any(|t| {
-                    m.ident(t) == Some(name)
-                        && m.text(t.wrapping_sub(1)) != "."
-                        && matches!(m.text(t + 1), "=" | "+=" | ":=" | "&&=" | "||=" | "??=")
-                }) {
+                if writes_in_range(j + 1, cl) {
                     latest = None;
                 }
                 k = cl;
@@ -2339,11 +2386,7 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
             && let Some(cl) = close_of(&m.toks, k + 1)
             && cl <= end
         {
-            if (k + 2..cl).any(|t| {
-                m.ident(t) == Some(name)
-                    && m.text(t.wrapping_sub(1)) != "."
-                    && matches!(m.text(t + 1), "=" | "+=" | ":=" | "&&=" | "||=" | "??=")
-            }) {
+            if writes_in_range(k + 2, cl) {
                 latest = None;
             }
             k = cl;
@@ -2361,9 +2404,10 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                 continue;
             }
             "{" => {
-                // Skip nested block-local `const`/`let` destructuring (`if (cfg) { const { p = ... } = cfg; }`),
-                // NEVER silently skip `({ p } = ...)`, `var { p } = ...`, or object literals with methods
-                // (`const obj = { run() { p = ... } }`) — scan those for writes to `name` and invalidate!
+                // Skip nested block-local `const`/`let` destructuring (`if (cfg) { const { p = ... } = cfg; }`)
+                // ONLY when `name` is not written inside a default initializer expression (`{ a = (p = ...) }`);
+                // for `({ p } = ...)`, `var { p } = ...`, and object literals `{ run() { p = ... } }`,
+                // scan all writes to `name` and invalidate `latest`!
                 if m.lang == Lang::Web
                     && m.toks[k].kind != Kind::Layout
                     && matches!(
@@ -2376,15 +2420,23 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                     let is_nested_block_decl =
                         brace_depth > 0 && matches!(m.text(k.wrapping_sub(1)), "const" | "let");
                     if !is_nested_block_decl {
-                        let writes_in_brace = (k + 1..cl).any(|t| {
+                        if writes_in_range(k + 1, cl)
+                            || (m.text(cl) == "="
+                                && (k + 1..cl).any(|t| {
+                                    m.ident(t) == Some(name) && m.text(t.wrapping_sub(1)) != "."
+                                }))
+                        {
+                            latest = None;
+                        }
+                    } else {
+                        // Even inside `const { a = (p = ...) } = cfg`, a parenthesized/nested write
+                        // to outer `p` inside a default expression mutates outer `p`!
+                        let writes_in_default = (k + 1..cl).any(|t| {
                             m.ident(t) == Some(name)
-                                && m.text(t.wrapping_sub(1)) != "."
-                                && (matches!(
-                                    m.text(t + 1),
-                                    "=" | "+=" | ":=" | "&&=" | "||=" | "??="
-                                ) || m.text(cl) == "=")
+                                && m.text(t.wrapping_sub(1)) == "("
+                                && matches!(m.text(t + 1), "=" | "+=" | "&&=" | "||=" | "??=")
                         });
-                        if writes_in_brace {
+                        if writes_in_default {
                             latest = None;
                         }
                     }
@@ -2768,15 +2820,21 @@ fn key_origin<'a>(
     if m.text(of) == "in" || m.mentions((of + 1, close), &[dict]) {
         return KeyOrigin::Closed;
     }
+    // Reject destructuring loop headers (`for (const [k] of items)` unpacks 1st code point!).
+    if (i + 2..of).any(|t| matches!(m.text(t), "[" | "{")) {
+        return KeyOrigin::Unknown;
+    }
     let source = flow(m, f.body, (of + 1, close - 1));
-    // Reject composite/branching/concat/length expressions (`?`, `&&`, `||`, `??`, `[`, `+`, `length`)
-    // where a StrSeq param may only be inspected (e.g. `[items.length]`, `"n" + items.length`), and
+    // Reject composite/branching/concat/length/typeof expressions where a StrSeq param
+    // may only be inspected (e.g. `[items.length]`, `"n" + items.length`, `typeof items`), and
     // reject any call except single-arg non-empty literal `.split("<sep>")` (never `s.split("")`,
     // `s.split(",", 0)`, regex `.split(/[^0-9]+/)`, `.filter`, `.map`, `.reduce`, `.match`, etc.).
-    if source
-        .iter()
-        .any(|&k| matches!(m.text(k), "?" | "&&" | "||" | "??" | "[" | "+" | "length"))
-    {
+    if source.iter().any(|&k| {
+        matches!(
+            m.text(k),
+            "?" | "&&" | "||" | "??" | "[" | "+" | "length" | "typeof"
+        )
+    }) {
         return KeyOrigin::Unknown;
     }
     let has_non_literal_split_call = source.iter().any(|&k| {

@@ -65,7 +65,9 @@ impl Tok<'_> {
     }
 }
 
-const PUNCT3: &[&str] = &["===", "!==", "...", "..=", "**=", "<<=", "&&=", "||="];
+const PUNCT3: &[&str] = &[
+    "===", "!==", "...", "..=", "**=", "<<=", ">>=", "&&=", "||=", "??=", "//=", "&^=",
+];
 const PUNCT2: &[&str] = &[
     "==", "!=", "<=", ">=", "&&", "||", "=>", "->", "::", "..", "+=", "-=", "*=", "/=", "%=", "|=",
     "&=", "^=", "<<",
@@ -412,7 +414,9 @@ impl<'a> Lexer<'a> {
             Lang::Python => PUNCT2_PY,
             Lang::Rust => &[],
         };
-        if PUNCT3.iter().any(|p| rest.starts_with(p)) {
+        if rest.starts_with(">>>=") {
+            4
+        } else if PUNCT3.iter().any(|p| rest.starts_with(p)) {
             3
         } else if PUNCT2.iter().chain(extra).any(|p| {
             rest.starts_with(p) && !(self.lang == Lang::Python && matches!(*p, "&&" | "||"))

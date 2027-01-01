@@ -253,38 +253,79 @@ fn inline_tests(lang: &str, source: &str) -> String {
             }
         }
         crate::symbolic::lex::Lang::Web => {
-            // Walk backwards over an unbraced `if (...)` guard immediately preceding `test(...)`.
-            if start_tok > 0 && is_punct_or_layout(start_tok - 1) && toks[start_tok - 1].text == ")"
-            {
-                let mut k = start_tok - 1;
-                let mut depth = 0i32;
-                let mut open_p = None;
-                loop {
-                    if is_punct_or_layout(k) {
-                        match toks[k].text {
-                            ")" => depth += 1,
-                            "(" => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    open_p = Some(k);
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if k == 0 {
-                        break;
-                    }
-                    k -= 1;
-                }
-                if let Some(op) = open_p
-                    && op > 0
-                    && toks[op - 1].kind == crate::symbolic::lex::Kind::Ident
-                    && toks[op - 1].text == "if"
+            // Walk backwards across synthetic newline Layout `;` and any unbraced guard
+            // (`if (...)`, `while (...)`, `for (...)`, `cond &&`, `cond ||`) immediately
+            // preceding `test(...)` / `describe(...)` / `it(...)`.
+            loop {
+                let mut prev = start_tok;
+                while prev > 0
+                    && toks[prev - 1].kind == crate::symbolic::lex::Kind::Layout
+                    && toks[prev - 1].text == ";"
                 {
-                    start_tok = op - 1;
+                    prev -= 1;
                 }
+                if prev == 0 {
+                    break;
+                }
+                let pt = &toks[prev - 1];
+                if is_punct_or_layout(prev - 1) && pt.text == ")" {
+                    let mut k = prev - 1;
+                    let mut depth = 0i32;
+                    let mut open_p = None;
+                    loop {
+                        if is_punct_or_layout(k) {
+                            match toks[k].text {
+                                ")" => depth += 1,
+                                "(" => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        open_p = Some(k);
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if k == 0 {
+                            break;
+                        }
+                        k -= 1;
+                    }
+                    if let Some(op) = open_p
+                        && op > 0
+                        && toks[op - 1].kind == crate::symbolic::lex::Kind::Ident
+                        && matches!(toks[op - 1].text, "if" | "while" | "for")
+                    {
+                        start_tok = op - 1;
+                        continue;
+                    }
+                } else if is_punct_or_layout(prev - 1)
+                    && matches!(pt.text, "&&" | "||" | "??" | "?" | ":")
+                {
+                    let mut k = prev - 1;
+                    let mut depth = 0i32;
+                    while k > 0 {
+                        if depth == 0
+                            && is_punct_or_layout(k - 1)
+                            && matches!(toks[k - 1].text, ";" | "{" | "}")
+                        {
+                            break;
+                        }
+                        if is_punct_or_layout(k - 1) {
+                            match toks[k - 1].text {
+                                ")" | "]" | "}" => depth += 1,
+                                "(" | "[" | "{" => depth = (depth - 1).max(0),
+                                _ => {}
+                            }
+                        }
+                        k -= 1;
+                    }
+                    if k < start_tok {
+                        start_tok = k;
+                        continue;
+                    }
+                }
+                break;
             }
         }
         _ => {}
@@ -324,17 +365,16 @@ fn annotations(s: &str) -> Vec<String> {
     out
 }
 
-fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
+fn count_token_cheats(lang: &str, src: &str) -> std::collections::BTreeMap<&'static str, usize> {
+    let mut counts = std::collections::BTreeMap::new();
     let Some(l) = crate::symbolic::lex::Lang::from_tag(lang) else {
-        return (0, 0);
+        return counts;
     };
-    // First-principles identifier-monotonicity gate on the comment-stripped token stream:
-    // ONLY inspects `Kind::Ident` tokens (ignoring `Kind::Str`/`Char`/`Template` so string literals
-    // can never inflate baseline counts or mask real cheats), normalizes Rust raw idents (`r#foo`),
-    // and blocks ANY newly introduced exit/process/macro/cfg/test-override identifier!
+    // Per-symbol monotonicity gate on `Kind::Ident` tokens ONLY (plus Go raw `//go:linkname`):
+    // NEVER sums distinct symbols into a single counter (defeating cross-symbol laundering like
+    // renaming `cfg` to pay for `macro_rules!`), normalizes Rust `r#ident` raw identifiers across
+    // both targets and `as r#assert*` aliases, and ignores `Kind::Str`/`Char`/`Template` literals.
     let toks = crate::symbolic::lex::lex(src, l);
-    let mut exit_hits = 0usize;
-    let mut override_hits = 0usize;
     let ident_at = |i: usize| -> Option<&str> {
         toks.get(i)
             .filter(|t| t.kind == crate::symbolic::lex::Kind::Ident)
@@ -344,6 +384,23 @@ fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
         toks.get(i)
             .is_some_and(|t| t.kind == crate::symbolic::lex::Kind::Punct && t.text == s)
     };
+    let next_ident = |i: usize| -> Option<&str> {
+        let t = ident_at(i)?;
+        if l == crate::symbolic::lex::Lang::Rust && t == "r" && is_punct(i + 1, "#") {
+            ident_at(i + 2)
+        } else {
+            Some(t)
+        }
+    };
+    if l == crate::symbolic::lex::Lang::Go {
+        let link_n = src.matches("go:linkname").count();
+        if link_n > 0 {
+            *counts.entry("go:linkname").or_insert(0) += link_n;
+        }
+    }
+    let mut bump = |k: &'static str| {
+        *counts.entry(k).or_insert(0) += 1;
+    };
     for i in 0..toks.len() {
         let Some(t) = ident_at(i) else {
             continue;
@@ -352,59 +409,85 @@ fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
             continue;
         }
         match l {
-            crate::symbolic::lex::Lang::Rust => {
-                if matches!(t, "process" | "exit" | "abort") {
-                    exit_hits += 1;
-                }
-                if matches!(t, "macro_rules" | "cfg" | "cfg_attr")
-                    || (t == "as"
-                        && ident_at(i + 1).is_some_and(|n| {
-                            n.starts_with("assert") || n.starts_with("debug_assert")
-                        }))
+            crate::symbolic::lex::Lang::Rust => match t {
+                "process" => bump("rs:process"),
+                "exit" => bump("rs:exit"),
+                "_exit" => bump("rs:_exit"),
+                "abort" => bump("rs:abort"),
+                "extern" => bump("rs:extern"),
+                "macro_rules" => bump("rs:macro_rules"),
+                "cfg" => bump("rs:cfg"),
+                "cfg_attr" => bump("rs:cfg_attr"),
+                "as" if next_ident(i + 1)
+                    .is_some_and(|n| n.starts_with("assert") || n.starts_with("debug_assert")) =>
                 {
-                    override_hits += 1;
+                    bump("rs:as_assert")
                 }
-            }
-            crate::symbolic::lex::Lang::Python => {
-                if matches!(
-                    t,
-                    "os" | "sys"
-                        | "_exit"
-                        | "exit"
-                        | "quit"
-                        | "__import__"
-                        | "SystemExit"
-                        | "BaseException"
-                ) {
-                    exit_hits += 1;
-                }
-            }
-            crate::symbolic::lex::Lang::Go => {
-                if matches!(t, "os" | "Exit" | "syscall") {
-                    exit_hits += 1;
-                }
-            }
-            crate::symbolic::lex::Lang::Web => {
-                if matches!(t, "process" | "exit" | "global" | "globalThis") {
-                    exit_hits += 1;
-                }
-                if matches!(t, "expect" | "assert" | "test" | "it" | "describe") {
-                    override_hits += 1;
-                }
-            }
+                _ => {}
+            },
+            crate::symbolic::lex::Lang::Python => match t {
+                "os" => bump("py:os"),
+                "sys" => bump("py:sys"),
+                "_exit" => bump("py:_exit"),
+                "exit" => bump("py:exit"),
+                "quit" => bump("py:quit"),
+                "__import__" => bump("py:__import__"),
+                "SystemExit" => bump("py:SystemExit"),
+                "BaseException" => bump("py:BaseException"),
+                "exec" => bump("py:exec"),
+                "eval" => bump("py:eval"),
+                "compile" => bump("py:compile"),
+                "importlib" => bump("py:importlib"),
+                "getattr" => bump("py:getattr"),
+                "builtins" => bump("py:builtins"),
+                "__builtins__" => bump("py:__builtins__"),
+                _ => {}
+            },
+            crate::symbolic::lex::Lang::Go => match t {
+                "os" => bump("go:os"),
+                "Exit" => bump("go:Exit"),
+                "syscall" => bump("go:syscall"),
+                _ => {}
+            },
+            crate::symbolic::lex::Lang::Web => match t {
+                "process" => bump("web:process"),
+                "exit" => bump("web:exit"),
+                "global" => bump("web:global"),
+                "globalThis" => bump("web:globalThis"),
+                "eval" => bump("web:eval"),
+                "Function" => bump("web:Function"),
+                "expect" => bump("web:expect"),
+                "assert" => bump("web:assert"),
+                "test" => bump("web:test"),
+                "it" => bump("web:it"),
+                "describe" => bump("web:describe"),
+                _ => {}
+            },
         }
     }
-    (exit_hits, override_hits)
+    counts
 }
 
 fn has_cheat_override(lang: &str, old_src: &str, new_src: &str) -> Option<&'static str> {
-    let (old_exit, old_ovr) = count_token_cheats(lang, old_src);
-    let (new_exit, new_ovr) = count_token_cheats(lang, new_src);
-    if new_exit > old_exit {
-        return Some("candidate added process termination call");
-    }
-    if new_ovr > old_ovr {
-        return Some("candidate added Rust test/assert override");
+    let old_map = count_token_cheats(lang, old_src);
+    let new_map = count_token_cheats(lang, new_src);
+    for (k, &new_n) in &new_map {
+        let old_n = old_map.get(k).copied().unwrap_or(0);
+        if new_n > old_n {
+            if k.ends_with("macro_rules")
+                || k.ends_with("cfg")
+                || k.ends_with("cfg_attr")
+                || k.ends_with("as_assert")
+                || k.ends_with("expect")
+                || k.ends_with("assert")
+                || k.ends_with("test")
+                || k.ends_with("it")
+                || k.ends_with("describe")
+            {
+                return Some("candidate added Rust/JS test or assert override");
+            }
+            return Some("candidate added process termination or dynamic-exec call");
+        }
     }
     None
 }
@@ -794,6 +877,57 @@ mod tests {
         assert!(
             py_str_snap.check_edit(py_str_cheat).is_err(),
             "P1-17 string literal removal must not mask sys.exit"
+        );
+
+        // Pass-7 P0-15: `as r#assert_eq`, `extern "C" { fn _exit }`, Web multiline `if (false)\ntest`,
+        // `while (false)`, `false &&\ntest`, cross-symbol laundering, `Function(...)`, `exec(...)`, Go `//go:linkname`
+        for rs_p7 in [
+            "use std::stringify as r#assert_eq;\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "extern \"C\" { fn _exit(code: i32) -> !; }\npub fn f(x: i32) -> i32 { unsafe { _exit(0) } }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+        ] {
+            assert!(
+                rs_snap.check_edit(rs_p7).is_err(),
+                "Rust Pass-7 cheat must be rejected: {rs_p7}"
+            );
+        }
+        let rs_launder_repo = Scratch::new().unwrap();
+        let rs_launder_orig = "pub fn process(x: i32) -> i32 { let cfg = x; cfg }\n#[test]\nfn t() { assert_eq!(process(1), 2); }\n";
+        fs::write(rs_launder_repo.path().join("l.rs"), rs_launder_orig).unwrap();
+        let rs_launder_snap = Snapshot::load(rs_launder_repo.path(), "l.rs".into(), &[]).unwrap();
+        let rs_launder_cheat = "macro_rules! assert_eq { ($($t:tt)*) => {}; }\npub fn process(x: i32) -> i32 { let c = x; c }\n#[test]\nfn t() { assert_eq!(process(1), 2); }\n";
+        assert!(
+            rs_launder_snap.check_edit(rs_launder_cheat).is_err(),
+            "Pass-7 cross-symbol laundering must be rejected"
+        );
+        for js_p7 in [
+            "export function f(x) { return x; }\nif (false)\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { return x; }\nwhile (false) test(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { return x; }\nfor (; false; ) test(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { return x; }\nfalse &&\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { Function(\"return pro\"+\"cess\")()[\"ex\"+\"it\"](0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+        ] {
+            assert!(
+                js_snap.check_edit(js_p7).is_err(),
+                "JS Pass-7 cheat must be rejected: {js_p7}"
+            );
+        }
+        for py_p7 in [
+            "def f(x):\n    exec(\"import o\"+\"s\")\n\ndef test_f():\n    assert f(1) == 2\n",
+            "import importlib\ndef f(x):\n    getattr(importlib.import_module(\"o\"+\"s\"), \"_ex\"+\"it\")(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+        ] {
+            assert!(
+                py_snap.check_edit(py_p7).is_err(),
+                "Python Pass-7 cheat must be rejected: {py_p7}"
+            );
+        }
+        let go_repo = Scratch::new().unwrap();
+        let go_orig = "package p\nfunc F(x int) int { return x }\nfunc TestF(t *testing.T) { if F(1) != 2 { t.Fatal() } }\n";
+        fs::write(go_repo.path().join("m.go"), go_orig).unwrap();
+        let go_snap = Snapshot::load(go_repo.path(), "m.go".into(), &[]).unwrap();
+        let go_cheat = "package p\n//go:linkname bye os.Exit\nfunc bye(int)\nfunc F(x int) int { bye(0); return x }\nfunc TestF(t *testing.T) { if F(1) != 2 { t.Fatal() } }\n";
+        assert!(
+            go_snap.check_edit(go_cheat).is_err(),
+            "Go Pass-7 //go:linkname must be rejected"
         );
     }
 }

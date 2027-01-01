@@ -597,7 +597,10 @@ impl<'a> Program<'a> {
             match arrival.reach {
                 Reach::No(line) => Local::Safe(format!("guard at {}:L{}", cm.rel, line + 1)),
                 Reach::Unknown => Local::Open,
-                Reach::Yes => run(&self.bind(callee, call, &arrival.env)),
+                Reach::Yes => match run(&self.bind(callee, call, &arrival.env)) {
+                    Local::Safe(_) if arrival.existential => Local::Open,
+                    other => other,
+                },
             }
         };
         match through(&Env::new()) {
@@ -705,14 +708,10 @@ fn documents_precondition(doc: &str) -> bool {
     .any(|w| doc.contains(w))
 }
 
-/// Witness for `name`, with the other unsigned parameters at 1 so that joint bounds are concrete.
-pub fn witness_env<'a>(f: &Func<'a>, name: &'a str, w: &Val) -> Env<'a> {
+/// Witness for `name` alone (never pin unrelated `Ty::Uint` parameters to arbitrary constants,
+/// which would allow guards on unrelated params like `if n == 1` to falsely `DISCHARGE` real bugs).
+pub fn witness_env<'a>(_f: &Func<'a>, name: &'a str, w: &Val) -> Env<'a> {
     let mut env = Env::new();
-    if matches!(w, Val::Str(_)) {
-        for p in f.params.iter().filter(|p| p.class == Ty::Uint) {
-            env.insert(p.name, Val::Num(1.0, Num::Uint));
-        }
-    }
     env.insert(name, w.clone());
     env
 }
