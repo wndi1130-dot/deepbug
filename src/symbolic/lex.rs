@@ -107,28 +107,54 @@ fn quoted(rest: &str, quote: char, multiline: bool, raw: bool) -> (usize, usize)
     (rest.len(), rest.len())
 }
 
-/// JS template body, honouring nested `${ `...` }` expressions.
+/// JS template body, honouring nested `${ `...` }` expressions iteratively.
 fn template_body(rest: &str) -> (usize, usize) {
     let bytes = rest.as_bytes();
     let mut i = 0;
+    let mut in_template = true;
+    let mut expr_depths: Vec<usize> = Vec::new();
     while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'`' => return (i, i + 1),
-            b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                let mut depth = 1usize;
-                i += 2;
-                while i < bytes.len() && depth > 0 {
-                    match bytes[i] {
-                        b'{' => depth += 1,
-                        b'}' => depth -= 1,
-                        b'`' => i += template_body(&rest[i + 1..]).1,
-                        _ => {}
+        if in_template {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'`' => {
+                    if expr_depths.is_empty() {
+                        return (i, i + 1);
+                    }
+                    in_template = false;
+                    i += 1;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    expr_depths.push(1);
+                    in_template = false;
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        } else {
+            match bytes[i] {
+                b'{' => {
+                    if let Some(depth) = expr_depths.last_mut() {
+                        *depth += 1;
                     }
                     i += 1;
                 }
+                b'}' => {
+                    if let Some(depth) = expr_depths.last_mut() {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            expr_depths.pop();
+                            in_template = true;
+                        }
+                    }
+                    i += 1;
+                }
+                b'`' => {
+                    in_template = true;
+                    i += 1;
+                }
+                _ => i += 1,
             }
-            _ => i += 1,
         }
     }
     (rest.len(), rest.len())
@@ -311,7 +337,7 @@ impl<'a> Lexer<'a> {
                 };
                 let flags = rest[end + 2..]
                     .find(|c: char| !c.is_ascii_alphabetic())
-                    .unwrap_or(0);
+                    .unwrap_or(rest.len() - (end + 2));
                 self.string(Kind::Regex, 1, (end, end + 1 + flags), true);
                 true
             }
@@ -408,13 +434,21 @@ impl<'a> Lexer<'a> {
             self.advance(width);
         } else if first.is_ascii_digit() {
             let bytes = rest.as_bytes();
+            let base_prefix = bytes.len() >= 2
+                && bytes[0] == b'0'
+                && matches!(bytes[1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O');
             let mut width = 1;
             while width < bytes.len()
                 && (bytes[width].is_ascii_alphanumeric()
                     || bytes[width] == b'_'
-                    || (bytes[width] == b'.'
+                    || (!base_prefix
+                        && bytes[width] == b'.'
                         && bytes.get(width + 1).is_some_and(u8::is_ascii_digit)
-                        && !rest[..width].contains('.')))
+                        && !rest[..width].contains('.'))
+                    || (!base_prefix
+                        && matches!(bytes[width], b'+' | b'-')
+                        && matches!(bytes[width - 1], b'e' | b'E')
+                        && bytes.get(width + 1).is_some_and(u8::is_ascii_digit)))
             {
                 width += 1;
             }

@@ -37,6 +37,7 @@ pub struct Func<'a> {
     pub name: &'a str,
     pub owner: Option<&'a str>,
     pub params: Vec<Param<'a>>,
+    pub has_receiver: bool,
     pub ret: String,
     /// Token range strictly inside the body braces (or the arrow expression).
     pub body: (usize, usize),
@@ -65,6 +66,39 @@ pub struct Module<'a> {
     pub consts: HashMap<&'a str, f64>,
     /// Token positions of every identifier, ascending.
     places: HashMap<&'a str, Vec<usize>>,
+}
+
+/// Split `[lo, hi)` at top-level commas inside a parameter list. Angle brackets nest only inside
+/// type annotations (after `:`, before `=`), never inside default-value expressions like `a = x < y`.
+fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut angle_depth = 0i32;
+    let mut in_type = false;
+    let mut start = lo;
+    for (i, t) in toks.iter().enumerate().take(hi).skip(lo) {
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            ":" if depth == 0 && angle_depth == 0 => in_type = true,
+            "=" if depth == 0 && angle_depth == 0 => in_type = false,
+            "<" if allow_angles && in_type && depth == 0 => angle_depth += 1,
+            ">" if allow_angles && in_type && depth == 0 && angle_depth > 0 => angle_depth -= 1,
+            "," if depth == 0 && angle_depth == 0 => {
+                parts.push((start, i));
+                start = i + 1;
+                in_type = false;
+            }
+            _ => {}
+        }
+    }
+    if start < hi {
+        parts.push((start, hi));
+    }
+    parts
 }
 
 /// Split `[lo, hi)` at top-level commas. Angle brackets nest only where they can be type arguments.
@@ -282,11 +316,11 @@ impl<'a> Builder<'a, '_> {
                         nest += 1;
                     } else if t.is(")") || t.is("]") || t.is("}") {
                         nest = (nest - 1).max(0);
-                    } else if t.is("<") {
+                    } else if nest == 0 && t.is("<") {
                         depth += 1;
-                    } else if t.is(">") {
+                    } else if nest == 0 && t.is(">") {
                         depth -= 1;
-                        if depth == 0 && nest == 0 {
+                        if depth == 0 {
                             return k + 1;
                         }
                     } else if t.is(";") && depth <= 1 && nest == 0 {
@@ -299,11 +333,12 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
-    fn params(&self, open: usize, close: usize) -> Vec<Param<'a>> {
+    fn params(&self, open: usize, close: usize) -> (Vec<Param<'a>>, bool) {
         let angles = matches!(self.lang, Lang::Rust | Lang::Web);
         let mut out: Vec<Param<'a>> = Vec::new();
         let mut untyped_go: Vec<usize> = Vec::new();
-        for (index, (a, b)) in split_commas(self.toks, open + 1, close - 1, angles)
+        let mut has_receiver = false;
+        for (index, (a, b)) in split_params(self.toks, open + 1, close - 1, angles)
             .into_iter()
             .enumerate()
         {
@@ -327,6 +362,7 @@ impl<'a> Builder<'a, '_> {
             }
             let first = self.ident(lo).unwrap_or("");
             if index == 0 && matches!(first, "self" | "cls") && self.lang != Lang::Go {
+                has_receiver = true;
                 continue;
             }
             if self.lang == Lang::Go {
@@ -344,14 +380,32 @@ impl<'a> Builder<'a, '_> {
                 continue;
             }
             let mut depth = 0i32;
+            let mut angle_depth = 0i32;
             let mut colon = None;
             let mut equals = None;
             for k in lo..b {
                 match self.text(k) {
-                    "(" | "[" | "{" | "<" => depth += 1,
-                    ")" | "]" | "}" | ">" => depth -= 1,
-                    ":" if depth == 0 && colon.is_none() && equals.is_none() => colon = Some(k),
-                    "=" if depth == 0 && equals.is_none() => equals = Some(k),
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    "<" if angles && depth == 0 && colon.is_some() && equals.is_none() => {
+                        angle_depth += 1;
+                    }
+                    ">" if angles
+                        && depth == 0
+                        && colon.is_some()
+                        && equals.is_none()
+                        && angle_depth > 0 =>
+                    {
+                        angle_depth -= 1;
+                    }
+                    ":" if depth == 0
+                        && angle_depth == 0
+                        && colon.is_none()
+                        && equals.is_none() =>
+                    {
+                        colon = Some(k);
+                    }
+                    "=" if depth == 0 && angle_depth == 0 && equals.is_none() => equals = Some(k),
                     _ => {}
                 }
             }
@@ -365,7 +419,7 @@ impl<'a> Builder<'a, '_> {
             param.optional |= self.text(lo + 1) == "?";
             out.push(param);
         }
-        out
+        (out, has_receiver)
     }
 
     fn param(&self, name: &'a str, ty: String, default: Option<(usize, usize)>) -> Param<'a> {
@@ -622,9 +676,9 @@ impl<'a> Builder<'a, '_> {
                 continue;
             };
             let single = self.lang == Lang::Web && self.text(open + 1) == "=>";
-            let (params, after) = if single {
+            let (params, has_receiver, after) = if single {
                 let param = self.param(self.ident(open).unwrap_or(""), String::new(), None);
-                (vec![param], open + 1)
+                (vec![param], false, open + 1)
             } else {
                 if self.text(open) != "(" {
                     continue;
@@ -632,7 +686,8 @@ impl<'a> Builder<'a, '_> {
                 let Some(close) = close_of(self.toks, open) else {
                     continue;
                 };
-                (self.params(open, close), close)
+                let (params, has_receiver) = self.params(open, close);
+                (params, has_receiver, close)
             };
             let Some((ret, body)) = self.body(after) else {
                 continue;
@@ -645,6 +700,7 @@ impl<'a> Builder<'a, '_> {
                 name,
                 owner: receiver.or(scope.map(|s| s.name)),
                 params,
+                has_receiver,
                 ret,
                 body,
                 sig,
@@ -761,16 +817,63 @@ impl<'a> Builder<'a, '_> {
 }
 
 pub fn parse_num(text: &str) -> Option<f64> {
-    let clean = text.replace('_', "");
-    if let Some(hex) = clean.strip_prefix("0x") {
-        let digits: String = hex.chars().take_while(char::is_ascii_hexdigit).collect();
-        return u64::from_str_radix(&digits, 16).ok().map(|v| v as f64);
+    fn strip_int_suffix(s: &str) -> &str {
+        for suf in [
+            "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+            "n",
+        ] {
+            if let Some(rest) = s.strip_suffix(suf)
+                && !rest.is_empty()
+            {
+                return rest;
+            }
+        }
+        s
     }
-    let digits: String = clean
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    digits.parse().ok()
+    let clean = text.replace('_', "");
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        let digits = strip_int_suffix(hex);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u128::from_str_radix(digits, 16).ok().map(|v| v as f64);
+    }
+    if let Some(bin) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
+        let digits = strip_int_suffix(bin);
+        if digits.is_empty() || !digits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+            return None;
+        }
+        return u128::from_str_radix(digits, 2).ok().map(|v| v as f64);
+    }
+    if let Some(oct) = clean
+        .strip_prefix("0o")
+        .or_else(|| clean.strip_prefix("0O"))
+    {
+        let digits = strip_int_suffix(oct);
+        if digits.is_empty() || !digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
+        return u128::from_str_radix(digits, 8).ok().map(|v| v as f64);
+    }
+    let mut body = clean.as_str();
+    for suf in [
+        "f64", "f32", "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16",
+        "u8", "i8", "n",
+    ] {
+        if let Some(rest) = body.strip_suffix(suf)
+            && !rest.is_empty()
+        {
+            body = rest;
+            break;
+        }
+    }
+    body.parse::<f64>().ok()
 }
 
 fn module_consts<'a>(toks: &[Tok<'a>], funcs: &[Func<'a>]) -> HashMap<&'a str, f64> {

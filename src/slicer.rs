@@ -238,6 +238,9 @@ fn is_skipped_file(rel: &Path) -> bool {
 }
 
 fn strip_rust_cfg_test(lines: Vec<String>) -> Vec<String> {
+    if lines.iter().take(24).any(|l| l.trim() == "#![cfg(test)]") {
+        return Vec::new();
+    }
     for (idx, line) in lines.iter().enumerate() {
         if line.trim() == "#[cfg(test)]" {
             let end = (idx + 4).min(lines.len());
@@ -1668,8 +1671,11 @@ pub fn generate_shards_with_options(
         }
 
         if opts.math_lift {
-            prompt.push_str("\n\n=== MATH LIFT ===\n");
-            prompt.push_str(&crate::symbolic::math_lift(file, start_line, end_line));
+            let lift = crate::symbolic::math_lift(file, start_line, end_line);
+            if !lift.is_empty() {
+                prompt.push_str("\n\n=== MATH LIFT ===\n");
+                prompt.push_str(&lift);
+            }
         }
         let task_id = format!("{tag}-{:03}", idx + 1);
         let row = format!(

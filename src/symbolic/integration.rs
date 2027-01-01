@@ -1,5 +1,6 @@
 //! Regressions that cross lexer, caller graph, symbolic interpreter and v4
 //! certificate publication. All files are in memory and independent of names.
+#![cfg(test)]
 use super::*;
 use crate::proof::{self, ProofLaw, Witness, verify_untrusted_witness};
 
@@ -186,4 +187,517 @@ fn guarded_map_write_is_not_the_post_reset_failure_site() {
             );
         }
     }
+}
+
+#[test]
+fn neon_review2_p0_regressions() {
+    let py = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "python",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let ts = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "typescript",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let go = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "go",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+
+    // P0-1: empty-string witness "" must not be dropped by .take(3)
+    let r = proof::analyze_files(&[rust(
+        "p0_1.rs",
+        "pub fn bug_sub(s: &str) -> usize { s.len() - 1 }\npub fn bug_div(x: usize, s: &str) -> usize { x / s.len() }",
+    )]);
+    assert_eq!(r.proven_count, 2, "P0-1: {r:?}");
+
+    // P0-2: grouped/reassigned/non-template/property-assign regexes must NOT be falsely PROVED
+    for (name, file) in [
+        (
+            "grouped_rhs",
+            ts(
+                "g1.ts",
+                "export function ok(hs: string[], s: string) { const p = '(?:' + hs.join('|') + ')'; return new RegExp(`^${p}$`).test(s); }",
+            ),
+        ),
+        (
+            "reassigned",
+            ts(
+                "g2.ts",
+                "export function ok(hs: string[], s: string) { let p = hs.join('|'); p = `(?:${p})`; return new RegExp(`^${p}$`).test(s); }",
+            ),
+        ),
+        (
+            "non_template_js",
+            ts(
+                "g3.ts",
+                "export function ok(hs: string[], s: string) { const p = hs.join('|'); return new RegExp(\"^${p}$\").test(s); }",
+            ),
+        ),
+        (
+            "non_fstring_py",
+            py(
+                "g4.py",
+                "import re\ndef ok(hs, s):\n    p = '|'.join(hs)\n    return re.search(r'^{p}$', s)\n",
+            ),
+        ),
+        (
+            "prop_assign",
+            ts(
+                "g5.ts",
+                "export function ok(obj: any, hs: string[], s: string, p: string) { obj.p = hs.join('|'); return new RegExp(`^${p}$`).test(s); }",
+            ),
+        ),
+    ] {
+        let res = proof::analyze_files(&[file]);
+        assert_eq!(res.proven_count, 0, "P0-2 {name}: {res:?}");
+    }
+
+    // P0-3: 0b/0o/0X/scientific literals
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_3a.rs",
+            "pub fn bug(x: u32, d: u32) -> u32 { if d == 0b10 { return 0; } x / d }",
+        )])
+        .proven_count,
+        1,
+        "P0-3a 0b10 must not equal 0"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_3b.rs",
+            "pub fn clean(x: u32, d: u32) -> u32 { x / (d + 0o10) }",
+        )])
+        .proven_count,
+        0,
+        "P0-3b 0o10 must equal 8"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_3c.rs",
+            "pub fn clean_sci(x: f64, d: f64) -> f64 { let eps = 1e-9; if d + eps == 0.0 { return 0.0; } x / d }",
+        )])
+        .proven_count,
+        0,
+        "P0-3c 1e-9 must lex as a single real"
+    );
+
+    // P0-4: inclusive ..= UTF-8 slices
+    assert_eq!(
+        proof::analyze_files(&[rust("p0_4a.rs", "pub fn bug(s: &str) -> &str { &s[..=0] }")])
+            .proven_count,
+        1,
+        "P0-4a &s[..=0] panics on empty/multibyte"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_4b.rs",
+            "pub fn ok(s: &str) -> &str { if s.len() >= 2 && s.is_char_boundary(2) { return &s[..=1]; } \"\" }",
+        )])
+        .proven_count,
+        0,
+        "P0-4b &s[..=1] is valid when byte 2 is a char boundary"
+    );
+
+    // P0-5: nested Some(1 | 2) and NaN/unknown range patterns
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_5a.rs",
+            "pub fn bug(x: Option<u32>) -> u32 { if let Some(1 | 2) = x { return 0; } 10 / x.unwrap() }",
+        )])
+        .proven_count,
+        1,
+        "P0-5a Some(1 | 2) must not match Some(0)"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_5b.rs",
+            "pub fn bug_nan(x: f64) -> std::cmp::Ordering { match x { 0.0..=1.0 => return std::cmp::Ordering::Equal, _ => {} } x.partial_cmp(&0.5).unwrap() }",
+        )])
+        .proven_count,
+        1,
+        "P0-5b NaN must not match 0.0..=1.0"
+    );
+    let p0_5c = proof::analyze_files(&[rust(
+        "p0_5c.rs",
+        "pub fn bug_unknown(x: f64) -> std::cmp::Ordering { match x { MIN..=MAX => return std::cmp::Ordering::Equal, _ => {} } x.partial_cmp(&0.5).unwrap() }",
+    )]);
+    assert_eq!(
+        p0_5c.discharged_count, 0,
+        "P0-5c unknown range must not discharge: {p0_5c:?}"
+    );
+
+    // P0-6: unary `-` preserves Real; negative Int `as u32` must not become 0
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_6a.rs",
+            "pub fn clean(n: usize) -> f64 { let d = -(n as f64); (-1.0) / d }",
+        )])
+        .proven_count,
+        0,
+        "P0-6a float negation"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_6b.rs",
+            "pub fn clean(a: u32, x: i32) -> u32 { if x != 0 { return 0; } let d = (x - 1) as u32; a / d }",
+        )])
+        .proven_count,
+        0,
+        "P0-6b (-1_i32) as u32 wraps, not 0"
+    );
+
+    // P0-7: block-scoped shadowing must not leak out of nested blocks
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_7a.rs",
+            "pub fn bug(n: u32) -> u32 { if n == 0 { let n = 1; let _ = n; } 10 / n }",
+        )])
+        .proven_count,
+        1,
+        "P0-7a Rust shadowed let"
+    );
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p0_7b.go",
+            "package p\nfunc Bug(n int) int {\n if n := 1; n > 0 {\n  _ = n\n }\n return 10 / n\n}\n",
+        )])
+        .proven_count,
+        1,
+        "P0-7b Go init short var decl"
+    );
+
+    // P0-8: UFCS `C::div(c, ...)` aligns arguments properly when `self` is stripped
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_8a.rs",
+            "struct C;\nimpl C { fn div(&self, x: u32, d: u32) -> u32 { x / d } }\npub fn ok(c: &C) -> u32 { C::div(c, 0, 1) }",
+        )])
+        .proven_count,
+        0,
+        "P0-8a UFCS clean call"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_8b.rs",
+            "struct C;\nimpl C { fn div(&self, x: u32, d: u32) -> u32 { x / d } }\npub fn bug(c: &C, d: u32) -> u32 { C::div(c, 1, d) }",
+        )])
+        .proven_count,
+        1,
+        "P0-8b UFCS buggy call"
+    );
+
+    // P0-9: Rust `path_prefix` inspects `t_flow` for `to_string_lossy`
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_9.rs",
+            "use std::path::Path;\npub fn is_under(base: &Path, target: &Path) -> bool { let b = base.canonicalize().unwrap().to_string_lossy().to_string(); let t = target.canonicalize().unwrap().to_string_lossy().to_string(); t.starts_with(&b) }",
+        )])
+        .proven_count,
+        1,
+        "P0-9 local String::starts_with path traversal"
+    );
+
+    // P0-10: `path_prefix` honours boundary check and `endswith('/')` guard
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p0_10a.ts",
+            "import * as path from 'path';\nexport function isSafe(root: string, target: string): boolean { const base = path.resolve(root); const res = path.resolve(target); return res.startsWith(base) && (res.length === base.length || res[base.length] === '/'); }",
+        )])
+        .proven_count,
+        0,
+        "P0-10a TS boundary check"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p0_10b.py",
+            "import os\ndef is_safe(base, target):\n    base = os.path.abspath(base)\n    target = os.path.abspath(target)\n    if not base.endswith('/'):\n        return False\n    return target.startswith(base)\n",
+        )])
+        .proven_count,
+        0,
+        "P0-10b Python endswith('/') guard"
+    );
+
+    // P0-11: branch-level Node::Group in regex anchor_precedence
+    assert!(matches!(
+        rx::anchor_precedence("(^http:)|https:", rx::Implicit::None),
+        Some(rx::Precedence::Divergent { .. })
+    ));
+    assert!(matches!(
+        rx::anchor_precedence("(^foo)|bar$", rx::Implicit::None),
+        Some(rx::Precedence::Ambiguous { .. })
+    ));
+
+    // P0-12: mutually exclusive free non-bool guards must not falsely PROVE
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_12.rs",
+            "pub fn clean(x: u32, d: u32, tag: i32) -> u32 { if tag == 0 { if d == 0 { return 0; } } if tag != 0 { return 0; } x / d }",
+        )])
+        .proven_count,
+        0,
+        "P0-12 unsatisfiable free guard combination"
+    );
+
+    // P0-13: deeply nested templates/parens/unary/blocks must not stack-overflow
+    let deep_tpl = format!("const s = `{}`", "${`".repeat(5_000));
+    let _ = lex::lex(&deep_tpl, lex::Lang::Web);
+    let deep_parens = format!(
+        "pub fn f(d: u32) -> u32 {{ let x = {}d{}; 10 / x }}",
+        "(".repeat(2_000),
+        ")".repeat(2_000)
+    );
+    let _ = proof::analyze_files(&[rust("p0_13.rs", &deep_parens)]);
+
+    // P0-14: `is []`, `== {}`, JS `=== []`, and `f64::NAN.is_sign_positive()`
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p0_14a.py",
+            "def bug(xs: list[int]):\n    if xs is []:\n        return 0\n    return sum(xs) / len(xs)\n",
+        )])
+        .discharged_count,
+        0,
+        "P0-14a Python `is []` must not discharge"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p0_14b.py",
+            "def bug(xs: list[int]):\n    if xs == {}:\n        return 0\n    return sum(xs) / len(xs)\n",
+        )])
+        .proven_count,
+        1,
+        "P0-14b Python `xs == {{}}` must not discharge list"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_14c.rs",
+            "pub fn bug(x: f64) -> std::cmp::Ordering { if !x.is_sign_positive() { return std::cmp::Ordering::Less; } x.partial_cmp(&1.0).unwrap() }",
+        )])
+        .proven_count,
+        1,
+        "P0-14c NaN.is_sign_positive() is true in Rust"
+    );
+
+    // P0-15: sum(xs, 1), 3-arg max, str(xs), s.into() as bytes
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p0_15a.py",
+            "def ok(xs: list[int]):\n    return 100 / sum(xs, 1)\n",
+        )])
+        .proven_count,
+        0,
+        "P0-15a sum(xs, 1)"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p0_15b.py",
+            "def ok(xs: list[int]):\n    return 100 / max(len(xs), 0, 1)\n",
+        )])
+        .proven_count,
+        0,
+        "P0-15b 3-arg max"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p0_15c.py",
+            "def ok(xs: list[int]):\n    return 10 / len(str(xs))\n",
+        )])
+        .proven_count,
+        0,
+        "P0-15c str(xs)"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p0_15d.rs",
+            "pub fn ok(s: String, n: usize) -> Vec<u8> { let b: Vec<u8> = s.into(); if n > b.len() { return vec![]; } b[..n].to_vec() }",
+        )])
+        .proven_count,
+        0,
+        "P0-15d String::into::<Vec<u8>>"
+    );
+
+    // P0-16: BOUNDARY_APIS must not discharge unchecked `+ 1` arithmetic on `find()`
+    let p0_16 = proof::analyze_files(&[rust(
+        "p0_16.rs",
+        "pub fn strip_non_ascii(s: &str) -> &str { if let Some(pos) = s.find(|c: char| !c.is_ascii()) { return &s[pos + 1..]; } s }",
+    )]);
+    assert_eq!(p0_16.discharged_count, 0, "P0-16: {p0_16:?}");
+}
+
+#[test]
+fn neon_review2_p1_and_p2_regressions() {
+    let py = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "python",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let ts = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "typescript",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+
+    // P1-1: caller constant-arg Hit must still settle caller's visibility & callers
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p1_1.rs",
+            "fn div(x: u32, d: u32) -> u32 { x / d }\nfn helper(flag: bool, x: u32) -> u32 { if !flag { return 0; } div(x, 0) }\npub fn entry(x: u32) -> u32 { helper(false, x) }",
+        )])
+        .proven_count,
+        0,
+        "P1-1 constant-arg caller must settle"
+    );
+
+    // P1-2: prototype default-param `= {}` must not leak to another function
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p1_2.ts",
+            "export function a(opts = {}) { return opts; }\nexport function b(k: string) { const opts = Object.create(null); return opts[k]; }",
+        )])
+        .proven_count,
+        0,
+        "P1-2 default-param scope leak"
+    );
+
+    // P1-3: regex_usage must stay within enclosing function body
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p1_3.rs",
+            "pub fn buggy(s: &str) -> bool { let re = Regex::new(\"^foo|bar\").unwrap(); re.is_match(s) }\nfn other(s: &str) -> String { let re = Regex::new(\"x\").unwrap(); re.replace_all(s, \"\").into() }",
+        )])
+        .proven_count,
+        1,
+        "P1-3 cross-function regex_usage aliasing"
+    );
+
+    // P1-4: conditional rebind inside `if` must not discharge mutable default
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p1_4.py",
+            "def bug(cond, items=[]):\n    if cond:\n        items = []\n    items.append(1)\n    return items\n",
+        )])
+        .proven_count,
+        1,
+        "P1-4 conditional mutable default rebind"
+    );
+
+    // P1-5: Python string formatting `template % len(xs)` is not zero-division
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p1_5.py",
+            "def fmt(template: str, xs: list[int]) -> str:\n    return template % len(xs)\n",
+        )])
+        .proven_count,
+        0,
+        "P1-5 Python % string formatting"
+    );
+
+    // P1-6: prototype Element loop must replay key guards
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p1_6.ts",
+            "export function ok(items: string[]) { const m: Record<string, number> = {}; for (const k of items) { if (k === 'constructor' || k === '__proto__' || k === 'toString' || k === 'valueOf' || k === 'hasOwnProperty') continue; m[k] = (m[k] || 0) + 1; } return m; }",
+        )])
+        .proven_count,
+        0,
+        "P1-6 guarded prototype loop"
+    );
+
+    // P1-7: `continue` inside loop must not discharge later iterations
+    let p1_7 = proof::analyze_files(&[rust(
+        "p1_7.rs",
+        "pub fn bug(s: &str) -> Vec<&str> { let mut out = Vec::new(); for i in 0..s.len() { if i == 0 { continue; } out.push(&s[..i]); } out }",
+    )]);
+    assert_eq!(p1_7.discharged_count, 0, "P1-7: {p1_7:?}");
+
+    // P1-8: JS switch fallthrough without break must reach default
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p1_8.ts",
+            "export function bug(k: string) { const m: Record<string, number> = {}; switch (k) { case 'constructor': console.log(k); default: return m[k]; } }",
+        )])
+        .proven_count,
+        1,
+        "P1-8 JS switch fallthrough"
+    );
+
+    // P1-9: const-generic `{ 2 > 1 }` & JS default `a = x < y`
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p1_9a.rs",
+            "pub fn f<const N: usize = { 2 > 1 }>(x: u32) -> u32 { 10 / x }",
+        )])
+        .proven_count,
+        1,
+        "P1-9a Rust const generic comparison"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p1_9b.ts",
+            "export function f(a = x < y, k: string) { const m: Record<string, number> = {}; return m[k]; }",
+        )])
+        .proven_count,
+        1,
+        "P1-9b TS default `<` in params"
+    );
+
+    // P1-11: outer grouped regex emits clean grouped string
+    let Some(rx::Precedence::Divergent { grouped, .. }) =
+        rx::anchor_precedence("(^foo|bar)", rx::Implicit::None)
+    else {
+        panic!("P1-11 expected Divergent");
+    };
+    assert_eq!(grouped, "^(?:foo|bar)", "P1-11 malformed grouped");
+
+    // P2-1: JS regex flags at EOF
+    let toks = lex::lex("const r = /^a|b/gi", lex::Lang::Web);
+    assert!(!toks.iter().any(|t| t.text == "gi"), "P2-1: {toks:?}");
+
+    // P2-2: malformed `{1,abc}` regex quantifier must not parse as unbounded `{1,}`
+    assert_eq!(
+        rx::anchor_precedence("^foo|bar{1,abc}", rx::Implicit::None).map(|_| true),
+        Some(true)
+    );
+    assert!(
+        rx::distinguishes(
+            "^foo|bar{1,abc}",
+            "^(?:foo|bar{1,abc})",
+            "zzbar{1,abc}",
+            rx::Implicit::None
+        ),
+        "P2-2 malformed quantifier must match literal brace"
+    );
+
+    // P2-3: hoare State::expr spacing & return f(k=1)
+    let py_hoare = py(
+        "p2_3.py",
+        "def f(d):\n    if not d:\n        return g(k=1)\n    return 10 / d\n",
+    );
+    let lift = math_lift(&py_hoare, 1, 4);
+    assert!(lift.contains("not d_0"), "P2-3 spacing: {lift}");
+    assert!(
+        lift.contains("result = (g(k=1))"),
+        "P2-3 return kwarg: {lift}"
+    );
+
+    // P2-4: nan_elements must ignore unrelated `limit.is_nan()`
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_4.rs",
+            "pub fn bug(xs: &mut [f64], limit: f64) { if limit.is_nan() { return; } xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }",
+        )])
+        .proven_count,
+        1,
+        "P2-4 unrelated is_nan must not discharge sort_by"
+    );
+
+    // P2-5: math_lift returns empty string when zero functions overlap
+    let const_only = rust("p2_5.rs", "const X: usize = 1;\n");
+    assert!(
+        math_lift(&const_only, 1, 1).is_empty(),
+        "P2-5 empty math_lift"
+    );
 }

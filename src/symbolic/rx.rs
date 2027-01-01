@@ -99,18 +99,21 @@ impl Parser {
                     return Some(node);
                 };
                 let bounds = match body.split_once(',') {
-                    Some((lo, "")) => (lo.parse().ok(), None),
-                    Some((lo, hi)) => (lo.parse().ok(), hi.parse().ok()),
-                    None => (body.parse().ok(), body.parse().ok()),
+                    Some((lo, "")) => (lo.parse::<u32>().ok(), Some(None)),
+                    Some((lo, hi)) => (lo.parse::<u32>().ok(), hi.parse::<u32>().ok().map(Some)),
+                    None => {
+                        let v = body.parse::<u32>().ok();
+                        (v, v.map(Some))
+                    }
                 };
-                let Some(min) = bounds.0 else {
+                let (Some(min), Some(max)) = bounds else {
                     return Some(node);
                 };
-                if min > 128 || bounds.1.is_some_and(|n| n < min) {
+                if min > 128 || max.is_some_and(|n| n < min) {
                     return None;
                 }
                 self.pos += body.chars().count() + 1;
-                (min, bounds.1)
+                (min, max)
             }
             _ => return Some(node),
         };
@@ -456,9 +459,70 @@ fn sample(node: &Node) -> Option<String> {
 }
 
 fn nodes_of(branch: &Node) -> &[Node] {
-    match branch {
-        Node::Seq(nodes) => nodes,
-        other => std::slice::from_ref(other),
+    let mut cur = branch;
+    loop {
+        cur = match cur {
+            Node::Group(inner) => inner,
+            Node::Seq(nodes) if nodes.len() == 1 => &nodes[0],
+            other => {
+                break match other {
+                    Node::Seq(nodes) => nodes,
+                    node => std::slice::from_ref(node),
+                };
+            }
+        };
+    }
+}
+
+/// Strip matching outer `(...)`, `(?:...)`, `(?<name>...)` or `(?P<name>...)` group wrappers.
+fn peel_outer_groups(mut s: &str) -> &str {
+    loop {
+        if !s.starts_with('(') || !s.ends_with(')') {
+            return s;
+        }
+        let mut depth = 0i32;
+        let mut class = false;
+        let mut escaped = false;
+        let mut wraps_all = true;
+        let last = s.len() - 1;
+        for (i, c) in s.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' => escaped = true,
+                '[' => class = true,
+                ']' => class = false,
+                '(' if !class => depth += 1,
+                ')' if !class => {
+                    depth -= 1;
+                    if depth == 0 && i < last {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !wraps_all || depth != 0 {
+            return s;
+        }
+        let inner = &s[1..last];
+        if let Some(rest) = inner.strip_prefix("?:") {
+            s = rest;
+        } else if inner.starts_with("?P<")
+            || (inner.starts_with("?<") && !inner.starts_with("?<=") && !inner.starts_with("?<!"))
+        {
+            let Some(gt) = inner.find('>') else {
+                return s;
+            };
+            s = &inner[gt + 1..];
+        } else if inner.starts_with('?') {
+            return s;
+        } else {
+            s = inner;
+        }
     }
 }
 
@@ -617,9 +681,11 @@ pub fn anchor_precedence(pattern: &str, implicit: Implicit) -> Option<Precedence
             })
         })
         .next()?;
-    let alternatives: Vec<&str> = split_top(pattern);
+    let unwrapped_pattern = peel_outer_groups(pattern);
+    let alternatives: Vec<&str> = split_top(unwrapped_pattern);
     let bare: Vec<&str> = alternatives
         .iter()
+        .map(|a| peel_outer_groups(a))
         .map(|a| a.strip_prefix('^').unwrap_or(a))
         .map(|a| match a.strip_suffix('$') {
             Some(core) if !core.ends_with('\\') => core,

@@ -29,7 +29,7 @@ mod replay;
 pub mod rx;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -351,6 +351,17 @@ impl<'a> Program<'a> {
         strict: bool,
         run: &dyn Fn(&Env<'a>) -> Local,
     ) -> Option<Outcome> {
+        self.settle_flags(at, env, strict, run, &Search::default())
+    }
+
+    fn settle_flags(
+        &self,
+        at: (usize, usize),
+        env: &Env<'a>,
+        strict: bool,
+        run: &dyn Fn(&Env<'a>) -> Local,
+        search: &Search,
+    ) -> Option<Outcome> {
         // A free boolean gets one value for the entire execution. Treating
         // each guard independently would permit x && !x to reach the site.
         let f = &self.modules[at.0].funcs[at.1];
@@ -360,9 +371,8 @@ impl<'a> Program<'a> {
             .filter(|p| p.class == Ty::Bool && !env.contains_key(p.name))
             .map(|p| p.name)
             .collect();
-        let search = Search::default();
         if flags.is_empty() {
-            return self.settle_within(at, env, strict, run, &search);
+            return self.settle_within(at, env, strict, run, search);
         }
         if flags.len() > 4 {
             return Some((Status::Open, "boolean path budget exhausted".into()));
@@ -373,7 +383,7 @@ impl<'a> Program<'a> {
             for (index, &flag) in flags.iter().enumerate() {
                 assignment.insert(flag, Val::Bool(bits & (1 << index) != 0));
             }
-            let mut outcome = self.settle_within(at, &assignment, strict, run, &search);
+            let mut outcome = self.settle_within(at, &assignment, strict, run, search);
             if let Some((Status::Proved, reason)) = &mut outcome {
                 for flag in &flags {
                     reason.push_str(&format!(", {flag}={}", show(&assignment[flag])));
@@ -499,8 +509,10 @@ impl<'a> Program<'a> {
                 continue;
             };
             let args = split_commas(&caller.toks, start + 1, end - 1, false);
+            let skip_self = usize::from(f.has_receiver && caller.text(tok.wrapping_sub(1)) != ".");
+            let pos_args = args.get(skip_self..).unwrap_or(&[]);
             let mut forwarded = Env::new();
-            for (p, &(a, b)) in f.params.iter().zip(&args) {
+            for (p, &(a, b)) in f.params.iter().zip(pos_args) {
                 if let Some(v) = values.get(p.name)
                     && b == a + 1
                     && let Some(name) = caller.ident(a)
@@ -535,6 +547,8 @@ impl<'a> Program<'a> {
             return out;
         };
         let args = split_commas(&cm.toks, open + 1, close - 1, false);
+        let skip_self = usize::from(f.has_receiver && cm.text(call.1.wrapping_sub(1)) != ".");
+        let pos_args = args.get(skip_self..).unwrap_or(&[]);
         for (j, p) in f
             .params
             .iter()
@@ -544,7 +558,7 @@ impl<'a> Program<'a> {
             let keyword = args.iter().find(|(a, _)| {
                 cm.lang == Lang::Python && cm.text(*a) == p.name && cm.text(a + 1) == "="
             });
-            let value = match (keyword, args.get(j)) {
+            let value = match (keyword, pos_args.get(j)) {
                 (Some(&(a, b)), _) => Eval::new(cm, env).range(a + 2, b),
                 (None, Some(&(a, b))) => Eval::new(cm, env).range(a, b),
                 (None, None) => match p.default {
@@ -587,7 +601,19 @@ impl<'a> Program<'a> {
             }
         };
         match through(&Env::new()) {
-            Local::Hit => return Caller::Hit(format!("called with the witness at {at}")),
+            Local::Hit => {
+                if search.depth >= MAX_DEPTH || !search.spend() {
+                    return Caller::Open;
+                }
+                let next = search.deeper();
+                return match self.settle_flags((call.0, gi), &Env::new(), true, &through, &next) {
+                    Some((Status::Proved, chain)) => {
+                        Caller::Hit(format!("{chain}, called with the witness at {at}"))
+                    }
+                    Some((Status::Discharged, _)) => Caller::Safe,
+                    _ => Caller::Open,
+                };
+            }
             Local::Safe(_) => return Caller::Safe,
             _ => {}
         }
@@ -616,7 +642,7 @@ impl<'a> Program<'a> {
                     Local::Hit if search.depth >= MAX_DEPTH => open = true,
                     Local::Hit => {
                         let next = search.deeper();
-                        match self.settle_within((call.0, gi), &env, true, &through, &next) {
+                        match self.settle_flags((call.0, gi), &env, true, &through, &next) {
                             Some((Status::Proved, chain)) => {
                                 return Caller::Hit(format!(
                                     "{chain}, {}={} passed on at {at}",
@@ -697,6 +723,7 @@ fn accepts(class: Ty, v: &Val) -> bool {
         Val::Num(_, Num::Real) => matches!(class, Ty::Float | Ty::Untyped),
         Val::Num(..) => matches!(class, Ty::Uint | Ty::Int | Ty::Untyped),
         Val::Empty => matches!(class, Ty::Seq | Ty::StrSeq | Ty::FloatSeq | Ty::Untyped),
+        Val::EmptyMap => matches!(class, Ty::Map | Ty::Untyped),
         Val::Nil => class == Ty::Map,
         _ => false,
     }
@@ -730,7 +757,7 @@ pub fn witnesses(m: &Module<'_>, f: &Func<'_>, class: Ty) -> Vec<Val> {
         Ty::Float => vec![Val::Num(f64::NAN, Num::Real)],
         Ty::Seq | Ty::StrSeq | Ty::FloatSeq => vec![Val::Empty],
         Ty::Map if m.lang == Lang::Go => vec![Val::Nil],
-        Ty::Map => vec![Val::Empty],
+        Ty::Map => vec![Val::EmptyMap],
         Ty::Str if m.lang == Lang::Rust => utf8_witnesses(m, f),
         Ty::Str => vec![Val::Str(String::new())],
         Ty::Untyped if m.lang == Lang::Python => vec![Val::Empty],
@@ -742,16 +769,26 @@ pub fn witnesses(m: &Module<'_>, f: &Func<'_>, class: Ty) -> Vec<Val> {
 /// carry the literals the function tests for, so that prefix checks do not hide a boundary bug.
 fn utf8_witnesses(m: &Module<'_>, f: &Func<'_>) -> Vec<Val> {
     let wide = "é".repeat(120);
-    let mut out = vec![
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |s: String| {
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    };
+    for s in [
+        String::new(),
         "é".to_string(),
         "aé".to_string(),
         "éa".to_string(),
-        String::new(),
         wide.clone(),
         format!("a{wide}"),
         format!("{wide}a"),
-    ];
+    ] {
+        push(s);
+    }
     let mut literals = 0;
+    let mut bounds = 0;
     for t in &m.toks[f.body.0..f.body.1] {
         if literals < 4
             && matches!(t.kind, Kind::Str | Kind::Char)
@@ -759,21 +796,23 @@ fn utf8_witnesses(m: &Module<'_>, f: &Func<'_>) -> Vec<Val> {
         {
             let lit = unescape(t);
             if !lit.contains('{') {
-                out.push(format!("{lit}éé"));
-                out.push(format!("a{lit}éé"));
+                push(format!("{lit}éé"));
+                push(format!("a{lit}éé"));
                 literals += 1;
             }
         }
-        let bound = match t.kind {
-            Kind::Num => crate::symbolic::module::parse_num(t.text),
-            Kind::Ident => m.consts.get(t.text).copied(),
-            _ => None,
-        };
-        if let Some(n) = bound.filter(|n| (200.0..200_000.0).contains(n)) {
-            out.push(format!("{}éééé", "a".repeat(n as usize - 1)));
+        if bounds < 4 {
+            let bound = match t.kind {
+                Kind::Num => crate::symbolic::module::parse_num(t.text),
+                Kind::Ident => m.consts.get(t.text).copied(),
+                _ => None,
+            };
+            if let Some(n) = bound.filter(|n| (200.0..200_000.0).contains(n)) {
+                push(format!("{}éééé", "a".repeat(n as usize - 1)));
+                bounds += 1;
+            }
         }
     }
-    out.dedup();
     out.into_iter().map(Val::Str).collect()
 }
 
@@ -788,6 +827,7 @@ pub fn show(v: &Val) -> String {
         Val::Str(s) => format!("{s:?}"),
         Val::Bool(b) => b.to_string(),
         Val::Empty => "[]".into(),
+        Val::EmptyMap => "{}".into(),
         Val::Nil => "nil".into(),
         Val::Tainted | Val::Free => "?".into(),
     }

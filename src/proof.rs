@@ -1925,12 +1925,10 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
             // LAW 2: CharBoundaryViolation (Rust UTF-8 Byte-Index Slicing)
             // -----------------------------------------------------------------
             if file.lang == "rust" {
-                let has_utf8_guard = body.contains("is_char_boundary")
-                    || body.contains("is_ascii(")
-                    || body.contains("char_indices")
+                let has_explicit_boundary_guard = body.contains("is_char_boundary")
                     || body.contains("floor_char_boundary")
-                    || body.contains("ceil_char_boundary")
-                    || body.contains(".chars()");
+                    || body.contains("ceil_char_boundary");
+                let has_iter_guard = body.contains("char_indices") || body.contains(".chars()");
                 let str_param_indices: Vec<usize> = func
                     .params
                     .iter()
@@ -1946,6 +1944,14 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                     if let Some((target_var, slice_expr)) =
                         detect_rust_str_slice(t, &func.params, &body)
                     {
+                        let target_ascii_guard = body.contains(&format!("{target_var}.is_ascii()"));
+                        let slice_has_arith = slice_expr.contains('+')
+                            || slice_expr.contains('-')
+                            || slice_expr.contains('*')
+                            || slice_expr.contains('/');
+                        let has_utf8_guard = has_explicit_boundary_guard
+                            || target_ascii_guard
+                            || (has_iter_guard && !slice_has_arith);
                         let caller_info = (!func.is_public).then(|| {
                             inspect_repo_callers(
                                 files,
@@ -3202,10 +3208,9 @@ fn detect_post_fallible_state_commit(
             continue;
         }
         // Extract `self.<field>` or `<recv>.<field>`
-        let Some(dot) = t.find('.') else {
+        let Some((_, after_dot)) = t.split_once('.') else {
             continue;
         };
-        let after_dot = &t[dot + 1..];
         let field: String = after_dot
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')

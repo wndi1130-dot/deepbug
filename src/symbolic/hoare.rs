@@ -17,8 +17,13 @@ struct State {
 impl State {
     fn expr(&self, m: &Module<'_>, lo: usize, hi: usize) -> String {
         let mut text = String::new();
+        let mut prev_word = false;
         for k in lo..hi {
             let t = &m.toks[k];
+            let word = matches!(t.kind, Kind::Ident | Kind::Num);
+            if word && prev_word {
+                text.push(' ');
+            }
             if t.kind == Kind::Ident
                 && m.text(k.wrapping_sub(1)) != "."
                 && let Some(n) = self.versions.get(t.text)
@@ -27,6 +32,7 @@ impl State {
             } else {
                 text.push_str(&join(&m.toks, k, k + 1));
             }
+            prev_word = word;
         }
         text
     }
@@ -129,7 +135,30 @@ impl Trace {
                     .push(format!("L{loc} {} ⇒ exceptional exit", state.post()));
                 return;
             }
-            if let Some(eq) = (i..j).find(|&k| matches!(m.text(k), "=" | ":=")) {
+            if m.text(i) == "return" {
+                let expr = state.expr(m, i + 1, j);
+                let exit = format!("({} ∧ result = ({}))", state.post(), expr);
+                self.steps
+                    .push(format!("L{loc} SP{} = {exit}", self.steps.len() + 1));
+                self.exits.push(exit);
+                return;
+            }
+            let top_eq = {
+                let mut k = i;
+                let mut found = None;
+                while k < j {
+                    if matches!(m.text(k), "=" | ":=") {
+                        found = Some(k);
+                        break;
+                    }
+                    k = match m.text(k) {
+                        "(" | "[" | "{" => close_of(&m.toks, k).unwrap_or(j).min(j),
+                        _ => k + 1,
+                    };
+                }
+                found
+            };
+            if let Some(eq) = top_eq {
                 let mut lhs = i;
                 while lhs < eq && matches!(m.text(lhs), "const" | "var" | "let" | "mut") {
                     lhs += 1;
@@ -150,10 +179,8 @@ impl Trace {
                     self.steps.len() + 1,
                     state.post()
                 ));
-            } else if m.text(i) == "return"
-                || (tail && j == end && matches!(m.lang, Lang::Rust | Lang::Web))
-            {
-                let expr = state.expr(m, i + usize::from(m.text(i) == "return"), j);
+            } else if tail && j == end && matches!(m.lang, Lang::Rust | Lang::Web) {
+                let expr = state.expr(m, i, j);
                 let exit = format!("({} ∧ result = ({}))", state.post(), expr);
                 self.steps
                     .push(format!("L{loc} SP{} = {exit}", self.steps.len() + 1));
@@ -277,15 +304,19 @@ pub fn math_lift(file: &SourceFile, first: usize, last: usize) -> String {
     let Some(m) = Module::build(file, &text) else {
         return String::new();
     };
-    let mut out = String::from(
-        "Hoare {P} C {Q} · strongest postcondition (bounded SSA, calls uninterpreted)\n",
-    );
-    for f in m
+    let matching: Vec<&Func<'_>> = m
         .funcs
         .iter()
         .filter(|f| f.line < last && f.end_line + 1 >= first)
         .take(12)
-    {
+        .collect();
+    if matching.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "Hoare {P} C {Q} · strongest postcondition (bounded SSA, calls uninterpreted)\n",
+    );
+    for f in matching {
         let trace = contract(&m, f);
         if trace.len() + out.len() > 12000 {
             out.push_str("UNKNOWN(trace size bound)\n");

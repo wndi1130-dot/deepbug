@@ -3,6 +3,7 @@
 //! `DEFECTS` and `CONTROLS` are near-miss pairs: the control differs from a defect by one guard,
 //! type or caller. `BEYOND` holds real semantic defects that no law describes. They keep the recall
 //! figure honest, because a corpus made only of covered shapes always scores 100%.
+#![cfg(test)]
 
 use crate::slicer::SourceFile;
 use crate::symbolic::{Law, Report, Status, prove_sources};

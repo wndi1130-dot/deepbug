@@ -6,10 +6,12 @@
 //! (a solver may pick them), and `Tainted` when they depend on it through code we do not model.
 //! A `Tainted` path condition makes the answer `Unknown`; it is never rounded up to a proof.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::symbolic::lex::{Kind, Lang, close_of, unescape};
 use crate::symbolic::module::{Module, parse_num, split_commas};
+
+const MAX_REC: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Num {
@@ -23,8 +25,10 @@ pub enum Val {
     Num(f64, Num),
     Str(String),
     Bool(bool),
-    /// A collection without elements.
+    /// A sequence/list/set without elements.
     Empty,
+    /// A map/dict/object without entries.
+    EmptyMap,
     Nil,
     Tainted,
     Free,
@@ -66,7 +70,7 @@ fn truth(v: &Val, lang: Lang) -> Tri {
             *n != 0.0
         }),
         Val::Str(s) if dynamic => known(!s.is_empty()),
-        Val::Empty if dynamic => known(lang == Lang::Web),
+        Val::Empty | Val::EmptyMap if dynamic => known(lang == Lang::Web),
         _ => Tri::Unknown,
     }
 }
@@ -95,6 +99,7 @@ pub struct Eval<'m, 'a> {
     /// Operator token whose operand values should be captured.
     probe: Option<usize>,
     pub operands: Option<(Val, Val)>,
+    depth: usize,
 }
 
 impl<'m, 'a> Eval<'m, 'a> {
@@ -104,6 +109,7 @@ impl<'m, 'a> Eval<'m, 'a> {
             env,
             probe: None,
             operands: None,
+            depth: 0,
         }
     }
 
@@ -111,6 +117,16 @@ impl<'m, 'a> Eval<'m, 'a> {
         Self {
             probe: Some(probe),
             ..Self::new(m, env)
+        }
+    }
+
+    fn nested(&self) -> Self {
+        Self {
+            m: self.m,
+            env: self.env,
+            probe: None,
+            operands: None,
+            depth: self.depth + 1,
         }
     }
 
@@ -166,6 +182,17 @@ impl<'m, 'a> Eval<'m, 'a> {
     }
 
     fn expr(&mut self, pos: &mut usize, hi: usize, min: u8) -> Val {
+        if self.depth >= MAX_REC {
+            *pos = hi;
+            return Val::Tainted;
+        }
+        self.depth += 1;
+        let result = self.expr_inner(pos, hi, min);
+        self.depth -= 1;
+        result
+    }
+
+    fn expr_inner(&mut self, pos: &mut usize, hi: usize, min: u8) -> Val {
         let start = *pos;
         let mut left = self.unary(pos, hi);
         while *pos < hi {
@@ -249,11 +276,14 @@ impl<'m, 'a> Eval<'m, 'a> {
                 Val::Free | Val::Tainted => self.mix(lo, hi),
                 known => known,
             },
-            "==" | "===" | "is" => self.equal(&a, &b, lo, hi),
-            "!=" | "!==" | "is not" => from_tri(not(truth(&self.equal(&a, &b, lo, hi), lang))),
+            "==" | "===" | "is" => self.equal(op, &a, &b, lo, hi),
+            "!=" | "!==" | "is not" => {
+                let eq_op = if op == "is not" { "is" } else { "==" };
+                from_tri(not(truth(&self.equal(eq_op, &a, &b, lo, hi), lang)))
+            }
             "in" | "not in" => {
                 let found = match (&a, &b) {
-                    (_, Val::Empty) => Tri::False,
+                    (_, Val::Empty | Val::EmptyMap) => Tri::False,
                     (Val::Str(x), Val::Str(y)) => {
                         if y.contains(x.as_str()) {
                             Tri::True
@@ -302,19 +332,37 @@ impl<'m, 'a> Eval<'m, 'a> {
         Val::Num(value, kind)
     }
 
-    fn equal(&self, a: &Val, b: &Val, lo: usize, hi: usize) -> Val {
+    fn equal(&self, op: &str, a: &Val, b: &Val, lo: usize, hi: usize) -> Val {
         match (a, b) {
             (Val::Free | Val::Tainted, _) | (_, Val::Free | Val::Tainted) => self.mix(lo, hi),
             (Val::Num(x, _), Val::Num(y, _)) => Val::Bool(x == y),
             (Val::Str(x), Val::Str(y)) => Val::Bool(x == y),
             (Val::Bool(x), Val::Bool(y)) => Val::Bool(x == y),
-            (Val::Nil, Val::Nil) | (Val::Empty, Val::Empty) => Val::Bool(true),
+            (Val::Nil, Val::Nil) => Val::Bool(true),
+            (Val::Empty | Val::EmptyMap, Val::Empty | Val::EmptyMap)
+                if op == "is" || self.m.lang == Lang::Web =>
+            {
+                self.mix(lo, hi)
+            }
+            (Val::Empty, Val::Empty) | (Val::EmptyMap, Val::EmptyMap) => Val::Bool(true),
+            (Val::Empty, Val::EmptyMap) | (Val::EmptyMap, Val::Empty) => Val::Bool(false),
             (Val::Nil, _) | (_, Val::Nil) => Val::Bool(false),
             _ => self.mix(lo, hi),
         }
     }
 
     fn unary(&mut self, pos: &mut usize, hi: usize) -> Val {
+        if self.depth >= MAX_REC {
+            *pos = hi;
+            return Val::Tainted;
+        }
+        self.depth += 1;
+        let result = self.unary_inner(pos, hi);
+        self.depth -= 1;
+        result
+    }
+
+    fn unary_inner(&mut self, pos: &mut usize, hi: usize) -> Val {
         let start = *pos;
         let lang = self.m.lang;
         match self.m.text(start) {
@@ -331,7 +379,9 @@ impl<'m, 'a> Eval<'m, 'a> {
             "-" => {
                 *pos += 1;
                 match self.unary(pos, hi) {
-                    Val::Num(n, _) => Val::Num(-n, Num::Int),
+                    Val::Num(n, k) => {
+                        Val::Num(-n, if k == Num::Real { Num::Real } else { Num::Int })
+                    }
                     other => other,
                 }
             }
@@ -355,13 +405,17 @@ impl<'m, 'a> Eval<'m, 'a> {
         split_commas(&self.m.toks, open + 1, close - 1, false)
             .into_iter()
             .map(|(a, b)| {
-                let mut sub = Eval::new(self.m, self.env);
+                let mut sub = self.nested();
                 sub.range(a, b)
             })
             .collect()
     }
 
     fn primary(&mut self, pos: &mut usize, hi: usize) -> Val {
+        if self.depth >= MAX_REC {
+            *pos = hi;
+            return Val::Tainted;
+        }
         let start = *pos;
         let Some(t) = self.m.toks.get(start).copied().filter(|_| start < hi) else {
             return Val::Free;
@@ -369,10 +423,18 @@ impl<'m, 'a> Eval<'m, 'a> {
         *pos += 1;
         match t.kind {
             Kind::Num => {
-                let real = t.text.contains('.')
-                    || t.text.ends_with("f64")
-                    || t.text.ends_with("f32")
-                    || (!t.text.starts_with("0x") && t.text.contains('e'));
+                let base_prefix = t.text.starts_with("0x")
+                    || t.text.starts_with("0X")
+                    || t.text.starts_with("0b")
+                    || t.text.starts_with("0B")
+                    || t.text.starts_with("0o")
+                    || t.text.starts_with("0O");
+                let real = !base_prefix
+                    && (t.text.contains('.')
+                        || t.text.ends_with("f64")
+                        || t.text.ends_with("f32")
+                        || t.text.contains('e')
+                        || t.text.contains('E'));
                 let kind = if real { Num::Real } else { Num::Int };
                 parse_num(t.text).map_or(Val::Free, |n| Val::Num(n, kind))
             }
@@ -401,7 +463,11 @@ impl<'m, 'a> Eval<'m, 'a> {
                     };
                     *pos = close;
                     if close == start + 2 {
-                        Val::Empty
+                        if t.text == "{" {
+                            Val::EmptyMap
+                        } else {
+                            Val::Empty
+                        }
                     } else {
                         self.mix(start, close)
                     }
@@ -464,7 +530,7 @@ impl<'m, 'a> Eval<'m, 'a> {
             };
             *pos = close;
             return if open == Some(close - 2) {
-                Val::Empty
+                Val::EmptyMap
             } else {
                 Val::Free
             };
@@ -476,7 +542,7 @@ impl<'m, 'a> Eval<'m, 'a> {
             };
             if self.m.lang == Lang::Go && name == "make" && self.m.text(open + 1) == "map" {
                 *pos = close;
-                return Val::Empty;
+                return Val::EmptyMap;
             }
             let args = self.args(open, close);
             *pos = close;
@@ -501,7 +567,7 @@ impl<'m, 'a> Eval<'m, 'a> {
 
     /// Rust `if`/`match` in expression position. Other keyword expressions are opaque.
     fn conditional(&mut self, start: usize, pos: &mut usize, hi: usize) -> Val {
-        if self.m.text(start) != "if" || self.m.lang != Lang::Rust {
+        if self.depth >= MAX_REC || self.m.text(start) != "if" || self.m.lang != Lang::Rust {
             return self.give_up(start, pos, hi);
         }
         let Some(chain) = if_chain(self.m, start) else {
@@ -512,13 +578,13 @@ impl<'m, 'a> Eval<'m, 'a> {
             let taken = match cond {
                 None => Tri::True,
                 Some(c) if (c.0..c.1).any(|k| self.m.text(k) == "let") => Tri::Unknown,
-                Some(c) => truth(&Eval::new(self.m, self.env).range(c.0, c.1), Lang::Rust),
+                Some(c) => truth(&self.nested().range(c.0, c.1), Lang::Rust),
             };
             match taken {
                 Tri::True => {
                     let plain = !(body.0..body.1).any(|k| self.m.text(k) == ";");
                     return if plain {
-                        Eval::new(self.m, self.env).range(body.0, body.1)
+                        self.nested().range(body.0, body.1)
                     } else {
                         self.mix(start, *pos)
                     };
@@ -537,27 +603,48 @@ impl<'m, 'a> Eval<'m, 'a> {
             _ => None,
         };
         match name {
-            "Some" | "Ok" | "Box" | "list" | "tuple" | "sorted" | "set" | "reversed" | "String"
-            | "str" | "string" => one.cloned(),
-            "len" | "sum" | "cap" => match one? {
-                Val::Empty | Val::Nil => Some(Val::Num(0.0, Num::Int)),
+            "Some" | "Ok" | "Box" | "list" | "tuple" | "sorted" | "set" | "reversed" => {
+                if args.is_empty() && matches!(name, "list" | "tuple" | "set") {
+                    Some(Val::Empty)
+                } else {
+                    one.cloned()
+                }
+            }
+            "dict" if args.is_empty() => Some(Val::EmptyMap),
+            "String" | "str" | "string" => match one {
+                Some(Val::Str(_)) => one.cloned(),
+                None => Some(Val::Str(String::new())),
+                _ => None,
+            },
+            "len" | "cap" => match one? {
+                Val::Empty | Val::EmptyMap | Val::Nil => Some(Val::Num(0.0, Num::Int)),
                 Val::Str(s) if self.m.lang == Lang::Python => {
                     Some(Val::Num(s.chars().count() as f64, Num::Int))
                 }
                 Val::Str(s) => Some(Val::Num(s.len() as f64, Num::Int)),
                 _ => None,
             },
+            "sum" => match (args.len(), one?) {
+                (1, Val::Empty | Val::EmptyMap | Val::Nil) => Some(Val::Num(0.0, Num::Int)),
+                (2, Val::Empty | Val::EmptyMap | Val::Nil) => args.get(1).cloned(),
+                _ => None,
+            },
             "bool" | "Boolean" => Some(from_tri(truth(one?, self.m.lang))),
-            "max" | "min" => {
-                let (a, ka) = number(one)?;
-                let (b, _) = number(args.get(1))?;
-                let v = match (name, self.m.lang) {
-                    // `Math.max` propagates NaN; the Rust and Go forms are not NaN witnesses here.
-                    (_, Lang::Web) if a.is_nan() || b.is_nan() => f64::NAN,
-                    ("max", _) => a.max(b),
-                    _ => a.min(b),
-                };
-                Some(Val::Num(v, ka))
+            "max" | "min" if args.len() >= 2 => {
+                let (mut best, mut kind) = number(one)?;
+                for arg in &args[1..] {
+                    let (b, kb) = number(Some(arg))?;
+                    if kb == Num::Real {
+                        kind = Num::Real;
+                    }
+                    best = match (name, self.m.lang) {
+                        // `Math.max` propagates NaN; the Rust and Go forms are not NaN witnesses here.
+                        (_, Lang::Web) if best.is_nan() || b.is_nan() => f64::NAN,
+                        ("max", _) => best.max(b),
+                        _ => best.min(b),
+                    };
+                }
+                Some(Val::Num(best, kind))
             }
             "abs" => number(one).map(|(n, k)| Val::Num(n.abs(), k)),
             "isnan" | "isNaN" | "IsNaN" => number(one).map(|(n, _)| Val::Bool(n.is_nan())),
@@ -567,14 +654,8 @@ impl<'m, 'a> Eval<'m, 'a> {
                 number(one).map(|(n, _)| Val::Num(n.trunc(), Num::Int))
             }
             "new" if head == "String" => Some(Val::Str(String::new())),
-            "new"
-                if matches!(
-                    head,
-                    "Vec" | "HashMap" | "HashSet" | "BTreeMap" | "VecDeque"
-                ) =>
-            {
-                Some(Val::Empty)
-            }
+            "new" if matches!(head, "HashMap" | "BTreeMap") => Some(Val::EmptyMap),
+            "new" if matches!(head, "Vec" | "HashSet" | "VecDeque") => Some(Val::Empty),
             _ => None,
         }
     }
@@ -608,7 +689,9 @@ impl<'m, 'a> Eval<'m, 'a> {
                             (Val::Str(s), "length") => {
                                 Val::Num(s.encode_utf16().count() as f64, Num::Int)
                             }
-                            (Val::Empty, "length" | "size") => Val::Num(0.0, Num::Int),
+                            (Val::Empty | Val::EmptyMap, "length" | "size") => {
+                                Val::Num(0.0, Num::Int)
+                            }
                             _ => self.mix(start, *pos),
                         };
                     }
@@ -629,17 +712,30 @@ impl<'m, 'a> Eval<'m, 'a> {
                 }
                 "?" if self.m.lang == Lang::Rust => *pos += 1,
                 "!" if self.m.lang == Lang::Web => *pos += 1,
-                "as" if matches!(self.m.lang, Lang::Rust | Lang::Web) => {
+                "as" if self.m.lang == Lang::Rust => {
                     let ty = self.m.ident(*pos + 1).unwrap_or("");
                     *pos += 2;
-                    if let Val::Num(n, _) = v {
+                    if let Val::Num(n, k) = v {
                         v = match ty {
                             "f64" | "f32" => Val::Num(n, Num::Real),
-                            t if t.starts_with('u') => Val::Num(n.max(0.0).trunc(), Num::Uint),
-                            t if t.starts_with('i') => Val::Num(n.trunc(), Num::Int),
-                            _ => Val::Num(n, Num::Int),
+                            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => {
+                                if k == Num::Real {
+                                    Val::Num(n.max(0.0).trunc(), Num::Uint)
+                                } else if n < 0.0 {
+                                    Val::Tainted
+                                } else {
+                                    Val::Num(n.trunc(), Num::Uint)
+                                }
+                            }
+                            "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => {
+                                Val::Num(n.trunc(), Num::Int)
+                            }
+                            _ => Val::Tainted,
                         };
                     }
+                }
+                "as" if self.m.lang == Lang::Web => {
+                    *pos += 2;
                 }
                 _ => break,
             }
@@ -654,6 +750,7 @@ impl<'m, 'a> Eval<'m, 'a> {
             Num::Int
         };
         match name {
+            "as_ref" | "into" if matches!(v, Val::Str(_)) => return None,
             "clone" | "to_owned" | "copied" | "cloned" | "as_ref" | "as_deref" | "as_mut"
             | "into" | "unwrap" | "expect" | "iter" | "into_iter" | "to_vec" | "as_slice"
             | "collect" | "borrow" | "as_str" | "to_string" | "copy" | "toString"
@@ -685,7 +782,7 @@ impl<'m, 'a> Eval<'m, 'a> {
         match v {
             Val::Num(n, k) => number_method(*n, *k, name, args),
             Val::Str(s) => string_method(s, name, args, size, self.m.lang),
-            Val::Empty => match name {
+            Val::Empty | Val::EmptyMap => match name {
                 "len" | "count" | "sum" => Some(Val::Num(0.0, size)),
                 "is_empty" => Some(Val::Bool(true)),
                 "first" | "last" | "max" | "min" | "next" | "get" | "pop" => Some(Val::Nil),
@@ -715,7 +812,8 @@ fn number_method(n: f64, k: Num, name: &str, args: &[Val]) -> Option<Val> {
         "is_finite" => Val::Bool(n.is_finite()),
         "is_infinite" => Val::Bool(n.is_infinite()),
         "is_normal" => Val::Bool(n.is_normal()),
-        "is_positive" | "is_sign_positive" => Val::Bool(n > 0.0),
+        "is_positive" => Val::Bool(n > 0.0),
+        "is_sign_positive" => Val::Bool(n.is_sign_positive()),
         // IEEE-754: `f64::max`/`min` drop a NaN operand, `clamp` keeps it.
         "max" => Val::Num(n.max(arg(0)?), k),
         "min" => Val::Num(n.min(arg(0)?), k),
@@ -965,6 +1063,10 @@ pub struct Replay<'m, 'a> {
     site: usize,
     env: Env<'a>,
     tainted: bool,
+    depth: usize,
+    in_loop: bool,
+    scopes: Vec<HashMap<&'a str, Option<Val>>>,
+    free_assumptions: HashSet<&'a str>,
 }
 
 const EXITS: &[&str] = &[
@@ -992,6 +1094,10 @@ pub fn replay<'a>(m: &Module<'a>, body: Range, site: usize, env: Env<'a>) -> Arr
         site,
         env,
         tainted: false,
+        depth: 0,
+        in_loop: false,
+        scopes: Vec::new(),
+        free_assumptions: HashSet::new(),
     };
     let step = r.walk(body.0, body.1);
     let reach = match step {
@@ -1021,6 +1127,78 @@ impl<'a> Replay<'_, 'a> {
             self.env.remove(name);
         } else {
             self.env.insert(name, v);
+        }
+    }
+
+    /// Block-scoped declaration: remember any outer binding so exiting the block restores it.
+    fn declare(&mut self, name: &'a str, v: Val) {
+        if let Some(frame) = self.scopes.last_mut() {
+            frame
+                .entry(name)
+                .or_insert_with(|| self.env.get(name).cloned());
+        }
+        self.set(name, v);
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if let Some(frame) = self.scopes.pop() {
+            for (name, old) in frame {
+                match old {
+                    Some(v) => {
+                        self.env.insert(name, v);
+                    }
+                    None => {
+                        self.env.remove(name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_scoped(&mut self, lo: usize, hi: usize) -> Step {
+        self.push_scope();
+        let step = self.walk(lo, hi);
+        if step != Step::Arrived {
+            self.pop_scope();
+        }
+        step
+    }
+
+    fn contains_exit(&self, r: Range) -> bool {
+        (r.0..r.1).any(|i| self.m.ident(i).is_some_and(|t| EXITS.contains(&t)))
+    }
+
+    /// Track free variables constrained by skipped/required `Tri::Free` guards.
+    /// Re-constraining the same free variable across guards may be unsatisfiable, so taint it.
+    fn record_free_guard(&mut self, c: Range) {
+        let mut names = Vec::new();
+        for i in c.0..c.1.min(self.m.toks.len()) {
+            let Some(name) = self.m.ident(i) else {
+                continue;
+            };
+            if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
+                || self.env.contains_key(name)
+                || is_keyword(name)
+                || matches!(
+                    name,
+                    "true" | "false" | "True" | "False" | "None" | "nil" | "null" | "undefined"
+                )
+            {
+                continue;
+            }
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if names.iter().any(|n| self.free_assumptions.contains(n)) {
+            self.tainted = true;
+        }
+        for n in names {
+            self.free_assumptions.insert(n);
         }
     }
 
@@ -1075,11 +1253,26 @@ impl<'a> Replay<'_, 'a> {
                 self.tainted = true;
                 None
             }
+            (Tri::Free, r) => {
+                self.record_free_guard(r);
+                None
+            }
             _ => None,
         }
     }
 
     fn pattern(&mut self, r: Range, v: &Val) -> Tri {
+        if self.depth >= MAX_REC {
+            self.tainted = true;
+            return Tri::Unknown;
+        }
+        self.depth += 1;
+        let out = self.pattern_inner(r, v);
+        self.depth -= 1;
+        out
+    }
+
+    fn pattern_inner(&mut self, r: Range, v: &Val) -> Tri {
         let (mut lo, hi) = r;
         while lo < hi && matches!(self.m.text(lo), "&" | "ref" | "mut" | "|") {
             lo += 1;
@@ -1093,7 +1286,18 @@ impl<'a> Replay<'_, 'a> {
             _ => Tri::Unknown,
         };
         let verdict = |b: bool| if b { Tri::True } else { Tri::False };
-        let bars: Vec<usize> = (lo..hi).filter(|&i| self.m.text(i) == "|").collect();
+        let mut bars = Vec::new();
+        {
+            let mut depth = 0i32;
+            for i in lo..hi {
+                match self.m.text(i) {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    "|" if depth == 0 => bars.push(i),
+                    _ => {}
+                }
+            }
+        }
         if !bars.is_empty() {
             let mut best = Tri::False;
             let mut from = lo;
@@ -1117,7 +1321,11 @@ impl<'a> Replay<'_, 'a> {
                     vague
                 };
             }
-            "Some" | "Ok" if self.m.text(lo + 1) == "(" => {
+            "Some" | "Ok"
+                if self.m.text(lo + 1) == "("
+                    && close_of(&self.m.toks, lo + 1) == Some(hi)
+                    && lo + 2 < hi =>
+            {
                 if *v == Val::Nil {
                     return Tri::False;
                 }
@@ -1131,13 +1339,64 @@ impl<'a> Replay<'_, 'a> {
             }
             _ => {}
         }
-        if let Some(range) = (lo..hi).find(|&i| matches!(self.m.text(i), ".." | "..=")) {
-            let from = self.eval((lo, range));
-            let to = self.eval((range + 1, hi));
+        let range = {
+            let mut depth = 0i32;
+            let mut found = None;
+            for i in lo..hi {
+                match self.m.text(i) {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    ".." | "..=" if depth == 0 => {
+                        found = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            found
+        };
+        if let Some(range) = range {
+            let has_from = lo < range;
+            let has_to = range + 1 < hi;
+            let from = if has_from {
+                self.eval((lo, range))
+            } else {
+                Val::Free
+            };
+            let to = if has_to {
+                self.eval((range + 1, hi))
+            } else {
+                Val::Free
+            };
             if let Val::Num(n, _) = v {
-                let above = !matches!(from, Val::Num(a, _) if *n < a);
+                if n.is_nan() {
+                    return Tri::False;
+                }
+                let above = if has_from {
+                    match from {
+                        Val::Num(a, _) if !a.is_nan() => *n >= a,
+                        Val::Num(..) => return Tri::False,
+                        _ => return vague,
+                    }
+                } else {
+                    true
+                };
                 let inclusive = self.m.text(range) == "..=";
-                let below = !matches!(to, Val::Num(b, _) if *n > b || (!inclusive && *n == b));
+                let below = if has_to {
+                    match to {
+                        Val::Num(b, _) if !b.is_nan() => {
+                            if inclusive {
+                                *n <= b
+                            } else {
+                                *n < b
+                            }
+                        }
+                        Val::Num(..) => return Tri::False,
+                        _ => return vague,
+                    }
+                } else {
+                    true
+                };
                 return verdict(above && below);
             }
             return vague;
@@ -1147,7 +1406,7 @@ impl<'a> Replay<'_, 'a> {
             && name.starts_with(|c: char| c.is_lowercase() || c == '_')
             && !matches!(name, "true" | "false")
         {
-            self.set(name, v.clone());
+            self.declare(name, v.clone());
             return Tri::True;
         }
         let literal = self.eval((lo, hi));
@@ -1166,7 +1425,7 @@ impl<'a> Replay<'_, 'a> {
                 } else {
                     Val::Tainted
                 };
-                self.set(name, bound);
+                self.declare(name, bound);
             }
         }
         vague
@@ -1225,14 +1484,25 @@ impl<'a> Replay<'_, 'a> {
     }
 
     fn walk(&mut self, lo: usize, hi: usize) -> Step {
+        if self.depth >= MAX_REC {
+            self.tainted = true;
+            return Step::Arrived;
+        }
+        self.depth += 1;
+        let step = self.walk_inner(lo, hi);
+        self.depth -= 1;
+        step
+    }
+
+    fn walk_inner(&mut self, lo: usize, hi: usize) -> Step {
         let mut i = lo;
         while i < hi {
+            if i == self.site {
+                return Step::Arrived;
+            }
             let head = self.m.text(i);
             match head {
                 ";" | "," | "}" => {
-                    if i == self.site {
-                        return Step::Arrived;
-                    }
                     i += 1;
                     continue;
                 }
@@ -1269,7 +1539,7 @@ impl<'a> Replay<'_, 'a> {
                         && let Some(close) = close_of(&self.m.toks, open)
                     {
                         if self.has((i, close)) {
-                            return self.walk(open + 1, close - 1);
+                            return self.walk_scoped(open + 1, close - 1);
                         }
                         i = close;
                         continue;
@@ -1281,13 +1551,13 @@ impl<'a> Replay<'_, 'a> {
                         && close <= hi
                     {
                         if self.has((open, close)) {
-                            return self.walk(open + 1, close - 1);
+                            return self.walk_scoped(open + 1, close - 1);
                         }
                         if self.has((i, open)) {
                             return self.enter(i, open);
                         }
                         if !matches!(head, "except" | "catch") {
-                            match self.walk(open + 1, close - 1) {
+                            match self.walk_scoped(open + 1, close - 1) {
                                 Step::Passed => {}
                                 // `try { return f() }` can still fall through its handler.
                                 Step::Blocked(_) if head == "try" => {}
@@ -1313,6 +1583,17 @@ impl<'a> Replay<'_, 'a> {
     }
 
     fn chain(&mut self, chain: &Chain, k: usize) -> Step {
+        if self.depth >= MAX_REC {
+            self.tainted = true;
+            return Step::Arrived;
+        }
+        self.depth += 1;
+        let step = self.chain_inner(chain, k);
+        self.depth -= 1;
+        step
+    }
+
+    fn chain_inner(&mut self, chain: &Chain, k: usize) -> Step {
         let Some((cond, body)) = chain.branches.get(k) else {
             return Step::Passed;
         };
@@ -1323,29 +1604,46 @@ impl<'a> Replay<'_, 'a> {
                     return self.enter(c.0, c.1);
                 }
                 let take = self.has(*body);
+                self.push_scope();
                 if let Some(step) = self.require(*c, take) {
+                    self.pop_scope();
                     return step;
                 }
                 if !take {
+                    self.pop_scope();
                     return self.chain(chain, k + 1);
                 }
+                let step = self.walk(body.0, body.1);
+                if step != Step::Arrived {
+                    self.pop_scope();
+                }
+                return step;
             }
-            return self.walk(body.0, body.1);
+            return self.walk_scoped(body.0, body.1);
         }
         let Some(c) = cond else {
-            return self.walk(body.0, body.1);
+            return self.walk_scoped(body.0, body.1);
         };
         let saved = self.env.clone();
+        self.push_scope();
         match self.condition(*c) {
-            Tri::True => match self.walk(body.0, body.1) {
-                Step::Blocked(_) => Step::Blocked(self.line(c.0)),
-                done => done,
-            },
+            Tri::True => {
+                let step = self.walk(body.0, body.1);
+                if step != Step::Arrived {
+                    self.pop_scope();
+                }
+                match step {
+                    Step::Blocked(_) => Step::Blocked(self.line(c.0)),
+                    done => done,
+                }
+            }
             Tri::False => {
+                self.pop_scope();
                 self.env = saved;
                 self.chain(chain, k + 1)
             }
             Tri::Unknown => {
+                self.pop_scope();
                 if self.exits(*body) {
                     self.tainted = true;
                 }
@@ -1355,23 +1653,41 @@ impl<'a> Replay<'_, 'a> {
             }
             Tri::Free => {
                 // The condition is ours to choose: skip the branch, or take it when skipping blocks.
-                // A later test of the same condition would undo that choice, so whatever the
-                // branch assigns is no longer known.
+                // A later test of the same free variable could undo that choice, so track assumptions.
+                let branch_exits = self.contains_exit(*body);
                 let entered = std::mem::replace(&mut self.env, saved);
-                let was = self.tainted;
+                let saved_scope = self.scopes.pop();
+                let was_tainted = self.tainted;
+                let saved_free = self.free_assumptions.clone();
+                if branch_exits {
+                    self.record_free_guard(*c);
+                }
                 self.taint_writes(*body);
                 let skipped = self.chain(chain, k + 1);
                 if skipped == Step::Passed {
                     return skipped;
                 }
                 self.env = entered;
-                self.tainted = was;
-                self.walk(body.0, body.1)
+                self.tainted = was_tainted;
+                self.free_assumptions = saved_free;
+                self.record_free_guard(*c);
+                if let Some(frame) = saved_scope {
+                    self.scopes.push(frame);
+                }
+                let step = self.walk(body.0, body.1);
+                if step != Step::Arrived {
+                    self.pop_scope();
+                }
+                step
             }
         }
     }
 
     fn switch(&mut self, at: usize) -> Option<(Step, usize)> {
+        if self.depth >= MAX_REC {
+            self.tainted = true;
+            return Some((Step::Arrived, self.m.toks.len()));
+        }
         let rust = self.m.text(at) == "match";
         let open = block_open(self.m, at + 1)?;
         let close = close_of(&self.m.toks, open)?;
@@ -1386,14 +1702,21 @@ impl<'a> Replay<'_, 'a> {
         };
         let value = (subject.0 < subject.1).then(|| self.eval(subject));
         let inside = self.has((open, close));
+        let mut falling = false;
+        let mut maybe_fall = false;
         for arm in &arms {
             if self.has(arm.head) || arm.guard.is_some_and(|g| self.has(g)) {
                 self.tainted = true;
                 return Some((Step::Arrived, close));
             }
             let saved = self.env.clone();
-            let mut hit = self.arm_matches(arm, value.as_ref());
-            if let (Some(g), true) = (arm.guard, hit != Tri::False) {
+            self.push_scope();
+            let mut hit = if falling {
+                Tri::True
+            } else {
+                self.arm_matches(arm, value.as_ref())
+            };
+            if !falling && let (Some(g), true) = (arm.guard, hit != Tri::False) {
                 hit = match (hit, self.condition(g)) {
                     (_, Tri::False) => Tri::False,
                     (Tri::True, t) => t,
@@ -1403,23 +1726,53 @@ impl<'a> Replay<'_, 'a> {
             }
             if inside {
                 if self.has(arm.body) {
-                    if hit == Tri::False {
+                    if !falling && hit == Tri::False {
+                        self.pop_scope();
+                        if maybe_fall {
+                            self.tainted = true;
+                            return Some((self.walk_scoped(arm.body.0, arm.body.1), close));
+                        }
                         return Some((Step::Blocked(self.line(arm.head.0)), close));
                     }
                     self.tainted |= hit == Tri::Unknown;
-                    return Some((self.walk(arm.body.0, arm.body.1), close));
+                    let step = self.walk(arm.body.0, arm.body.1);
+                    if step != Step::Arrived {
+                        self.pop_scope();
+                    }
+                    return Some((step, close));
                 }
                 if hit == Tri::True {
+                    if self.m.lang == Lang::Web {
+                        let step = self.walk(arm.body.0, arm.body.1);
+                        self.pop_scope();
+                        if matches!(step, Step::Blocked(_)) {
+                            return Some((Step::Blocked(self.line(arm.head.0)), close));
+                        }
+                        falling = true;
+                        continue;
+                    }
+                    self.pop_scope();
                     return Some((Step::Blocked(self.line(arm.head.0)), close));
+                }
+                if self.m.lang == Lang::Web && hit != Tri::False && !self.exits(arm.body) {
+                    maybe_fall = true;
                 }
             } else if hit == Tri::True {
                 let step = self.walk(arm.body.0, arm.body.1);
+                if step != Step::Arrived {
+                    self.pop_scope();
+                }
+                if self.m.lang == Lang::Web && step == Step::Passed {
+                    falling = true;
+                    continue;
+                }
                 // A JS `break` only leaves the switch.
                 let left = !rust && matches!(step, Step::Blocked(_)) && !self.returns(arm.body);
                 return Some((if left { Step::Passed } else { step }, close));
             } else if hit == Tri::Unknown && self.exits(arm.body) {
                 self.tainted = true;
             }
+            self.pop_scope();
             self.env = saved;
             if !inside && hit != Tri::False {
                 self.taint_writes(arm.body);
@@ -1453,7 +1806,7 @@ impl<'a> Replay<'_, 'a> {
         let mut best = Tri::False;
         for (a, b) in split_commas(&self.m.toks, arm.head.0, arm.head.1, false) {
             let label = self.eval((a, b));
-            let same = Eval::new(self.m, &self.env).equal(&label, v, a, b);
+            let same = Eval::new(self.m, &self.env).equal("==", &label, v, a, b);
             match truth(&same, Lang::Rust) {
                 Tri::True => return Tri::True,
                 Tri::False => {}
@@ -1494,7 +1847,7 @@ impl<'a> Replay<'_, 'a> {
         if let Some(k) = each {
             let mut source = self.eval((k + 1, header.1));
             let mut empty = match &source {
-                Val::Empty | Val::Nil => true,
+                Val::Empty | Val::EmptyMap | Val::Nil => true,
                 Val::Str(s) => s.is_empty(),
                 _ => false,
             };
@@ -1520,15 +1873,24 @@ impl<'a> Replay<'_, 'a> {
                 Val::Num(..) if dots.is_some() => source,
                 _ => Val::Tainted,
             };
+            self.push_scope();
             for i in header.0..k {
                 if let Some(name) = self.m.ident(i) {
-                    self.set(name, bound.clone());
+                    self.declare(name, bound.clone());
                 }
             }
-            return Some((self.walk(body.0, body.1), end));
+            let prev_loop = self.in_loop;
+            self.in_loop = true;
+            let step = self.walk(body.0, body.1);
+            self.in_loop = prev_loop;
+            if step != Step::Arrived {
+                self.pop_scope();
+            }
+            return Some((step, end));
         }
         let mut cond = header;
         let first = statement_end(self.m, header.0, header.1);
+        self.push_scope();
         if first < header.1 {
             self.effect((header.0, first));
             cond = (first + 1, statement_end(self.m, first + 1, header.1));
@@ -1537,10 +1899,19 @@ impl<'a> Replay<'_, 'a> {
             if cond.0 < cond.1
                 && let Some(step) = self.require(cond, true)
             {
+                self.pop_scope();
                 return Some((step, end));
             }
-            return Some((self.walk(body.0, body.1), end));
+            let prev_loop = self.in_loop;
+            self.in_loop = true;
+            let step = self.walk(body.0, body.1);
+            self.in_loop = prev_loop;
+            if step != Step::Arrived {
+                self.pop_scope();
+            }
+            return Some((step, end));
         }
+        self.pop_scope();
         self.taint_writes(body);
         Some((Step::Passed, end))
     }
@@ -1549,6 +1920,11 @@ impl<'a> Replay<'_, 'a> {
     fn effect(&mut self, r: Range) -> Option<Step> {
         let (lo, hi) = r;
         let head = self.m.text(lo);
+        if head == "continue" && self.in_loop {
+            // Skipping iteration 0 does not prove later iterations are blocked.
+            self.tainted = true;
+            return None;
+        }
         if self.m.ident(lo).is_some_and(|t| EXITS.contains(&t)) {
             let macro_or_call = matches!(self.m.text(lo + 1), "!" | "(");
             let keyword = matches!(
@@ -1583,8 +1959,13 @@ impl<'a> Replay<'_, 'a> {
             let close = close_of(&self.m.toks, lo + 2)?;
             let parts = split_commas(&self.m.toks, lo + 3, close - 1, false);
             if let [a, b, ..] = parts[..] {
-                let same =
-                    Eval::new(self.m, &self.env).equal(&self.eval(a), &self.eval(b), a.0, b.1);
+                let same = Eval::new(self.m, &self.env).equal(
+                    "==",
+                    &self.eval(a),
+                    &self.eval(b),
+                    a.0,
+                    b.1,
+                );
                 let t = truth(&same, Lang::Rust);
                 let ok = if head == "assert_eq" { t } else { not(t) };
                 self.tainted |= ok == Tri::Unknown;
@@ -1597,7 +1978,11 @@ impl<'a> Replay<'_, 'a> {
 
     fn assign(&mut self, (lo, hi): Range) -> Option<Step> {
         let mut start = lo;
+        let mut block_decl = false;
         while start < hi && matches!(self.m.text(start), "let" | "mut" | "const" | "var" | "ref") {
+            if matches!(self.m.text(start), "let" | "const") {
+                block_decl = true;
+            }
             start += 1;
         }
         let mut eq = start;
@@ -1619,11 +2004,14 @@ impl<'a> Replay<'_, 'a> {
                 && self.m.text(lo + 2) == "map"
                 && let Some(name) = self.m.ident(lo + 1)
             {
-                self.set(name, Val::Nil);
+                self.declare(name, Val::Nil);
                 return None;
             }
             self.taint_writes((lo, hi));
             return None;
+        }
+        if self.m.text(eq) == ":=" && self.m.lang == Lang::Go {
+            block_decl = true;
         }
         let colon = (start..eq).find(|&i| self.m.text(i) == ":");
         let target = (start, colon.unwrap_or(eq));
@@ -1677,7 +2065,11 @@ impl<'a> Replay<'_, 'a> {
                     )
                 }
             };
-            self.set(name, v);
+            if block_decl {
+                self.declare(name, v);
+            } else {
+                self.set(name, v);
+            }
             return None;
         }
         let place = matches!(self.m.text(target.0 + 1), "[" | ".");
@@ -1692,7 +2084,11 @@ impl<'a> Replay<'_, 'a> {
         };
         for i in target.0..target.1 {
             if let Some(name) = self.m.ident(i) {
-                self.set(name, bound.clone());
+                if block_decl {
+                    self.declare(name, bound.clone());
+                } else {
+                    self.set(name, bound.clone());
+                }
             }
         }
         None
@@ -1700,6 +2096,17 @@ impl<'a> Replay<'_, 'a> {
 
     /// Descend into the expression `[lo, hi)` that contains the site, applying short-circuits.
     fn enter(&mut self, lo: usize, hi: usize) -> Step {
+        if self.depth >= MAX_REC {
+            self.tainted = true;
+            return Step::Arrived;
+        }
+        self.depth += 1;
+        let step = self.enter_inner(lo, hi);
+        self.depth -= 1;
+        step
+    }
+
+    fn enter_inner(&mut self, lo: usize, hi: usize) -> Step {
         let mut needs: Vec<(Range, bool)> = Vec::new();
         let mut or_start = lo;
         let mut and_start = lo;
@@ -1881,7 +2288,7 @@ impl<'a> Replay<'_, 'a> {
         if open >= 2 && self.m.text(open - 2) == "." {
             let from = receiver_start(self.m, open - 2);
             let receiver = self.eval((from, open - 2));
-            if matches!(receiver, Val::Empty | Val::Nil) {
+            if matches!(receiver, Val::Empty | Val::EmptyMap | Val::Nil) {
                 return Some(Step::Blocked(self.line(open)));
             }
             let payload = matches!(
@@ -1918,7 +2325,7 @@ impl<'a> Replay<'_, 'a> {
                         .find(|&k| matches!(self.m.text(k), "if" | "for"))
                         .unwrap_or(hi);
                     let source = self.eval((inside + 1, end));
-                    if matches!(source, Val::Empty) {
+                    if matches!(source, Val::Empty | Val::EmptyMap) {
                         return Some(Step::Blocked(self.line(i)));
                     }
                     for k in i + 1..inside {
