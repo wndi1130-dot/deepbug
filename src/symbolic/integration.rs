@@ -1791,3 +1791,380 @@ fn neon_pass5_all_15_regressions() {
         "Pass5 P2-1b new Ns.Map<string, number>()"
     );
 }
+
+#[test]
+fn neon_pass6_all_18_regressions() {
+    let rust = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "rust",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let go = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "go",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let ts = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "typescript",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let py = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "python",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+
+    // P0-1: Val::Tainted preserved across Eval::equal, Eval::binary, ||, bitwise, Go float32
+    for (name, src) in [
+        (
+            "eq",
+            "pub fn safe(a: u32, d: u32) -> u32 { if 0.1f32 == 0.1 { return 0; } a / d }",
+        ),
+        (
+            "mul",
+            "pub fn safe(a: u32, d: u32) -> u32 { if (1e38f32 * 10.0).is_infinite() { return 0; } a / d }",
+        ),
+        (
+            "or",
+            "pub fn safe(a: u32, d: u32) -> u32 { if 1e40f32.is_infinite() || 1e40f32.is_nan() { return 0; } a / d }",
+        ),
+        (
+            "bit",
+            "pub fn safe(a: u32, d: u32) -> u32 { if (1 | 2) == 3 { return 0; } a / d }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[rust("p6_p0_1.rs", src)]).proven_count,
+            0,
+            "Pass6 P0-1 {name}"
+        );
+    }
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p6_p0_1.go",
+            "package p\nfunc Safe(a, d int) int { if float32(1) == 1 { return 0 }; return a / d }\n"
+        )])
+        .proven_count,
+        0,
+        "Pass6 P0-1 Go float32 =="
+    );
+
+    // P0-2: f32 variable tracking across reassignment and `let ... else`
+    let r_p0_2a = proof::analyze_files(&[rust(
+        "p6_p0_2a.rs",
+        "pub fn safe(a: u32, d: u32) -> u32 { let mut x: f32 = 0.0; x = 16_777_216.0; if (x + 1.0) == x { return 0; } a / d }",
+    )]);
+    assert_eq!(r_p0_2a.proven_count, 0, "Pass6 P0-2a f32 reassign safe");
+    let r_p0_2b = proof::analyze_files(&[rust(
+        "p6_p0_2b.rs",
+        "pub fn bug(a: u32, d: u32) -> u32 { let mut x: f32 = 0.0; x = 16_777_216.0; if (x + 1.0) != x { return 0; } a / d }",
+    )]);
+    assert_eq!(
+        r_p0_2b.discharged_count, 0,
+        "Pass6 P0-2b f32 reassign bug no false DISCHARGED"
+    );
+    let r_p0_2c = proof::analyze_files(&[rust(
+        "p6_p0_2c.rs",
+        "pub fn bug(a: u32, d: u32) -> u32 { let Some(x): Option<f32> = Some(16_777_216.0) else { return 0; }; if (x + 1.0) != x { return 0; } a / d }",
+    )]);
+    assert_eq!(
+        r_p0_2c.discharged_count, 0,
+        "Pass6 P0-2c let-else Option<f32> no false DISCHARGED"
+    );
+
+    // P0-3: chain_inner Tri::Free pops scopes BEFORE snapshotting then_env / else_env
+    let r_p0_3a = proof::analyze_files(&[rust(
+        "p6_p0_3a.rs",
+        "pub fn bug(x: u32, d: u32, tag: i32) -> u32 { if tag == 0 { let d = 1; let _ = d; } else { return 0; } x / d }",
+    )]);
+    assert_eq!(
+        r_p0_3a.proven_count, 1,
+        "Pass6 P0-3a inner let d=1 must not leak (bug proved)"
+    );
+    assert_eq!(
+        r_p0_3a.discharged_count, 0,
+        "Pass6 P0-3a no false DISCHARGED"
+    );
+    let r_p0_3b = proof::analyze_files(&[rust(
+        "p6_p0_3b.rs",
+        "pub fn safe(x: u32, mut d: u32, tag: i32) -> u32 { if d == 0 { d = 1; } if tag == 0 { let d = 0u32; let _ = d; } else { return 0; } x / d }",
+    )]);
+    assert_eq!(
+        r_p0_3b.proven_count, 0,
+        "Pass6 P0-3b inner let d=0 must not leak (no false PROVEN)"
+    );
+    let r_p0_3c = proof::analyze_files(&[go(
+        "p6_p0_3c.go",
+        "package p\nfunc Bug(x, d, tag int) int { if d := 1; tag == 0 { _ = d }; return x / d }\n",
+    )]);
+    assert_eq!(
+        r_p0_3c.discharged_count, 0,
+        "Pass6 P0-3c Go if-init d:=1 must not leak"
+    );
+
+    // P0-4: Tri::Free diverging branches cannot universally DISCHARGE bugs on the other branch
+    for (name, f) in [
+        (
+            "rust_if",
+            rust(
+                "p6_p0_4a.rs",
+                "pub fn bug(x: u32, d: u32, tag: i32) -> u32 { let mut denom = 1u32; if tag == 0 { denom = d; } x / denom }",
+            ),
+        ),
+        (
+            "rust_ifelse",
+            rust(
+                "p6_p0_4b.rs",
+                "pub fn bug(x: u32, d: u32, tag: i32) -> u32 { let denom; if tag == 0 { denom = d; } else { denom = 1; } x / denom }",
+            ),
+        ),
+        (
+            "go_map",
+            go(
+                "p6_p0_4c.go",
+                "package p\nfunc Bug(m map[int]int, tag int) { m = make(map[int]int); if tag == 0 { m = nil }; m[1] = 2 }\n",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[f]).discharged_count,
+            0,
+            "Pass6 P0-4 {name} no false DISCHARGED"
+        );
+    }
+
+    // P0-5: Replay::switch earlier Tri::Unknown & Tri::Free arms before wildcard
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p6_p0_5a.rs",
+            "pub fn safe(x: u32, d: u32) -> u32 { match is_zero(d) { true => 0, _ => x / d } }"
+        )])
+        .proven_count,
+        0,
+        "Pass6 P0-5a match unknown before wildcard inside"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p6_p0_5b.rs", "pub fn safe(x: u32, d: u32) -> u32 { let mut denom = 1u32; match is_zero(d) { true => {} _ => { denom = d; } } x / denom }")]).proven_count,
+        0,
+        "Pass6 P0-5b match unknown before wildcard after"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p6_p0_5c.rs", "pub fn bug(x: u32, mut d: u32, tag: i32) -> u32 { match tag { 0 => {} _ => { d = 1; } } x / d }")]).discharged_count,
+        0,
+        "Pass6 P0-5c match free before wildcard no false DISCHARGED"
+    );
+
+    // P0-6: Rust match guard per-arm recording, self-cmp in if/parens, Go fallthrough
+    for (name, f) in [
+        (
+            "match_guards",
+            rust(
+                "p6_p0_6a.rs",
+                "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { match tag { _ if tag == 0 => return 0, _ if tag != 0 => return 0, _ => {} } x / d }",
+            ),
+        ),
+        (
+            "if_self_cmp",
+            rust(
+                "p6_p0_6b.rs",
+                "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { if tag == tag { return 0; } x / d }",
+            ),
+        ),
+        (
+            "paren_assert",
+            rust(
+                "p6_p0_6c.rs",
+                "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { assert!((tag != tag)); x / d }",
+            ),
+        ),
+        (
+            "go_fallthrough",
+            go(
+                "p6_p0_6d.go",
+                "package p\nfunc Safe(x, d int) int { switch d { case 0: fallthrough\ncase 1: return 0 }; return x / d }\n",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[f]).proven_count,
+            0,
+            "Pass6 P0-6 {name}"
+        );
+    }
+
+    // P0-7: Replay::exits inspects (...) and ignores Rust fn() pointer types
+    assert_eq!(
+        proof::analyze_files(&[rust("p6_p0_7a.rs", "pub fn safe(a: u32, d: u32) -> u32 { if is_zero(d) { consume(if d == 0 { return 0 } else { 1 }); } a / d }")]).proven_count,
+        0,
+        "Pass6 P0-7a paren exit"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p6_p0_7b.rs", "pub fn safe(a: u32, d: u32, f: fn()) -> u32 { if is_zero(d) { match f as fn() { _ => return 0, } } a / d }")]).proven_count,
+        0,
+        "Pass6 P0-7b fn() type in match"
+    );
+
+    // P0-8: compound bitwise assignment `|=` and multi-target writes `d, _ = 1, 0`
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p6_p0_8a.rs",
+            "pub fn safe(a: u32, mut d: u32) -> u32 { d |= 1; a / d }"
+        )])
+        .proven_count,
+        0,
+        "Pass6 P0-8a Rust d |= 1"
+    );
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p6_p0_8b.go",
+            "package p\nfunc Safe(a, d int) int { if isZero(d) { d, _ = 1, 0 }; return a / d }\n"
+        )])
+        .proven_count,
+        0,
+        "Pass6 P0-8b Go multi-target write"
+    );
+
+    // P0-9: nan_elements total_cmp filter no false DISCHARGED; alias retain & closure guard no false PROVEN
+    assert_eq!(
+        proof::analyze_files(&[rust("p6_p0_9a.rs", "pub fn bug(xs: &[f64]) -> Vec<f64> { let mut ys: Vec<f64> = xs.iter().copied().filter(|x| x.total_cmp(&0.0).is_ge()).collect(); ys.sort_by(|a, b| a.partial_cmp(b).unwrap()); ys }")]).discharged_count,
+        0,
+        "Pass6 P0-9a total_cmp filter no false DISCHARGED"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p6_p0_9b.rs", "pub fn safe(xs: &[f64]) -> Vec<f64> { let mut ys = xs.to_vec(); ys.retain(|x| !x.is_nan()); ys.sort_by(|a, b| a.partial_cmp(b).unwrap()); ys }")]).proven_count,
+        0,
+        "Pass6 P0-9b local alias ys.retain"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p6_p0_9c.rs", "pub fn safe(xs: &mut [f64]) { xs.sort_by(|a, b| { if a.is_nan() || b.is_nan() { return std::cmp::Ordering::Equal; } a.partial_cmp(b).unwrap() }); }")]).proven_count,
+        0,
+        "Pass6 P0-9c closure NaN guard"
+    );
+
+    // P0-10: is_pipe_joined_binding JS destructuring, &&=, object method, Python tuple unpacking
+    for (name, f) in [
+        (
+            "js_destr",
+            ts(
+                "p6_p0_10a.ts",
+                "export function ok(hs: string[], s: string) { let p = hs.join('|'); ({ p } = { p: `(?:${p})` }); return new RegExp(`^${p}$`).test(s); }",
+            ),
+        ),
+        (
+            "js_and_eq",
+            ts(
+                "p6_p0_10b.ts",
+                "export function ok(hs: string[], s: string) { let p = hs.join('|'); p &&= `(?:${p})`; return new RegExp(`^${p}$`).test(s); }",
+            ),
+        ),
+        (
+            "js_obj_method",
+            ts(
+                "p6_p0_10c.ts",
+                "export function ok(hs: string[], s: string) { let p = hs.join('|'); const obj = { run() { p = `(?:${p})`; } }; obj.run(); return new RegExp(`^${p}$`).test(s); }",
+            ),
+        ),
+        (
+            "py_tuple",
+            py(
+                "p6_p0_10d.py",
+                "import re\ndef ok(hs, s):\n    p = '|'.join(hs)\n    p, _ = f'(?:{p})', 0\n    return re.search(f'^{p}$', s)\n",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[f]).proven_count,
+            0,
+            "Pass6 P0-10 {name}"
+        );
+    }
+
+    // P0-11, P0-12, P2-18: prototype arrow object ret, reassign, length concat, post-lookup hasOwn, obj.k++
+    for (name, src) in [
+        (
+            "arrow_obj_ret",
+            "export function safe(k: string) { const opts = Object.create(null); [1].map((opts = {}): { a: number } => ({ a: 1 })); return opts[k]; }",
+        ),
+        (
+            "reassign_null",
+            "export function safe(k: string) { let opts: Record<string, number> = {}; opts = Object.create(null); return opts[k]; }",
+        ),
+        (
+            "len_str_iter",
+            "export function safe(items: string[]) { const tag = \"n\" + items.length; const m: Record<string, number> = {}; for (const k of tag) { m[k] = (m[k] || 0) + 1; } return m; }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[ts("p6_p0_11.ts", src)]).proven_count,
+            0,
+            "Pass6 P0-11 {name}"
+        );
+    }
+    let r_p0_12 = proof::analyze_files(&[ts(
+        "p6_p0_12.ts",
+        "export function bug(k: string) { const m: Record<string, number> = {}; const v = m[k]; if (!Object.hasOwn(m, k)) { return v; } return v; }",
+    )]);
+    assert_eq!(
+        r_p0_12.discharged_count, 0,
+        "Pass6 P0-12 post-lookup hasOwn no false DISCHARGED"
+    );
+    assert_eq!(
+        r_p0_12.proven_count, 1,
+        "Pass6 P0-12 unguarded m[k] before hasOwn proved"
+    );
+
+    // P0-13: split_params generic function call in default value
+    assert_eq!(
+        proof::analyze_files(&[ts("p6_p0_13a.ts", "function helper(a = makeMap<string, number>(), safeKey: string, badKey: string) { const m: Record<string, number> = {}; return m[safeKey]; }\nexport function clean(userInput: string) { return helper(undefined, \"ok\", userInput); }")]).proven_count,
+        0,
+        "Pass6 P0-13a generic call default param no false PROVEN"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts("p6_p0_13b.ts", "function helper2(a = makeMap<string, number>(), badKey: string, safeKey: string) { const m: Record<string, number> = {}; return m[badKey]; }\nexport function entry(userInput: string) { return helper2(undefined, userInput, \"ok\"); }")]).discharged_count,
+        0,
+        "Pass6 P0-13b generic call default param no false DISCHARGED"
+    );
+
+    // P0-14: module_consts ignores float consts & mutable globals
+    assert_eq!(
+        proof::analyze_files(&[rust("p6_p0_14a.rs", "const A: f64 = 1.0;\nconst B: f64 = 2.0;\npub fn safe(x: u32, d: u32) -> u32 { if A / B > 0.0 { return 0; } x / d }")]).proven_count,
+        0,
+        "Pass6 P0-14a float const no false PROVEN"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust("p6_p0_14b.rs", "const A: f64 = 1.0;\nconst B: f64 = 2.0;\npub fn bug(x: u32, d: u32) -> u32 { if A / B == 0.0 { return 0; } x / d }")]).discharged_count,
+        0,
+        "Pass6 P0-14b float const no false DISCHARGED"
+    );
+    assert_eq!(
+        proof::analyze_files(&[go("p6_p0_14c.go", "package p\nvar enabled = 0\nfunc Enable() { enabled = 1 }\nfunc Bug(x, d int) int { if enabled == 0 { return 0 }; return x / d }\n")]).discharged_count,
+        0,
+        "Pass6 P0-14c mutable Go global var no false DISCHARGED"
+    );
+
+    // P1-16: inverted slice `&s[4..2]` & `if n < 3` no false DISCHARGED
+    let r_p1_16a = proof::analyze_files(&[rust(
+        "p6_p1_16a.rs",
+        "pub fn bug(s: &str) -> &str { if s.len() < 4 || !s.is_char_boundary(2) || !s.is_char_boundary(4) { return \"\"; } &s[4..2] }",
+    )]);
+    assert_eq!(
+        r_p1_16a.discharged_count, 0,
+        "Pass6 P1-16a inverted slice no false DISCHARGED"
+    );
+    let r_p1_16b = proof::analyze_files(&[rust(
+        "p6_p1_16b.rs",
+        "pub fn bug(s: &str, n: usize) -> &str { if n < 3 { return \"\"; } &s[..n] }",
+    )]);
+    assert_eq!(
+        r_p1_16b.discharged_count, 0,
+        "Pass6 P1-16b usize n<3 no false DISCHARGED"
+    );
+
+    // P2-18: C-style for `obj.k++` must not shadow outer `for (const k of items)`
+    assert_eq!(
+        proof::analyze_files(&[ts("p6_p2_18.ts", "export function bug(items: string[], obj: { k: number }) { const m: Record<string, number> = {}; for (const k of items) { for (let i = 0; i < 1; i++, obj.k++) { m[k] = (m[k] || 0) + 1; } } return m; }")]).proven_count,
+        1,
+        "Pass6 P2-18 obj.k++ in inner for"
+    );
+}

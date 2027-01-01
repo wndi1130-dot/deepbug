@@ -55,6 +55,22 @@ impl Func<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConstVal {
+    Int(f64),
+    Real(f64),
+    Opaque,
+}
+
+impl ConstVal {
+    pub fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::Int(n) | Self::Real(n) => Some(n),
+            Self::Opaque => None,
+        }
+    }
+}
+
 pub struct Module<'a> {
     pub rel: &'a str,
     pub tag: &'static str,
@@ -62,8 +78,9 @@ pub struct Module<'a> {
     pub lines: &'a [String],
     pub toks: Vec<Tok<'a>>,
     pub funcs: Vec<Func<'a>>,
-    /// Module-level numeric constants (`const MAX: usize = 80`).
-    pub consts: HashMap<&'a str, f64>,
+    /// Module-level constants and globals (`Int`/`Real` for immutable `const` literals, `Opaque` for
+    /// `f32`, non-literal consts, and mutable `static`/`var`/`let` globals so they taint rather than becoming `Free`).
+    pub consts: HashMap<&'a str, ConstVal>,
     /// Token positions of every identifier, ascending.
     places: HashMap<&'a str, Vec<usize>>,
 }
@@ -105,13 +122,15 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
             "<" if allow_angles
                 && depth == 0
                 && (in_type
-                    || (in_default_type && {
-                        // Only treat `<` as a generic opener inside a default value if a balanced `>`
-                        // actually closes it before the parameter list ends (avoids `x as Score < y`).
+                    || (in_default && {
+                        // Treat `<` inside a default value as a generic type-argument opener when
+                        // a balanced `>` closes it with no top-level operators/assignments inside,
+                        // and either `in_default_type` is active (`as`/`satisfies`/`new`) OR `(`
+                        // immediately follows `>` (generic call like `makeMap<string, number>()`).
                         let mut d = 0i32;
                         let mut ad = 0i32;
-                        let mut matched = false;
-                        for t2 in &toks[i..hi] {
+                        let mut close_idx = None;
+                        for (off, t2) in toks[i..hi].iter().enumerate() {
                             if t2.kind != Kind::Punct {
                                 continue;
                             }
@@ -127,15 +146,22 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
                                 ">" if d == 0 => {
                                     ad -= 1;
                                     if ad == 0 {
-                                        matched = true;
+                                        close_idx = Some(i + off);
                                         break;
                                     }
                                 }
-                                "=" | ";" if d == 0 => break,
+                                "=" | ";" | "==" | "!=" | "===" | "!==" | "<=" | ">=" | "&&"
+                                | "||" | "+" | "-" | "*" | "/"
+                                    if d == 0 =>
+                                {
+                                    break;
+                                }
                                 _ => {}
                             }
                         }
-                        matched
+                        close_idx.is_some_and(|ci| {
+                            in_default_type || toks.get(ci + 1).is_some_and(|n| n.is("("))
+                        })
                     })) =>
             {
                 angle_depth += 1;
@@ -941,35 +967,73 @@ pub fn parse_num(text: &str) -> Option<f64> {
     body.parse::<f64>().ok()
 }
 
-fn module_consts<'a>(toks: &[Tok<'a>], funcs: &[Func<'a>]) -> HashMap<&'a str, f64> {
+fn module_consts<'a>(toks: &[Tok<'a>], funcs: &[Func<'a>]) -> HashMap<&'a str, ConstVal> {
     let mut out = HashMap::new();
     for (i, t) in toks.iter().enumerate() {
-        if t.kind != Kind::Num || i < 2 {
-            continue;
-        }
-        let single = toks
-            .get(i + 1)
-            .is_none_or(|n| n.is(";") || n.is(")") || n.line > t.line);
-        if !single || !(toks[i - 1].is("=") || toks[i - 1].is(":=")) {
+        if i < 2 || !(t.is("=") || t.is(":=")) {
             continue;
         }
         if funcs.iter().any(|f| f.contains(i)) {
             continue;
         }
-        // Walk left over `NAME`, `NAME: usize` or `NAME int`; the leftmost word is the name.
+        // Walk left on the same line to identify `const`/`static`/`var`/`let` and binding name.
         let mut name = None;
-        for left in toks[..i - 1].iter().rev() {
-            let keyword = matches!(
-                left.text,
-                "const" | "static" | "mut" | "let" | "var" | "pub"
-            );
-            if left.line != t.line || keyword || !(left.is_ident() || left.is(":")) {
+        let mut saw_const = false;
+        let mut saw_mutable_kw = false;
+        let mut is_f32_ty = false;
+        let mut is_f64_ty = false;
+        for left in toks[..i].iter().rev() {
+            if left.line != t.line {
                 break;
             }
-            name = left.is_ident().then_some(left.text);
+            match left.text {
+                "const" => {
+                    saw_const = true;
+                    break;
+                }
+                "static" | "mut" | "let" | "var" => {
+                    saw_mutable_kw = true;
+                    break;
+                }
+                "pub" | "export" => break,
+                "f32" | "float32" => is_f32_ty = true,
+                "f64" | "float64" => is_f64_ty = true,
+                _ if left.is_ident() => name = Some(left.text),
+                _ if left.is(":") => {}
+                _ => break,
+            }
         }
-        if let (Some(name), Some(value)) = (name, parse_num(t.text)) {
-            out.insert(name, value);
+        let Some(name) = name else {
+            continue;
+        };
+        let Some(rhs) = toks.get(i + 1) else {
+            continue;
+        };
+        let single_num = rhs.kind == Kind::Num
+            && toks
+                .get(i + 2)
+                .is_none_or(|n| n.is(";") || n.is(")") || n.line > rhs.line);
+        if saw_const && !saw_mutable_kw && single_num && t.is("=") {
+            let is_f32_lit = rhs.text.ends_with("f32");
+            let is_float_lit = rhs.text.contains('.')
+                || rhs.text.contains('e')
+                || rhs.text.contains('E')
+                || rhs.text.ends_with("f64");
+            if is_f32_ty || is_f32_lit {
+                out.insert(name, ConstVal::Opaque);
+            } else if let Some(value) = parse_num(rhs.text) {
+                if is_f64_ty || is_float_lit {
+                    out.insert(name, ConstVal::Real(value));
+                } else {
+                    out.insert(name, ConstVal::Int(value));
+                }
+            } else {
+                out.insert(name, ConstVal::Opaque);
+            }
+        } else if saw_const || saw_mutable_kw || single_num {
+            // Mutable module globals (`var enabled = 0`, `static ...`, Python top-level globals)
+            // and non-literal `const` declarations are opaque (tainted), NEVER `Val::Free`!
+            out.insert(name, ConstVal::Opaque);
         }
     }
     out
@@ -1091,7 +1155,7 @@ mod tests {
                 assert!(m.funcs[0].params[1].optional);
                 assert_eq!(m.funcs[1].owner, Some("Foo"));
                 assert_eq!(m.funcs[2].params[0].class, Ty::FloatSeq);
-                assert_eq!(m.consts.get("MAX"), Some(&80.0));
+                assert_eq!(m.consts.get("MAX"), Some(&ConstVal::Int(80.0)));
             },
         );
         with_module(

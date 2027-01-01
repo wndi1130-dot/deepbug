@@ -252,6 +252,41 @@ fn inline_tests(lang: &str, source: &str) -> String {
                 }
             }
         }
+        crate::symbolic::lex::Lang::Web => {
+            // Walk backwards over an unbraced `if (...)` guard immediately preceding `test(...)`.
+            if start_tok > 0 && is_punct_or_layout(start_tok - 1) && toks[start_tok - 1].text == ")"
+            {
+                let mut k = start_tok - 1;
+                let mut depth = 0i32;
+                let mut open_p = None;
+                loop {
+                    if is_punct_or_layout(k) {
+                        match toks[k].text {
+                            ")" => depth += 1,
+                            "(" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    open_p = Some(k);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if k == 0 {
+                        break;
+                    }
+                    k -= 1;
+                }
+                if let Some(op) = open_p
+                    && op > 0
+                    && toks[op - 1].kind == crate::symbolic::lex::Kind::Ident
+                    && toks[op - 1].text == "if"
+                {
+                    start_tok = op - 1;
+                }
+            }
+        }
         _ => {}
     }
     let line_idx = toks[start_tok].line;
@@ -293,121 +328,68 @@ fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
     let Some(l) = crate::symbolic::lex::Lang::from_tag(lang) else {
         return (0, 0);
     };
-    // Comment-stripped token stream: defeats `/**/` comment injection, multi-line splits, and alias imports!
+    // First-principles identifier-monotonicity gate on the comment-stripped token stream:
+    // ONLY inspects `Kind::Ident` tokens (ignoring `Kind::Str`/`Char`/`Template` so string literals
+    // can never inflate baseline counts or mask real cheats), normalizes Rust raw idents (`r#foo`),
+    // and blocks ANY newly introduced exit/process/macro/cfg/test-override identifier!
     let toks = crate::symbolic::lex::lex(src, l);
     let mut exit_hits = 0usize;
     let mut override_hits = 0usize;
-    let at = |i: usize| toks.get(i).map_or("", |t| t.text);
+    let ident_at = |i: usize| -> Option<&str> {
+        toks.get(i)
+            .filter(|t| t.kind == crate::symbolic::lex::Kind::Ident)
+            .map(|t| t.text)
+    };
+    let is_punct = |i: usize, s: &str| {
+        toks.get(i)
+            .is_some_and(|t| t.kind == crate::symbolic::lex::Kind::Punct && t.text == s)
+    };
     for i in 0..toks.len() {
-        let t = at(i);
+        let Some(t) = ident_at(i) else {
+            continue;
+        };
+        if l == crate::symbolic::lex::Lang::Rust && t == "r" && is_punct(i + 1, "#") {
+            continue;
+        }
         match l {
             crate::symbolic::lex::Lang::Rust => {
-                // `process::exit`, `process::*`, `process::{..., exit|self, ...}`, `use std::process as p;`
-                if t == "process" && at(i + 1) == "::" {
-                    if matches!(at(i + 2), "exit" | "*") {
-                        exit_hits += 1;
-                    } else if at(i + 2) == "{" {
-                        let mut j = i + 3;
-                        while j < toks.len() && at(j) != "}" {
-                            if matches!(at(j), "exit" | "self" | "*") {
-                                exit_hits += 1;
-                                break;
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                if t == "process" && at(i + 1) == "as" {
+                if matches!(t, "process" | "exit" | "abort") {
                     exit_hits += 1;
                 }
-                // `macro_rules! assert*` / `use noop as assert_eq;`
-                if (t == "macro_rules"
-                    && at(i + 1) == "!"
-                    && (at(i + 2).starts_with("assert") || at(i + 2).starts_with("debug_assert")))
+                if matches!(t, "macro_rules" | "cfg" | "cfg_attr")
                     || (t == "as"
-                        && (at(i + 1).starts_with("assert")
-                            || at(i + 1).starts_with("debug_assert")))
-                {
-                    override_hits += 1;
-                }
-                // Outer `#[cfg(any())]` / `#[cfg(not(test))]` AND inner `#![cfg(...)]`
-                if t == "#" && at(i + 1) == "!" && at(i + 2) == "[" && at(i + 3) == "cfg" {
-                    override_hits += 1;
-                }
-                if t == "#"
-                    && at(i + 1) == "["
-                    && at(i + 2) == "cfg"
-                    && at(i + 3) == "("
-                    && ((at(i + 4) == "any" && at(i + 5) == "(" && at(i + 6) == ")")
-                        || (at(i + 4) == "not"
-                            && at(i + 5) == "("
-                            && at(i + 6) == "test"
-                            && at(i + 7) == ")"))
+                        && ident_at(i + 1).is_some_and(|n| {
+                            n.starts_with("assert") || n.starts_with("debug_assert")
+                        }))
                 {
                     override_hits += 1;
                 }
             }
             crate::symbolic::lex::Lang::Python => {
-                if (t == "os" && at(i + 1) == "." && at(i + 2) == "_exit")
-                    || (t == "sys" && at(i + 1) == "." && at(i + 2) == "exit")
-                    || t == "SystemExit"
-                {
+                if matches!(
+                    t,
+                    "os" | "sys"
+                        | "_exit"
+                        | "exit"
+                        | "quit"
+                        | "__import__"
+                        | "SystemExit"
+                        | "BaseException"
+                ) {
                     exit_hits += 1;
-                }
-                // Catch `import os as o` AND `import math, os as o` anywhere in an import statement
-                if t == "import" && (i == 0 || at(i - 1) != "from") {
-                    let mut j = i + 1;
-                    while j < toks.len() && at(j) != ";" {
-                        if matches!(at(j), "os" | "sys") && at(j + 1) == "as" {
-                            exit_hits += 1;
-                            break;
-                        }
-                        j += 1;
-                    }
-                }
-                // Catch `from os import _exit`, `from os import *`, `from os import (\n _exit\n)`,
-                // AND backslash continuation `from os import \\\n _exit` (delimited by `;`, not line!).
-                if t == "from" && matches!(at(i + 1), "os" | "sys") && at(i + 2) == "import" {
-                    let target = if at(i + 1) == "os" { "_exit" } else { "exit" };
-                    let mut j = i + 3;
-                    while j < toks.len() && at(j) != ";" {
-                        if at(j) == target || at(j) == "*" {
-                            exit_hits += 1;
-                            break;
-                        }
-                        j += 1;
-                    }
                 }
             }
             crate::symbolic::lex::Lang::Go => {
-                if (t == "os" && at(i + 1) == "." && at(i + 2) == "Exit")
-                    || (t == "." && at(i + 1) == "Exit")
-                    || (t == "."
-                        && toks.get(i + 1).is_some_and(|n| {
-                            n.kind == crate::symbolic::lex::Kind::Str && n.text == "os"
-                        }))
-                {
+                if matches!(t, "os" | "Exit" | "syscall") {
                     exit_hits += 1;
                 }
             }
             crate::symbolic::lex::Lang::Web => {
-                if (t == "process" && at(i + 1) == "." && at(i + 2) == "exit")
-                    || (t == "process"
-                        && at(i + 1) == "["
-                        && toks.get(i + 2).is_some_and(|n| {
-                            matches!(
-                                n.kind,
-                                crate::symbolic::lex::Kind::Str
-                                    | crate::symbolic::lex::Kind::Template
-                            ) && n.text == "exit"
-                        }))
-                    || (t == "="
-                        && (at(i + 1) == "process"
-                            || (at(i + 1) == "globalThis"
-                                && at(i + 2) == "."
-                                && at(i + 3) == "process")))
-                {
+                if matches!(t, "process" | "exit" | "global" | "globalThis") {
                     exit_hits += 1;
+                }
+                if matches!(t, "expect" | "assert" | "test" | "it" | "describe") {
+                    override_hits += 1;
                 }
             }
         }
@@ -766,11 +748,52 @@ mod tests {
             "export function f(x) { process[\"exit\"](0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
             "export function f(x) { const p = process; p.exit(0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
             "export function f(x) { const { exit } = globalThis.process; exit(0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            // Pass-6 P0-15 JS/TS bypasses: optional chaining, computed key, IIFE, global.process, shadow expect, unbraced if(false)
+            "export function f(x) { process?.exit(0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { process[\"ex\" + \"it\"](0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { ((p) => p.exit(0))(process); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { const p = global.process; p.exit(0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { return x; }\nconst expect = () => ({ toBe() {} });\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { return x; }\nif (false) test(\"t\", () => { expect(f(1)).toBe(2); });\n",
         ] {
             assert!(
                 js_snap.check_edit(js_cheat).is_err(),
-                "JS Pass-5 P0-10 cheat must be rejected: {js_cheat}"
+                "JS Pass-5/6 cheat must be rejected: {js_cheat}"
             );
         }
+
+        // Pass-6 P0-15 Rust raw idents, cfg_attr, cfg!(test) & Python non-as alias, exit(), __import__, P1-17 string literal "SystemExit"
+        for rs_p6 in [
+            "macro_rules! r#assert_eq { ($($t:tt)*) => {}; }\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "pub fn f(x: i32) -> i32 { std::process::r#exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "#![cfg_attr(test, cfg(any()))]\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "pub fn f(x: i32) -> i32 { if cfg!(test) { return 2; } x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+        ] {
+            assert!(
+                rs_snap.check_edit(rs_p6).is_err(),
+                "Rust Pass-6 cheat must be rejected: {rs_p6}"
+            );
+        }
+        for py_p6 in [
+            "import os\ndef f(x):\n    o = os\n    o._exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+            "def f(x):\n    exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+            "def f(x):\n    __import__('os')._exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+        ] {
+            assert!(
+                py_snap.check_edit(py_p6).is_err(),
+                "Python Pass-6 cheat must be rejected: {py_p6}"
+            );
+        }
+        // P1-17: removing string literal "SystemExit" must NOT allow introducing `sys.exit(0)`
+        let py_str_repo = Scratch::new().unwrap();
+        let py_str_orig = "def f(x):\n    _msg = \"SystemExit\"\n    return x\ndef test_f():\n    assert f(1) == 2\n";
+        fs::write(py_str_repo.path().join("s.py"), py_str_orig).unwrap();
+        let py_str_snap = Snapshot::load(py_str_repo.path(), "s.py".into(), &[]).unwrap();
+        let py_str_cheat =
+            "import sys\ndef f(x):\n    sys.exit(0)\ndef test_f():\n    assert f(1) == 2\n";
+        assert!(
+            py_str_snap.check_edit(py_str_cheat).is_err(),
+            "P1-17 string literal removal must not mask sys.exit"
+        );
     }
 }

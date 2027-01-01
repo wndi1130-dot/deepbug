@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::symbolic::lex::{Kind, Lang, close_of, unescape};
-use crate::symbolic::module::{Module, parse_num, split_commas};
+use crate::symbolic::module::{ConstVal, Module, parse_num, split_commas};
 
 const MAX_REC: usize = 64;
 
@@ -55,6 +55,9 @@ pub enum Reach {
 pub struct Arrival<'a> {
     pub reach: Reach,
     pub env: Env<'a>,
+    /// True when replay existentially picked one branch of a `Tri::Free` fork whose
+    /// paths diverged in `env` — valid for existential `PROVEN`, never universal `DISCHARGED`.
+    pub existential: bool,
 }
 
 fn truth(v: &Val, lang: Lang) -> Tri {
@@ -153,14 +156,26 @@ impl<'m, 'a> Eval<'m, 'a> {
         }
     }
 
-    /// Value of a complete range; anything the grammar does not cover degrades to `mix`.
+    fn fallback(&self, vals: &[&Val], lo: usize, hi: usize) -> Val {
+        if vals.iter().any(|v| matches!(v, Val::Tainted)) {
+            Val::Tainted
+        } else {
+            self.mix(lo, hi)
+        }
+    }
+
+    /// Value of a complete range; anything the grammar does not cover degrades to `fallback`.
     pub fn range(&mut self, lo: usize, hi: usize) -> Val {
         if lo >= hi {
             return Val::Free;
         }
         let mut pos = lo;
         let v = self.expr(&mut pos, hi, 0);
-        if pos >= hi { v } else { self.mix(lo, hi) }
+        if pos >= hi {
+            v
+        } else {
+            self.fallback(&[&v], lo, hi)
+        }
     }
 
     fn power(&self, i: usize) -> Option<(u8, &'a str)> {
@@ -201,14 +216,15 @@ impl<'m, 'a> Eval<'m, 'a> {
                 *pos += 1;
                 let c = self.expr(pos, hi, 1);
                 if self.m.text(*pos) != "else" {
-                    return self.mix(start, hi);
+                    return self.fallback(&[&left, &c], start, hi);
                 }
                 *pos += 1;
                 let other = self.expr(pos, hi, 0);
                 left = match truth(&c, self.m.lang) {
                     Tri::True => left,
                     Tri::False => other,
-                    _ => self.mix(start, *pos),
+                    Tri::Unknown => Val::Tainted,
+                    Tri::Free => self.fallback(&[&left, &c, &other], start, *pos),
                 };
                 continue;
             }
@@ -216,14 +232,15 @@ impl<'m, 'a> Eval<'m, 'a> {
                 *pos += 1;
                 let yes = self.expr(pos, hi, 0);
                 if self.m.text(*pos) != ":" {
-                    return self.mix(start, hi);
+                    return self.fallback(&[&left, &yes], start, hi);
                 }
                 *pos += 1;
                 let no = self.expr(pos, hi, 0);
                 left = match truth(&left, self.m.lang) {
                     Tri::True => yes,
                     Tri::False => no,
-                    _ => self.mix(start, *pos),
+                    Tri::Unknown => Val::Tainted,
+                    Tri::Free => self.fallback(&[&left, &yes, &no], start, *pos),
                 };
                 continue;
             }
@@ -240,7 +257,7 @@ impl<'m, 'a> Eval<'m, 'a> {
                 *pos += 1;
             } else if op == "not" {
                 if self.m.text(*pos) != "in" {
-                    return self.mix(start, hi);
+                    return self.fallback(&[&left], start, hi);
                 }
                 op = "not in";
                 *pos += 1;
@@ -268,12 +285,13 @@ impl<'m, 'a> Eval<'m, 'a> {
                 } else if tb == stop {
                     from_tri(stop)
                 } else {
-                    self.mix(lo, hi)
+                    self.fallback(&[&a, &b], lo, hi)
                 }
             }
             "??" => match a {
                 Val::Nil => b,
-                Val::Free | Val::Tainted => self.mix(lo, hi),
+                Val::Tainted => Val::Tainted,
+                Val::Free => self.fallback(&[&a, &b], lo, hi),
                 known => known,
             },
             "==" | "===" | "is" => self.equal(op, &a, &b, lo, hi),
@@ -291,14 +309,14 @@ impl<'m, 'a> Eval<'m, 'a> {
                             Tri::False
                         }
                     }
-                    _ => truth(&self.mix(lo, hi), lang),
+                    _ => truth(&self.fallback(&[&a, &b], lo, hi), lang),
                 };
                 from_tri(if op == "in" { found } else { not(found) })
             }
             _ => match (&a, &b) {
                 (Val::Num(x, kx), Val::Num(y, ky)) => self.arithmetic(op, (*x, *kx), (*y, *ky)),
                 (Val::Str(x), Val::Str(y)) if op == "+" => Val::Str(format!("{x}{y}")),
-                _ => self.mix(lo, hi),
+                _ => self.fallback(&[&a, &b], lo, hi),
             },
         }
     }
@@ -334,7 +352,8 @@ impl<'m, 'a> Eval<'m, 'a> {
 
     fn equal(&self, op: &str, a: &Val, b: &Val, lo: usize, hi: usize) -> Val {
         match (a, b) {
-            (Val::Free | Val::Tainted, _) | (_, Val::Free | Val::Tainted) => self.mix(lo, hi),
+            (Val::Tainted, _) | (_, Val::Tainted) => Val::Tainted,
+            (Val::Free, _) | (_, Val::Free) => self.mix(lo, hi),
             (Val::Num(x, _), Val::Num(y, _)) => Val::Bool(x == y),
             (Val::Str(x), Val::Str(y)) => Val::Bool(x == y),
             (Val::Bool(x), Val::Bool(y)) => Val::Bool(x == y),
@@ -581,10 +600,11 @@ impl<'m, 'a> Eval<'m, 'a> {
         if let Some(v) = self.env.get(name) {
             return v.clone();
         }
-        self.m
-            .consts
-            .get(name)
-            .map_or(Val::Free, |n| Val::Num(*n, Num::Int))
+        self.m.consts.get(name).map_or(Val::Free, |c| match c {
+            ConstVal::Int(n) => Val::Num(*n, Num::Int),
+            ConstVal::Real(n) => Val::Num(*n, Num::Real),
+            ConstVal::Opaque => Val::Tainted,
+        })
     }
 
     /// Rust `if`/`match` in expression position. Other keyword expressions are opaque.
@@ -1183,10 +1203,12 @@ pub struct Replay<'m, 'a> {
     site: usize,
     env: Env<'a>,
     tainted: bool,
+    existential: bool,
     depth: usize,
     in_loop: bool,
     scopes: Vec<HashMap<&'a str, Option<Val>>>,
     free_assumptions: HashSet<&'a str>,
+    f32_vars: HashSet<&'a str>,
 }
 
 const EXITS: &[&str] = &[
@@ -1207,26 +1229,83 @@ const EXITS: &[&str] = &[
     "goto",
 ];
 
+/// Collect all variables explicitly typed `f32`/`float32` (in function params or body declarations)
+/// so reassignments, split declarations, and `let ... else` destructuring never fall back to `f64`.
+fn collect_f32_vars<'a>(m: &Module<'a>, body: Range) -> HashSet<&'a str> {
+    let mut out = HashSet::new();
+    // Scan function parameter list immediately preceding `body.0` plus `body` itself.
+    let scan_lo = m
+        .funcs
+        .iter()
+        .find(|f| f.body == body)
+        .map_or(body.0, |f| f.sig);
+    let scan_hi = body.1.min(m.toks.len());
+    for k in scan_lo..scan_hi {
+        if !matches!(m.text(k), "f32" | "float32") {
+            continue;
+        }
+        // Walk backwards to the start of the enclosing declaration/param item and taint its bindings.
+        let mut s = k;
+        let mut depth = 0i32;
+        while s > scan_lo {
+            let prev = m.text(s - 1);
+            match prev {
+                ")" | "]" | "}" | ">" => depth += 1,
+                "(" | "[" | "{" | "<" => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ";" | "," | "=" | "let" | "var" | "const" | "fn" | "func" if depth == 0 => {
+                    break;
+                }
+                _ => {}
+            }
+            s -= 1;
+        }
+        let colon = (s..k).find(|&j| m.text(j) == ":");
+        let bind_hi = colon.unwrap_or(k);
+        for j in s..bind_hi {
+            if let Some(name) = m.ident(j)
+                && !is_keyword(name)
+                && name.starts_with(|c: char| c.is_lowercase() || c == '_')
+                && name != "_"
+            {
+                out.insert(name);
+            }
+        }
+    }
+    out
+}
+
 /// Replay `env` from the start of a function body to `site`.
 pub fn replay<'a>(m: &Module<'a>, body: Range, site: usize, env: Env<'a>) -> Arrival<'a> {
+    let f32_vars = collect_f32_vars(m, body);
     let mut r = Replay {
         m,
         site,
         env,
         tainted: false,
+        existential: false,
         depth: 0,
         in_loop: false,
         scopes: Vec::new(),
         free_assumptions: HashSet::new(),
+        f32_vars,
     };
     let step = r.walk(body.0, body.1);
     let reach = match step {
         Step::Arrived if r.tainted => Reach::Unknown,
         Step::Arrived => Reach::Yes,
-        Step::Blocked(line) if !r.tainted => Reach::No(line),
+        Step::Blocked(line) if !r.tainted && !r.existential => Reach::No(line),
         _ => Reach::Unknown,
     };
-    Arrival { reach, env: r.env }
+    Arrival {
+        reach,
+        env: r.env,
+        existential: r.existential,
+    }
 }
 
 impl<'a> Replay<'_, 'a> {
@@ -1243,6 +1322,11 @@ impl<'a> Replay<'_, 'a> {
     }
 
     fn set(&mut self, name: &'a str, v: Val) {
+        let v = if self.f32_vars.contains(name) && !matches!(v, Val::Num(n, _) if n.is_nan()) {
+            Val::Tainted
+        } else {
+            v
+        };
         if v == Val::Free {
             self.env.remove(name);
         } else {
@@ -1384,6 +1468,76 @@ impl<'a> Replay<'_, 'a> {
         result
     }
 
+    /// Detect comparisons with overlapping free variables (e.g. `tag != tag`, `(tag == tag)`,
+    /// `tag == tag + 1`) that may be unsatisfiable under the required truth value `want`.
+    fn has_overlapping_free_cmp(&self, mut r: Range, want: bool) -> bool {
+        // Strip outer balanced parentheses so `assert!((tag != tag))` is unwrapped.
+        while r.1 >= r.0 + 2 && self.m.text(r.0) == "(" && close_of(&self.m.toks, r.0) == Some(r.1)
+        {
+            r = (r.0 + 1, r.1 - 1);
+        }
+        if r.0 >= r.1 {
+            return false;
+        }
+        if matches!(self.m.text(r.0), "!" | "not") {
+            return self.has_overlapping_free_cmp((r.0 + 1, r.1), !want);
+        }
+        let mut depth = 0i32;
+        for k in r.0..r.1 {
+            match self.m.text(k) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                "&&" | "and" | "||" | "or" if depth == 0 => {
+                    return self.has_overlapping_free_cmp((r.0, k), want)
+                        || self.has_overlapping_free_cmp((k + 1, r.1), want);
+                }
+                _ => {}
+            }
+        }
+        depth = 0;
+        let cmp_pos = (r.0..r.1).find(|&k| {
+            match self.m.text(k) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+                && matches!(
+                    self.m.text(k),
+                    "!=" | "!==" | "==" | "===" | "<" | ">" | "<=" | ">="
+                )
+        });
+        let Some(op_i) = cmp_pos else {
+            return false;
+        };
+        let a = (r.0, op_i);
+        let b = (op_i + 1, r.1);
+        let identical = (a.0..a.1)
+            .map(|i| self.m.text(i))
+            .eq((b.0..b.1).map(|i| self.m.text(i)));
+        let is_eq = matches!(self.m.text(op_i), "==" | "===");
+        if identical && is_eq && want {
+            return false;
+        }
+        let free_in = |sub: Range| -> Vec<&'a str> {
+            (sub.0..sub.1.min(self.m.toks.len()))
+                .filter_map(|i| {
+                    let n = self.m.ident(i)?;
+                    if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
+                        || self.env.contains_key(n)
+                        || is_keyword(n)
+                    {
+                        return None;
+                    }
+                    Some(n)
+                })
+                .collect()
+        };
+        let fa = free_in(a);
+        let fb = free_in(b);
+        fa.iter().any(|n| fb.contains(n))
+    }
+
     fn require(&mut self, r: Range, want: bool) -> Option<Step> {
         let t = self.condition(r);
         match (if want { t } else { not(t) }, r) {
@@ -1393,49 +1547,8 @@ impl<'a> Replay<'_, 'a> {
                 None
             }
             (Tri::Free, r) => {
-                // Check for potentially unsatisfiable self-comparisons like `assert!(tag != tag)`
-                // or `assert!(tag == tag + 1)` where both sides of a comparison share a free var.
-                let mut depth = 0i32;
-                let cmp_pos = (r.0..r.1).find(|&k| {
-                    match self.m.text(k) {
-                        "(" | "[" | "{" => depth += 1,
-                        ")" | "]" | "}" => depth -= 1,
-                        _ => {}
-                    }
-                    depth == 0
-                        && matches!(
-                            self.m.text(k),
-                            "!=" | "!==" | "==" | "===" | "<" | ">" | "<=" | ">="
-                        )
-                });
-                if let Some(op_i) = cmp_pos {
-                    let a = (r.0, op_i);
-                    let b = (op_i + 1, r.1);
-                    let identical = (a.0..a.1)
-                        .map(|i| self.m.text(i))
-                        .eq((b.0..b.1).map(|i| self.m.text(i)));
-                    let is_eq = matches!(self.m.text(op_i), "==" | "===");
-                    if !(identical && is_eq && want) {
-                        let free_in = |sub: Range| -> Vec<&'a str> {
-                            (sub.0..sub.1.min(self.m.toks.len()))
-                                .filter_map(|i| {
-                                    let n = self.m.ident(i)?;
-                                    if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
-                                        || self.env.contains_key(n)
-                                        || is_keyword(n)
-                                    {
-                                        return None;
-                                    }
-                                    Some(n)
-                                })
-                                .collect()
-                        };
-                        let fa = free_in(a);
-                        let fb = free_in(b);
-                        if fa.iter().any(|n| fb.contains(n)) {
-                            self.tainted = true;
-                        }
-                    }
+                if self.has_overlapping_free_cmp(r, want) {
+                    self.tainted = true;
                 }
                 self.record_free_guard(r);
                 None
@@ -1619,10 +1732,14 @@ impl<'a> Replay<'_, 'a> {
         while i < r.1 {
             let txt = self.m.text(i);
             // Skip nested function/class definitions (their `return` does not exit the outer function),
-            // but DO inspect nested `if`/`match`/plain `{ ... }` blocks so opaque nested exits taint!
-            if matches!(txt, "fn" | "def" | "class" | "function")
+            // ignoring Rust `fn(...)` function-pointer types (which have no ident after `fn`).
+            let is_nested_fn = (txt == "fn" && self.m.ident(i + 1).is_some())
+                || matches!(txt, "def" | "class" | "function");
+            if is_nested_fn
                 && let Some(open) = block_open(self.m, i + 1)
+                && open < r.1
                 && let Some(close) = close_of(&self.m.toks, open)
+                && close <= r.1
             {
                 i = close;
                 continue;
@@ -1631,6 +1748,7 @@ impl<'a> Replay<'_, 'a> {
                 && txt == "=>"
                 && self.m.text(i + 1) == "{"
                 && let Some(close) = close_of(&self.m.toks, i + 1)
+                && close <= r.1
             {
                 i = close;
                 continue;
@@ -1638,10 +1756,7 @@ impl<'a> Replay<'_, 'a> {
             if self.m.ident(i).is_some_and(Self::is_exit_ident) {
                 return true;
             }
-            i = match txt {
-                "(" | "[" => close_of(&self.m.toks, i).unwrap_or(r.1),
-                _ => i + 1,
-            };
+            i += 1;
         }
         false
     }
@@ -1661,7 +1776,8 @@ impl<'a> Replay<'_, 'a> {
 
     fn writes(&self, i: usize) -> bool {
         match self.m.text(i + 1) {
-            "=" | ":=" | "+=" | "-=" | "*=" | "/=" | "++" | "--" | "%=" | "||=" | "??=" => true,
+            "=" | ":=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>="
+            | "&&=" | "||=" | "??=" | "**=" | "++" | "--" => true,
             "." => matches!(
                 self.m.text(i + 2),
                 "push"
@@ -1680,7 +1796,25 @@ impl<'a> Replay<'_, 'a> {
                     | "set"
             ),
             "[" => close_of(&self.m.toks, i + 1).is_some_and(|c| self.m.text(c) == "="),
-            _ => false,
+            _ => {
+                // Multi-target / destructuring assignment LHS: `d, _ = 1, 0`, `(d, _) = ...`, `[k] = ...`
+                let mut k = i + 1;
+                let lim = (i + 16).min(self.m.toks.len());
+                while k < lim {
+                    let t = self.m.text(k);
+                    if matches!(t, "=" | ":=") {
+                        return true;
+                    }
+                    if matches!(t, "," | ")" | "]" | "}" | "_" | "*" | "&" | ":")
+                        || self.m.ident(k).is_some()
+                    {
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                false
+            }
         }
     }
 
@@ -1917,41 +2051,46 @@ impl<'a> Replay<'_, 'a> {
             }
             Tri::Free => {
                 // The condition is ours to choose: evaluate BOTH `else` (skipping `then`) and
-                // `then` cleanly so neither branch's writes corrupt the other!
+                // `then` cleanly, popping block/Go-init scopes BEFORE snapshotting branch envs!
                 let is_go = self.m.lang == Lang::Go;
-                let pre_env = if is_go {
-                    self.env.clone()
-                } else {
-                    saved.clone()
-                };
+                let pre_env = saved.clone();
                 let entered_env = if is_go {
                     self.env.clone()
                 } else {
                     std::mem::replace(&mut self.env, saved)
                 };
+                let go_init_frame = is_go.then(|| self.scopes.last().cloned()).flatten();
                 let saved_scope = if is_go { None } else { self.scopes.pop() };
                 let was_tainted = self.tainted;
+                let was_existential = self.existential;
                 let saved_free = self.free_assumptions.clone();
 
-                // Evaluate `else` path (`*body` did NOT execute). When there is no `else`,
-                // `self.chain(chain, k + 1)` returns `Step::Passed` immediately with `pre_env`.
+                // Evaluate `else` path (`*body` did NOT execute). Pop Go `if`-init scope BEFORE
+                // snapshotting `else_env` so `if d := 1; tag == 0` never leaks `d` past the `if`.
                 let else_step = self.chain(chain, k + 1);
+                if is_go {
+                    self.pop_scope();
+                }
                 let else_env = self.env.clone();
                 let else_tainted = self.tainted;
+                let else_existential = self.existential;
                 let else_free = self.free_assumptions.clone();
 
-                // Evaluate `then` path (`*body` executes, `else` does NOT).
+                // Evaluate `then` path (`*body` executes, `else` does NOT). Pop block/Go-init
+                // scope BEFORE snapshotting `then_env` so inner `let d = ...` never leaks out!
                 self.env = entered_env;
                 self.tainted = was_tainted;
+                self.existential = was_existential;
                 self.free_assumptions = saved_free;
-                if let Some(frame) = saved_scope {
+                if let Some(frame) = go_init_frame.or(saved_scope) {
                     self.scopes.push(frame);
                 }
                 let then_step = self.walk(body.0, body.1);
+                self.pop_scope();
                 let then_env = self.env.clone();
                 let then_tainted = self.tainted;
+                let then_existential = self.existential;
                 let then_free = self.free_assumptions.clone();
-                self.pop_scope();
 
                 // Helper: count concrete witness bindings from `pre_env` preserved unchanged.
                 let preserved = |e: &Env<'a>| -> usize {
@@ -1966,45 +2105,62 @@ impl<'a> Replay<'_, 'a> {
                 match (else_step, then_step) {
                     (Step::Passed, Step::Passed) => {
                         // Prefer whichever clean passing branch preserves concrete witness values;
-                        // record the free guard whenever the two branches differ in state/assumptions
-                        // (e.g. `if on { m = make(...) }` followed by `if on { m[k] = 1 }`).
+                        // when branches diverge in `env`, mark `existential = true` so `PROVEN`
+                        // remains valid while universal `DISCHARGED` is soundly blocked!
                         let pick_then = (!then_tainted && else_tainted)
                             || (then_tainted == else_tainted
                                 && preserved(&then_env) > preserved(&else_env));
                         if pick_then {
                             self.env = then_env.clone();
                             self.tainted = then_tainted;
+                            self.existential = then_existential;
                             self.free_assumptions = then_free.clone();
                         } else {
                             self.env = else_env.clone();
                             self.tainted = else_tainted;
+                            self.existential = else_existential;
                             self.free_assumptions = else_free.clone();
                         }
                         if then_env != else_env
                             || then_tainted != else_tainted
                             || then_free != else_free
                         {
+                            if self.has_overlapping_free_cmp(*c, pick_then) {
+                                self.tainted = true;
+                            }
                             self.record_free_guard(*c);
+                            if then_env != else_env {
+                                self.existential = true;
+                            }
                         }
                         Step::Passed
                     }
                     (Step::Passed, _) => {
                         self.env = else_env;
                         self.tainted = else_tainted;
+                        self.existential = else_existential;
                         self.free_assumptions = else_free;
+                        if self.has_overlapping_free_cmp(*c, false) {
+                            self.tainted = true;
+                        }
                         self.record_free_guard(*c);
                         Step::Passed
                     }
                     (_, Step::Passed) => {
                         self.env = then_env;
                         self.tainted = then_tainted;
+                        self.existential = then_existential;
                         self.free_assumptions = then_free;
+                        if self.has_overlapping_free_cmp(*c, true) {
+                            self.tainted = true;
+                        }
                         self.record_free_guard(*c);
                         Step::Passed
                     }
                     (e_blk, _) => {
                         self.env = else_env;
                         self.tainted = else_tainted || then_tainted;
+                        self.existential = else_existential || then_existential;
                         self.free_assumptions = else_free;
                         e_blk
                     }
@@ -2067,12 +2223,26 @@ impl<'a> Replay<'_, 'a> {
                 } else {
                     // Tagless Go `switch { case cond1: ... case cond2: ... }`: each case is an
                     // independent predicate (like if/else-if), so record per-arm without deduping!
+                    if self.has_overlapping_free_cmp(arm.head, true)
+                        || self.has_overlapping_free_cmp(arm.head, false)
+                    {
+                        self.tainted = true;
+                    }
                     self.record_free_guard(arm.head);
                 }
+                // Rust `match` guards (`_ if tag == 0`, `_ if tag != 0`) are independent predicates:
+                // record each arm's guard individually (NEVER dedup across arms!).
                 if let Some(g) = arm.guard {
-                    free_guard_ranges.push(g);
+                    if self.has_overlapping_free_cmp(g, true)
+                        || self.has_overlapping_free_cmp(g, false)
+                    {
+                        self.tainted = true;
+                    }
+                    self.record_free_guard(g);
                 }
             }
+            let go_fall = self.m.lang == Lang::Go
+                && (arm.body.0..arm.body.1).any(|k| self.m.text(k) == "fallthrough");
             if inside {
                 if self.has(arm.body) {
                     if !falling && hit == Tri::False {
@@ -2086,15 +2256,18 @@ impl<'a> Replay<'_, 'a> {
                     if !free_guard_ranges.is_empty() {
                         self.record_free_guard_many(&free_guard_ranges);
                     }
-                    self.tainted |= hit == Tri::Unknown;
+                    self.tainted |= hit == Tri::Unknown || any_unknown_arm;
                     let step = self.walk(arm.body.0, arm.body.1);
                     if step != Step::Arrived {
                         self.pop_scope();
                     }
                     return Some((step, close));
                 }
+                if hit == Tri::Unknown {
+                    any_unknown_arm = true;
+                }
                 if hit == Tri::True {
-                    if self.m.lang == Lang::Web {
+                    if self.m.lang == Lang::Web || go_fall {
                         let step = self.walk(arm.body.0, arm.body.1);
                         self.pop_scope();
                         if matches!(step, Step::Blocked(_)) {
@@ -2106,7 +2279,10 @@ impl<'a> Replay<'_, 'a> {
                     self.pop_scope();
                     return Some((Step::Blocked(self.line(arm.head.0)), close));
                 }
-                if self.m.lang == Lang::Web && hit != Tri::False && !self.exits(arm.body) {
+                if (self.m.lang == Lang::Web || go_fall)
+                    && hit != Tri::False
+                    && !self.exits(arm.body)
+                {
                     maybe_fall = true;
                 }
             } else if hit == Tri::True {
@@ -2114,7 +2290,7 @@ impl<'a> Replay<'_, 'a> {
                 if step != Step::Arrived {
                     self.pop_scope();
                 }
-                if self.m.lang == Lang::Web && step == Step::Passed {
+                if (self.m.lang == Lang::Web || go_fall) && step == Step::Passed {
                     falling = true;
                     continue;
                 }
@@ -2124,6 +2300,12 @@ impl<'a> Replay<'_, 'a> {
                 let has_ret = self.returns(arm.body);
                 let left = !rust && matches!(step, Step::Blocked(_)) && has_break && !has_ret;
                 if left {
+                    if any_unknown_arm {
+                        self.tainted = true;
+                    }
+                    if free_passed_clean || free_passed_tainted || any_free_tainted {
+                        self.existential = true;
+                    }
                     if !free_guard_ranges.is_empty() {
                         self.record_free_guard_many(&free_guard_ranges);
                     }
@@ -2149,8 +2331,16 @@ impl<'a> Replay<'_, 'a> {
                     self.taint_writes((open + 1, close - 1));
                     return Some((Step::Passed, close));
                 }
-                if step == Step::Passed && !free_guard_ranges.is_empty() {
-                    self.record_free_guard_many(&free_guard_ranges);
+                if step == Step::Passed {
+                    if any_unknown_arm {
+                        self.tainted = true;
+                    }
+                    if free_passed_clean || free_passed_tainted || any_free_tainted {
+                        self.existential = true;
+                    }
+                    if !free_guard_ranges.is_empty() {
+                        self.record_free_guard_many(&free_guard_ranges);
+                    }
                 }
                 return Some((step, close));
             } else if hit == Tri::Free {
@@ -2163,13 +2353,13 @@ impl<'a> Replay<'_, 'a> {
                     !rust && matches!(cur_step, Step::Blocked(_)) && arm_has_break && !arm_has_ret;
                 let arm_ambig_break =
                     !rust && matches!(cur_step, Step::Blocked(_)) && arm_has_break && arm_has_ret;
-                let arm_escaped = if self.m.lang == Lang::Web {
+                let arm_escaped = if self.m.lang == Lang::Web || go_fall {
                     if arm_left {
                         true
                     } else if cur_step == Step::Passed {
-                        // In JS/TS, reaching the end of a `case` falls through into later arms
-                        // instead of leaving the switch! Simulate fallthrough until break/return/end.
+                        // Simulate JS/TS implicit fallthrough or Go explicit `fallthrough`.
                         let mut escaped = true;
+                        let mut prev_go_fall = go_fall;
                         for next_arm in &arms[arm_idx + 1..] {
                             cur_step = self.walk(next_arm.body.0, next_arm.body.1);
                             arm_has_break = (next_arm.body.0..next_arm.body.1)
@@ -2189,7 +2379,16 @@ impl<'a> Replay<'_, 'a> {
                                 escaped = false;
                                 break;
                             }
+                            if self.m.lang == Lang::Go {
+                                prev_go_fall = (next_arm.body.0..next_arm.body.1)
+                                    .any(|k| self.m.text(k) == "fallthrough");
+                                if !prev_go_fall {
+                                    escaped = true;
+                                    break;
+                                }
+                            }
                         }
+                        let _ = prev_go_fall;
                         escaped
                     } else {
                         false
@@ -2484,7 +2683,21 @@ impl<'a> Replay<'_, 'a> {
         while eq < hi
             && !matches!(
                 self.m.text(eq),
-                "=" | ":=" | "+=" | "-=" | "*=" | "/=" | "%=" | "||=" | "??="
+                "=" | ":="
+                    | "+="
+                    | "-="
+                    | "*="
+                    | "/="
+                    | "%="
+                    | "|="
+                    | "&="
+                    | "^="
+                    | "<<="
+                    | ">>="
+                    | "&&="
+                    | "||="
+                    | "??="
+                    | "**="
             )
         {
             eq = match self.m.text(eq) {
@@ -2525,7 +2738,11 @@ impl<'a> Replay<'_, 'a> {
             }
             if k < hi {
                 rhs.1 = k;
-                let v = self.eval(rhs);
+                let v = if annotated_f32 {
+                    Val::Tainted
+                } else {
+                    self.eval(rhs)
+                };
                 return match self.pattern(target, &v) {
                     Tri::False => Some(Step::Blocked(self.line(lo))),
                     t => {
@@ -2545,7 +2762,7 @@ impl<'a> Replay<'_, 'a> {
         {
             let v = match self.m.text(eq) {
                 "=" | ":=" => value,
-                "||=" | "??=" => {
+                "&&=" | "||=" | "??=" => {
                     let old = self.env.get(name).cloned().unwrap_or(Val::Free);
                     Eval::new(self.m, &self.env).binary(
                         self.m.text(eq).trim_end_matches('='),
@@ -2555,6 +2772,7 @@ impl<'a> Replay<'_, 'a> {
                         hi,
                     )
                 }
+                "|=" | "&=" | "^=" | "<<=" | ">>=" | "**=" => Val::Tainted,
                 op => {
                     let old = self.env.get(name).cloned().unwrap_or(Val::Free);
                     Eval::new(self.m, &self.env).binary(

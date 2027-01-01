@@ -804,7 +804,7 @@ fn utf8_witnesses(m: &Module<'_>, f: &Func<'_>) -> Vec<Val> {
         if bounds < 4 {
             let bound = match t.kind {
                 Kind::Num => crate::symbolic::module::parse_num(t.text),
-                Kind::Ident => m.consts.get(t.text).copied(),
+                Kind::Ident => m.consts.get(t.text).copied().and_then(|c| c.as_f64()),
                 _ => None,
             };
             if let Some(n) = bound.filter(|n| (200.0..200_000.0).contains(n)) {
