@@ -1245,3 +1245,294 @@ fn neon_pass3_all_17_regressions() {
         "Pass3 P2-5 Python (?P=name) backreference"
     );
 }
+
+#[test]
+fn neon_pass4_all_17_regressions() {
+    let py = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "python",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let ts = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "typescript",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let go = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "go",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+
+    // P0-1: Python `if '|' in p: p = f'(?:{p})'` & TS expression arrow `() => p = ...` & unbraced `if`
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p4_p0_1a.py",
+            "import re\ndef ok(hs, s):\n    p = '|'.join(hs)\n    if '|' in p:\n        p = f'(?:{p})'\n    return re.search(f'^{p}$', s)\n",
+        )])
+        .proven_count,
+        0,
+        "Pass4 P0-1a Python if-block wrapping p"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p4_p0_1b.ts",
+            "export function ok(hs: string[], s: string) { let p = '(?:' + hs.join('|') + ')'; const later = () => p = hs.join('|'); return new RegExp(`^${p}$`).test(s); }",
+        )])
+        .proven_count,
+        0,
+        "Pass4 P0-1b TS expression arrow"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p4_p2_3.py",
+            "import re\ndef ok(hs, s):\n    p = '(?:' + '|'.join(hs) + ')'\n    def helper(cfg={}):\n        p = '|'.join(hs)\n        return p\n    return re.search(f'^{p}$', s)\n",
+        )])
+        .proven_count,
+        0,
+        "Pass4 P2-3 Python nested def with dict default"
+    );
+
+    // P0-2: `.all(|x| x.is_finite())` must NOT emit False PROVEN; non-exiting `if any(is_nan)` must NOT emit False DISCHARGED
+    let r_p0_2a = proof::analyze_files(&[rust(
+        "p4_p0_2a.rs",
+        "pub fn safe(xs: &mut [f64]) { assert!(xs.iter().all(|x| x.is_finite())); xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }",
+    )]);
+    assert_eq!(
+        r_p0_2a.proven_count, 0,
+        "Pass4 P0-2a assert .all(is_finite): {r_p0_2a:?}"
+    );
+    let r_p0_2b = proof::analyze_files(&[rust(
+        "p4_p0_2b.rs",
+        "pub fn bug(xs: &mut [f64]) { if xs.iter().any(|x| x.is_nan()) { println!(\"warn\"); } xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }",
+    )]);
+    assert_eq!(
+        r_p0_2b.discharged_count, 0,
+        "Pass4 P0-2b non-exiting if any(is_nan): {r_p0_2b:?}"
+    );
+
+    // P0-3: default-param arrow callback must NOT promote to module scope; anon function/block; regex .split; ternary condition-only
+    for (name, src) in [
+        (
+            "default_arrow_mod_scope",
+            "const opts = Object.create(null); export function safe(k: string, cb = () => { const opts = {}; return opts; }) { return opts[k]; }",
+        ),
+        (
+            "anon_function_cb",
+            "export function safe2(k: string) { const opts = Object.create(null); [1].map(function(opts = {}) { return opts; }); return opts[k]; }",
+        ),
+        (
+            "inner_block_opts",
+            "export function safe2b(k: string) { const opts = Object.create(null); { const opts = {}; console.log(opts); } return opts[k]; }",
+        ),
+        (
+            "regex_split_digits",
+            "export function safe3(s: string) { const m: Record<string, number> = {}; for (const k of s.split(/[^0-9]+/)) { m[k] = (m[k] || 0) + 1; } return m; }",
+        ),
+        (
+            "ternary_cond_only",
+            "export function safe4(items: string[]) { const src = items.length > 0 ? ['a', 'b'] : ['c']; const m: Record<string, number> = {}; for (const k of src) { m[k] = (m[k] || 0) + 1; } return m; }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[ts("p4_p0_3.ts", src)]).proven_count,
+            0,
+            "Pass4 P0-3 prototype {name}"
+        );
+    }
+
+    // P0-4: exhaustive Rust match without `_`, tagless Go switch partitioning all ints, TS switch `invariant` & opaque break taint
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p4_p0_4a1.rs",
+            "pub fn safe(x: u32, d: u32, opt: Option<i32>) -> u32 { match opt { Some(_) => { if is_zero(d) { return 0; } } None => return 0 } x / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass4 P0-4a1 exhaustive Rust Option match opaque guard"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p4_p0_4a2.rs",
+            "pub fn safe(x: u32, d: u32, opt: Option<i32>) -> u32 { match opt { Some(_) => { if d == 0 { return 0; } } None => return 0 } x / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass4 P0-4a2 exhaustive Rust Option match exact guard"
+    );
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p4_p0_4b.go",
+            "package p\nfunc Safe(x, d, n int) int {\n    switch {\n    case n > 0:\n        return 1\n    case n <= 0:\n        return -1\n    }\n    return x / d\n}\n",
+        )])
+        .proven_count,
+        0,
+        "Pass4 P0-4b tagless Go switch partitioning all ints"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p4_p0_4c1.ts",
+            "export function safe(k: string, tag: number) { const m: Record<string, number> = {}; switch (tag) { case 0: invariant(k !== 'constructor'); default: return 0; } return m[k]; }",
+        )])
+        .proven_count,
+        0,
+        "Pass4 P0-4c1 TS switch invariant not break"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p4_p0_4c2.ts",
+            "export function bug(k: string, tag: number) { const m: Record<string, number> = {}; switch (tag) { case 0: if (allow(k)) break; default: return 0; } return m[k]; }",
+        )])
+        .discharged_count,
+        0,
+        "Pass4 P0-4c2 TS switch opaque break taint preserved"
+    );
+
+    // P0-5: Replay::exits inspects nested `{ ... }` blocks so opaque `if` with nested `if den == 0 { return 0; }` yields Open (0 PROVEN, 0 DISCHARGED)
+    let r_p0_5 = proof::analyze_files(&[rust(
+        "p4_p0_5.rs",
+        "pub fn safe(a: u32, den: u32) -> u32 { if is_invalid(den) { if den == 0 { return 0; } } a / den }",
+    )]);
+    assert_eq!(
+        r_p0_5.proven_count, 0,
+        "Pass4 P0-5 nested exit no false PROVEN: {r_p0_5:?}"
+    );
+    assert_eq!(
+        r_p0_5.discharged_count, 0,
+        "Pass4 P0-5 nested exit no false DISCHARGED: {r_p0_5:?}"
+    );
+
+    // P0-6: utf8_slice strict whitelist rejects unwrap_or(1), non-ident receiver, .max(1), `| 1`
+    for (name, src) in [
+        (
+            "unwrap_or_1",
+            "pub fn bug1(s: &str, pat: &str) -> &str { let idx = s.find(pat).unwrap_or(1); &s[..idx] }",
+        ),
+        (
+            "non_ident_recv",
+            "pub fn bug2(s: &str, other: &str, n: usize) -> &str { let idx = other.ceil_char_boundary(n); &s.as_str()[..idx] }",
+        ),
+        (
+            "max_1",
+            "pub fn bug3(s: &str, n: usize) -> &str { let idx = s.ceil_char_boundary(n).max(1); &s[..idx] }",
+        ),
+        (
+            "bitor_1",
+            "pub fn bug4(s: &str, n: usize) -> &str { let idx = s.ceil_char_boundary(n) | 1; &s[..idx] }",
+        ),
+    ] {
+        let r = proof::analyze_files(&[rust("p4_p0_6.rs", src)]);
+        assert_eq!(r.discharged_count, 0, "Pass4 P0-6 utf8_slice {name}: {r:?}");
+    }
+
+    // P0-8: path_prefix module constant BASE and multi-param t_flow
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p4_p0_8a.py",
+            "import os\nBASE = os.path.abspath('/srv/app')\ndef is_safe(rel: str) -> bool:\n    if not rel.isalnum():\n        return False\n    full = os.path.abspath(os.path.join(BASE, rel))\n    return full.startswith(BASE)\n",
+        )])
+        .proven_count,
+        0,
+        "Pass4 P0-8a path_prefix module constant BASE"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p4_p0_8b.py",
+            "import os\ndef is_safe(root: str, subdir: str, rel: str) -> bool:\n    if not rel.isalnum():\n        return False\n    base = os.path.abspath(os.path.join(root, subdir))\n    full = os.path.abspath(os.path.join(base, rel))\n    return full.startswith(base)\n",
+        )])
+        .proven_count,
+        0,
+        "Pass4 P0-8b path_prefix multi-param t_flow"
+    );
+
+    // P0-9: Rust f32 precision preserved across arithmetic and f32 literals
+    for (name, src) in [
+        (
+            "f32_mul_inf",
+            "pub fn safe1(a: u32, d: u32) -> u32 { let x = 1e38f64 as f32; if (x * 10.0).is_infinite() { return 0; } a / d }",
+        ),
+        (
+            "f32_ulp_round",
+            "pub fn safe2(a: u32, d: u32) -> u32 { let x = 16_777_216u32 as f32; if (x + 1.0) == x { return 0; } a / d }",
+        ),
+        (
+            "f32_lit_inf",
+            "pub fn safe3(a: u32, d: u32) -> u32 { if (1e40f32).is_infinite() { return 0; } a / d }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[rust("p4_p0_9.rs", src)]).proven_count,
+            0,
+            "Pass4 P0-9 Rust f32 {name}"
+        );
+    }
+
+    // P1-1: assert_ne!(tag, tag) & assert_eq!(tag, tag + 1) taint conservatively
+    for (name, src) in [
+        (
+            "assert_ne_self",
+            "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { assert_ne!(tag, tag); x / d }",
+        ),
+        (
+            "assert_eq_plus_1",
+            "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { assert_eq!(tag, tag + 1); x / d }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[rust("p4_p1_1.rs", src)]).proven_count,
+            0,
+            "Pass4 P1-1 {name}"
+        );
+    }
+
+    // P1-2: Go `if opaque(d) {} else { return 0 }` and `if tag == 0 {} else { d = 1 }` must NOT emit False DISCHARGED
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p4_p1_2a.go",
+            "package p\nfunc Bug1(x, d int) int { if opaque(d) {} else { return 0 }; return x / d }\n",
+        )])
+        .discharged_count,
+        0,
+        "Pass4 P1-2a Go Tri::Unknown else return"
+    );
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p4_p1_2b.go",
+            "package p\nfunc Bug2(x, d, tag int) int { if tag == 0 {} else { d = 1 }; return x / d }\n",
+        )])
+        .proven_count,
+        1,
+        "Pass4 P1-2b Go Tri::Free else assignment"
+    );
+
+    // P1-3: block-scoped `if (false) { const opts = Object.create(null); }` must NOT hide real bug
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p4_p1_3.ts",
+            "export function bug(k: string) { const opts: Record<string, number> = {}; if (false) { const opts = Object.create(null); console.log(opts); } return opts[k]; }",
+        )])
+        .proven_count,
+        1,
+        "Pass4 P1-3 block-scoped Object.create(null)"
+    );
+
+    // P2 #1 & #2: TS `a = x as number < y, k: string` AND inner C-style `for` reading `k.length`
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p4_p2_1.ts",
+            "export function f(a = x as number < y, k: string) { const m: Record<string, number> = {}; return m[k]; }",
+        )])
+        .proven_count,
+        1,
+        "Pass4 P2-1 TS as number < y"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p4_p2_2.ts",
+            "export function bug(items: string[]) { const m: Record<string, number> = {}; for (const k of items) { for (let j = 0; j < k.length; j++) { m[k] = (m[k] || 0) + 1; } } return m; }",
+        )])
+        .proven_count,
+        1,
+        "Pass4 P2-2 C-for reading k.length"
+    );
+}

@@ -76,11 +76,17 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
     let mut angle_depth = 0i32;
     let mut in_type = false;
     let mut in_default = false;
+    let mut in_default_type = false;
     let mut start = lo;
     for (i, t) in toks.iter().enumerate().take(hi).skip(lo) {
         if t.kind == Kind::Ident {
-            if allow_angles && in_default && depth == 0 && angle_depth == 0 && t.text == "as" {
-                in_type = true;
+            if allow_angles
+                && in_default
+                && depth == 0
+                && angle_depth == 0
+                && matches!(t.text, "as" | "satisfies" | "new")
+            {
+                in_default_type = true;
             }
             continue;
         }
@@ -94,14 +100,35 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
             "=" if depth == 0 && angle_depth == 0 => {
                 in_type = false;
                 in_default = true;
+                in_default_type = false;
             }
-            "<" if allow_angles && in_type && depth == 0 => angle_depth += 1,
-            ">" if allow_angles && in_type && depth == 0 && angle_depth > 0 => angle_depth -= 1,
+            "<" if allow_angles
+                && depth == 0
+                && (in_type
+                    || (in_default_type
+                        && i > lo
+                        && toks[i - 1].kind == Kind::Ident
+                        && toks[i - 1]
+                            .text
+                            .starts_with(|c: char| c.is_ascii_uppercase()))) =>
+            {
+                angle_depth += 1;
+            }
+            ">" if allow_angles && depth == 0 && angle_depth > 0 => {
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    in_default_type = false;
+                }
+            }
             "," if depth == 0 && angle_depth == 0 => {
                 parts.push((start, i));
                 start = i + 1;
                 in_type = false;
                 in_default = false;
+                in_default_type = false;
+            }
+            _ if depth == 0 && angle_depth == 0 && in_default_type => {
+                in_default_type = false;
             }
             _ => {}
         }

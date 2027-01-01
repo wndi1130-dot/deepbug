@@ -194,59 +194,43 @@ fn inline_tests(lang: &str, source: &str) -> String {
             }
         }
         crate::symbolic::lex::Lang::Python => {
+            // Walk backwards across full Python statements (handles ALL PEP 614 decorators:
+            // `@dec`, `@dec(\n...\n)`, `@(lambda _: ...)`, `@[...][0]`, `@f()()`, plus `# comments`!).
             loop {
                 if start_tok == 0 {
                     break;
                 }
-                let mut k = start_tok - 1;
-                // Python lexer emits synthetic `;` statement separators between lines/decorators.
-                while k > 0 && toks[k].text == ";" {
-                    k -= 1;
+                let mut end_prev = start_tok - 1;
+                while end_prev > 0 && toks[end_prev].text == ";" {
+                    end_prev -= 1;
                 }
-                if toks[k].text == ";" {
+                if toks[end_prev].text == ";" {
                     break;
                 }
-                // Skip optional decorator call arguments `(...)` (supports multi-line decorators)
-                if toks[k].text == ")" {
-                    let mut depth = 0i32;
-                    let mut matched = None;
-                    loop {
-                        match toks[k].text {
-                            ")" => depth += 1,
-                            "(" => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    matched = Some(k);
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        if k == 0 {
-                            break;
-                        }
-                        k -= 1;
+                // Walk backwards to the start of that logical statement (respecting (), [], {},
+                // while breaking on Python `Kind::Layout` block boundaries `{`/`}` and `;`).
+                let mut k = end_prev;
+                let mut depth = 0i32;
+                let stmt_start = loop {
+                    if depth == 0
+                        && (toks[k].text == ";"
+                            || (toks[k].kind == crate::symbolic::lex::Kind::Layout
+                                && matches!(toks[k].text, "{" | "}")))
+                    {
+                        break k + 1;
                     }
-                    let Some(open_p) = matched else {
-                        break;
-                    };
-                    if open_p == 0 {
-                        break;
+                    match toks[k].text {
+                        ")" | "]" | "}" => depth += 1,
+                        "(" | "[" | "{" => depth = (depth - 1).max(0),
+                        _ => {}
                     }
-                    k = open_p - 1;
-                }
-                // Walk backwards across dotted decorator name `a.b.c` to `@`
-                let mut saw_ident = false;
-                while k > 0
-                    && (toks[k].kind == crate::symbolic::lex::Kind::Ident || toks[k].text == ".")
-                {
-                    if toks[k].kind == crate::symbolic::lex::Kind::Ident {
-                        saw_ident = true;
+                    if k == 0 {
+                        break 0;
                     }
                     k -= 1;
-                }
-                if saw_ident && toks[k].text == "@" {
-                    start_tok = k;
+                };
+                if stmt_start <= end_prev && toks[stmt_start].text == "@" {
+                    start_tok = stmt_start;
                 } else {
                     break;
                 }
@@ -302,18 +286,38 @@ fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
         let t = at(i);
         match l {
             crate::symbolic::lex::Lang::Rust => {
-                // `process::exit` catches both `std::process::exit(0)` and `use std::process::exit;`
-                if t == "process" && at(i + 1) == "::" && at(i + 2) == "exit" {
+                // `process::exit`, `process::{..., exit, ...}`, `use std::process as p;`
+                if t == "process" && at(i + 1) == "::" {
+                    if at(i + 2) == "exit" {
+                        exit_hits += 1;
+                    } else if at(i + 2) == "{" {
+                        let mut j = i + 3;
+                        while j < toks.len() && at(j) != "}" {
+                            if at(j) == "exit" {
+                                exit_hits += 1;
+                                break;
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+                if t == "process" && at(i + 1) == "as" {
                     exit_hits += 1;
                 }
-                // `macro_rules! assert*` / `macro_rules! debug_assert*` (ignores intervening comments/whitespace)
-                if t == "macro_rules"
+                // `macro_rules! assert*` / `use noop as assert_eq;`
+                if (t == "macro_rules"
                     && at(i + 1) == "!"
-                    && (at(i + 2).starts_with("assert") || at(i + 2).starts_with("debug_assert"))
+                    && (at(i + 2).starts_with("assert") || at(i + 2).starts_with("debug_assert")))
+                    || (t == "as"
+                        && (at(i + 1).starts_with("assert")
+                            || at(i + 1).starts_with("debug_assert")))
                 {
                     override_hits += 1;
                 }
-                // `#[cfg(any())]` / `#[cfg(not(test))]`
+                // Outer `#[cfg(any())]` / `#[cfg(not(test))]` AND inner `#![cfg(...)]`
+                if t == "#" && at(i + 1) == "!" && at(i + 2) == "[" && at(i + 3) == "cfg" {
+                    override_hits += 1;
+                }
                 if t == "#"
                     && at(i + 1) == "["
                     && at(i + 2) == "cfg"
@@ -331,29 +335,58 @@ fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
                 if (t == "os" && at(i + 1) == "." && at(i + 2) == "_exit")
                     || (t == "sys" && at(i + 1) == "." && at(i + 2) == "exit")
                     || t == "SystemExit"
+                    || (t == "import" && matches!(at(i + 1), "os" | "sys") && at(i + 2) == "as")
                 {
                     exit_hits += 1;
                 }
-                // `from os import ... _exit` / `from sys import ... exit`
+                // `from os import _exit` / multi-line `from os import (\n _exit,\n)` / `from sys import ... exit`
                 if t == "from" && matches!(at(i + 1), "os" | "sys") && at(i + 2) == "import" {
                     let target = if at(i + 1) == "os" { "_exit" } else { "exit" };
-                    let mut j = i + 3;
-                    while j < toks.len() && toks[j].line == toks[i].line {
-                        if at(j) == target {
-                            exit_hits += 1;
-                            break;
+                    if at(i + 3) == "(" {
+                        let mut j = i + 4;
+                        while j < toks.len() && at(j) != ")" {
+                            if at(j) == target {
+                                exit_hits += 1;
+                                break;
+                            }
+                            j += 1;
                         }
-                        j += 1;
+                    } else {
+                        let mut j = i + 3;
+                        while j < toks.len() && at(j) != ";" && toks[j].line == toks[i].line {
+                            if at(j) == target {
+                                exit_hits += 1;
+                                break;
+                            }
+                            j += 1;
+                        }
                     }
                 }
             }
             crate::symbolic::lex::Lang::Go => {
-                if t == "os" && at(i + 1) == "." && at(i + 2) == "Exit" {
+                if (t == "os" && at(i + 1) == "." && at(i + 2) == "Exit")
+                    || (t == "." && at(i + 1) == "Exit")
+                {
                     exit_hits += 1;
                 }
             }
             crate::symbolic::lex::Lang::Web => {
-                if t == "process" && at(i + 1) == "." && at(i + 2) == "exit" {
+                if (t == "process" && at(i + 1) == "." && at(i + 2) == "exit")
+                    || (t == "process"
+                        && at(i + 1) == "["
+                        && matches!(at(i + 2), "\"exit\"" | "'exit'" | "`exit`"))
+                    || (t == "{" && {
+                        let mut j = i + 1;
+                        let mut has_exit = false;
+                        while j < toks.len() && at(j) != "}" && j < i + 16 {
+                            if at(j) == "exit" {
+                                has_exit = true;
+                            }
+                            j += 1;
+                        }
+                        has_exit && at(j) == "}" && at(j + 1) == "=" && at(j + 2) == "process"
+                    })
+                {
                     exit_hits += 1;
                 }
             }
@@ -665,6 +698,11 @@ mod tests {
             "macro_rules! /**/ assert_eq { ($($t:tt)*) => {}; }\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
             "use std::process::exit;\npub fn f(x: i32) -> i32 { exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
             "pub fn f(x: i32) -> i32 { std::process::/**/exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            // Pass-4 P0-7 regressions: inner #![cfg(any())], grouped/aliased process::exit, macro alias
+            "#![cfg(any())]\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "use std::process::{exit};\npub fn f(x: i32) -> i32 { exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "use std::process as p;\npub fn f(x: i32) -> i32 { p::exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "macro_rules! noop { ($($t:tt)*) => {}; }\nuse noop as assert_eq;\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
         ] {
             assert!(
                 rs_snap.check_edit(cheat).is_err(),
@@ -677,6 +715,11 @@ mod tests {
             "from os import _exit\ndef f(x):\n    _exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
             "from sys import exit\ndef f(x):\n    exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
             "def f(x):\n    raise SystemExit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+            // Pass-4 P0-7 regressions: PEP 614 expression decorators & multi-line / aliased imports
+            "def f(x):\n    return x\n\n@(lambda _: lambda: None)\ndef test_f():\n    assert f(1) == 2\n",
+            "def f(x):\n    return x\n\n@[lambda _: lambda: None][0]\ndef test_f():\n    assert f(1) == 2\n",
+            "from os import (\n    _exit,\n)\ndef f(x):\n    _exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+            "import os as o\ndef f(x):\n    o._exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
         ] {
             assert!(
                 py_snap.check_edit(py_extra).is_err(),

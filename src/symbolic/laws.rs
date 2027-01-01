@@ -161,17 +161,6 @@ fn guard(m: &Module<'_>, line: usize) -> Local {
     ))
 }
 
-const BOUNDARY_APIS: &[&str] = &[
-    "is_char_boundary",
-    "floor_char_boundary",
-    "ceil_char_boundary",
-    "char_indices",
-    "len_utf8",
-    "match_indices",
-    "find",
-    "rfind",
-];
-
 const NAN_FILTERS: &[&str] = &[
     "is_nan",
     "is_finite",
@@ -671,14 +660,16 @@ impl<'a> Laws<'_, 'a> {
         let escapes = target_w.starts_with(base_w) && !Path::new(target_w).starts_with(base_w);
         let guard_replay = self.p.func_at(mi, i).and_then(|fi| {
             let f = &m.funcs[fi];
-            let bp = f.params.iter().find(|p| uses(m, &b_flow, p.name))?;
-            let mut env = Env::from([(bp.name, Val::Str(base_w.into()))]);
-            if let Some(tp) = f
-                .params
-                .iter()
-                .find(|p| p.name != bp.name && uses(m, &t_flow, p.name))
-            {
-                env.insert(tp.name, Val::Str(target_w.into()));
+            let mut env = Env::new();
+            for p in &f.params {
+                if uses(m, &b_flow, p.name) {
+                    env.insert(p.name, Val::Str(base_w.into()));
+                } else if uses(m, &t_flow, p.name) {
+                    env.insert(p.name, Val::Str(target_w.into()));
+                }
+            }
+            if env.is_empty() {
+                return None;
             }
             Some(replay(m, f.body, i, env).reach)
         });
@@ -870,34 +861,41 @@ impl<'a> Laws<'_, 'a> {
         if !uses(m, &source, p.name) {
             return None;
         }
-        let filtered_on_param = uses_any(m, &source, NAN_FILTERS) || {
-            let mut filtered = false;
+        if uses_any(m, &source, NAN_FILTERS) {
+            return Some((
+                Status::Discharged,
+                "NaN is filtered on this collection expression".into(),
+            ));
+        }
+        let pre_sort_nan_guard = {
+            let mut guarded = false;
             let mut stmt_start = f.body.0;
             for k in f.body.0..=open {
                 if k == open || matches!(m.text(k), ";" | "{" | "}") {
                     let seg: Vec<usize> = (stmt_start..k).collect();
                     let has_nan_check = uses(m, &seg, p.name) && uses_any(m, &seg, NAN_FILTERS);
                     let mutates_or_guards = uses_any(m, &seg, &["retain"])
-                        || ((uses_any(m, &seg, &["any", "iter"]) && !uses_any(m, &seg, &["all"]))
-                            && seg.iter().any(|&j| {
-                                matches!(
-                                    m.text(j),
-                                    "if" | "assert" | "debug_assert" | "ensure" | "return"
-                                )
-                            }));
+                        || seg.iter().any(|&j| {
+                            matches!(
+                                m.text(j),
+                                "if" | "assert" | "debug_assert" | "ensure" | "return"
+                            )
+                        });
                     if has_nan_check && mutates_or_guards {
-                        filtered = true;
+                        guarded = true;
                         break;
                     }
                     stmt_start = k + 1;
                 }
             }
-            filtered
+            guarded
         };
-        if filtered_on_param {
+        if pre_sort_nan_guard {
+            // Return `Status::Open` (never false PROVEN on `.all(|x| x.is_finite())`,
+            // and never false DISCHARGED on non-exiting `if xs.iter().any(is_nan) { log(); }`).
             return Some((
-                Status::Discharged,
-                "NaN is filtered on this collection in the same function".into(),
+                Status::Open,
+                "pre-sort NaN check or retain is present on this collection; exact exit/predicate not modelled".into(),
             ));
         }
         if uses_any(
@@ -1264,46 +1262,52 @@ impl<'a> Laws<'_, 'a> {
                 }
             }
         }
-        let has_offset_arith = index_flow.iter().any(|&k| {
-            matches!(m.text(k), "+" | "-" | "*" | "/" | "%")
-                || (m.text(k.wrapping_sub(1)) == "."
-                    && matches!(
-                        m.text(k),
-                        "saturating_add"
-                            | "saturating_sub"
-                            | "wrapping_add"
-                            | "wrapping_sub"
-                            | "checked_add"
-                            | "checked_sub"
-                            | "overflowing_add"
-                            | "overflowing_sub"
-                            | "strict_add"
-                            | "strict_sub"
-                            | "add"
-                            | "sub"
-                            | "mul"
-                            | "div"
-                            | "rem"
-                    ))
+        // Strict whitelist for boundary-API discharge: only discharge when the slice receiver is a
+        // single identifier `rn`, `index_flow` has ZERO arithmetic/bitwise operators, and EVERY call
+        // in `index_flow` is either a direct boundary-index method on `rn` (`floor_char_boundary`,
+        // `ceil_char_boundary`, `find`, `rfind`) or a bare `.unwrap()`/`.expect(...)` (never
+        // `.unwrap_or(1)`, `.max(1)`, `.count()`, `.saturating_add(1)`, or calls on another string).
+        const DIRECT_INDEX_APIS: &[&str] =
+            &["floor_char_boundary", "ceil_char_boundary", "find", "rfind"];
+        let has_offset_op = index_flow.iter().any(|&k| {
+            matches!(
+                m.text(k),
+                "+" | "-" | "*" | "/" | "%" | "|" | "&" | "^" | "<<" | ">>"
+            )
         });
         let recv_name = (receiver.1 == receiver.0 + 1)
             .then(|| m.ident(receiver.0))
             .flatten();
-        let same_recv_boundary_api = index_flow.iter().any(|&k| {
-            let api = m.text(k);
-            api != "is_char_boundary"
-                && BOUNDARY_APIS.contains(&api)
-                && (recv_name.is_none()
-                    || (m.text(k.wrapping_sub(1)) == "."
-                        && m.ident(k.wrapping_sub(2)) == recv_name))
-        });
+        let mut saw_direct_api = false;
+        let mut all_calls_whitelisted = recv_name.is_some();
+        if let Some(rn) = recv_name {
+            for &k in &index_flow {
+                if m.text(k) == "(" && k >= 1 && m.ident(k - 1).is_some() {
+                    let callee = m.text(k - 1);
+                    let is_method = k >= 2 && m.text(k - 2) == ".";
+                    if is_method
+                        && DIRECT_INDEX_APIS.contains(&callee)
+                        && k >= 3
+                        && m.ident(k - 3) == Some(rn)
+                    {
+                        saw_direct_api = true;
+                    } else if is_method && matches!(callee, "unwrap" | "expect") {
+                        // Safe unwrapping of Option<usize> from rn.find(...)
+                    } else {
+                        all_calls_whitelisted = false;
+                        break;
+                    }
+                }
+            }
+        }
         if let Some(outcome @ (Status::Open, _)) = &mut best
-            && !has_offset_arith
-            && same_recv_boundary_api
+            && !has_offset_op
+            && saw_direct_api
+            && all_calls_whitelisted
         {
             *outcome = (
                 Status::Discharged,
-                "the offset comes from a character-boundary API".into(),
+                "the offset comes directly from a character-boundary API on the same string".into(),
             );
         }
         // A subtraction defining the slice offset and its invalid byte use
@@ -1474,86 +1478,111 @@ impl<'a> Laws<'_, 'a> {
         };
         let string_keyed = (at..eq).any(|i| matches!(m.text(i), "Record" | "key"))
             && (at..eq).any(|i| m.text(i) == "string");
-        // Exclude `= {}` nested inside an anonymous arrow/callback parameter list or body
-        // so `cb = () => { const opts = {}; }` or `[1].map((opts = {}) => opts)` never aliases outer `opts`.
-        let param_owner = m
+        // Determine exact lexical scope of `= {}`:
+        // 1) If `eq` sits inside a named function's parameter list (`f.sig < eq < f.body.0`):
+        //    - If at parameter depth == 1, scope is `f.body`.
+        //    - If deeper (e.g. `cb = () => { const opts = {}; }`), NEVER promote to module scope — return!
+        let in_func_header = m
             .funcs
             .iter()
             .filter(|f| f.sig < eq && eq < f.body.0)
-            .min_by_key(|f| f.body.0 - f.sig)
-            .filter(|f| {
-                // Ensure `eq` is at top-level parameter depth (depth == 1 inside outer `(...)`)
-                let Some(open_p) = (f.sig..f.body.0).find(|&j| m.text(j) == "(") else {
-                    return false;
-                };
-                if eq <= open_p {
-                    return false;
+            .min_by_key(|f| f.body.0 - f.sig);
+        let param_owner = if let Some(f) = in_func_header {
+            let Some(open_p) = (f.sig..f.body.0).find(|&j| m.text(j) == "(") else {
+                return;
+            };
+            if eq <= open_p {
+                return;
+            }
+            let mut depth = 0i32;
+            for j in open_p..eq {
+                match m.text(j) {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    _ => {}
                 }
-                let mut depth = 0i32;
-                for j in open_p..eq {
-                    match m.text(j) {
-                        "(" | "[" | "{" => depth += 1,
-                        ")" | "]" | "}" => depth -= 1,
-                        _ => {}
-                    }
-                }
-                depth == 1
-            })
-            .map(|f| f.body);
-        // Check if `eq` sits inside an inline anonymous arrow/function body or parameter list
-        // within an enclosing named function; if so, bound its scope to that anonymous body (or skip).
-        let anon_scope: Option<Option<Range>> = if param_owner.is_none() {
-            if let Some(fi) = self.p.func_at(mi, eq) {
-                let fb = m.funcs[fi].body;
-                let mut found: Option<Option<Range>> = None;
-                for j in fb.0..eq {
-                    if m.text(j) == "=>" {
-                        if m.text(j + 1) == "{" {
-                            if let Some(cl) = close_of(&m.toks, j + 1)
-                                && eq > j + 1
-                                && eq < cl
-                            {
-                                found = Some(Some((j + 2, cl - 1)));
-                            }
-                        } else if j > fb.0 && m.text(j - 1) == ")" {
-                            // Expression arrow or param list right before `=>`
+            }
+            if depth == 1 {
+                Some(f.body)
+            } else {
+                // Nested inside a default-parameter callback/object literal; not a param of `f`.
+                return;
+            }
+        } else {
+            None
+        };
+        // 2) If `eq` is inside an inline anonymous `function(...)` or arrow `(opts = {}) => ...`
+        //    or a nested block `{ const opts = {}; }`, bind scope to its innermost enclosing `{ ... }`
+        //    block (or skip expression-bodied callbacks) instead of leaking to the outer function!
+        let scope: Range = if let Some(fb) = param_owner {
+            fb
+        } else if let Some(fi) = self.p.func_at(mi, eq) {
+            let fb = m.funcs[fi].body;
+            let mut inner_param_scope: Option<Option<Range>> = None;
+            for j in fb.0..eq {
+                if m.text(j) == "("
+                    && let Some(cl) = close_of(&m.toks, j)
+                    && eq > j
+                    && eq < cl
+                {
+                    let is_anon_fn = j > fb.0 && m.text(j - 1) == "function";
+                    let is_arrow = m.text(cl) == "=>"
+                        || (m.text(cl) == ":" && (cl..fb.1).take(12).any(|t| m.text(t) == "=>"));
+                    if is_anon_fn {
+                        if let Some(ob) = (cl..fb.1).find(|&t| m.text(t) == "{")
+                            && let Some(bcl) = close_of(&m.toks, ob)
+                        {
+                            inner_param_scope = Some(Some((ob + 1, bcl - 1)));
+                        } else {
+                            inner_param_scope = Some(None);
                         }
-                    } else if m.text(j) == "("
-                        && let Some(cl) = close_of(&m.toks, j)
-                        && eq > j
-                        && eq < cl
-                        && (m.text(cl) == "=>"
-                            || (m.text(cl) == ":"
-                                && (cl..fb.1).take(12).any(|t| m.text(t) == "=>")))
-                    {
-                        // Default param `(opts = {}) => ...` inside an inline arrow callback!
+                    } else if is_arrow {
                         let arrow = (cl..fb.1).take(15).find(|&t| m.text(t) == "=>");
                         if let Some(ar) = arrow
                             && m.text(ar + 1) == "{"
                             && let Some(bcl) = close_of(&m.toks, ar + 1)
                         {
-                            found = Some(Some((ar + 2, bcl - 1)));
+                            inner_param_scope = Some(Some((ar + 2, bcl - 1)));
                         } else {
-                            found = Some(None);
+                            inner_param_scope = Some(None);
                         }
                     }
                 }
-                found
+            }
+            if let Some(inner) = inner_param_scope {
+                let Some(r) = inner else {
+                    return;
+                };
+                r
             } else {
-                None
+                // Find the innermost `{ ... }` block strictly containing `eq` within `fb`.
+                let mut best_block = fb;
+                for j in fb.0..eq {
+                    if m.text(j) == "{"
+                        && let Some(cl) = close_of(&m.toks, j)
+                        && eq > j
+                        && eq < cl
+                        && (cl - 1 - (j + 1)) < (best_block.1 - best_block.0)
+                    {
+                        best_block = (j + 1, cl - 1);
+                    }
+                }
+                best_block
             }
         } else {
-            None
-        };
-        let scope = if let Some(inner) = anon_scope {
-            let Some(r) = inner else {
+            // Module-level declaration: only treat as module-scoped if at top-level brace depth 0.
+            let mut depth = 0i32;
+            for j in 0..eq {
+                match m.text(j) {
+                    "{" | "(" | "[" => depth += 1,
+                    "}" | ")" | "]" => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth != 0 {
                 return;
-            };
-            r
-        } else {
-            param_owner
-                .or_else(|| self.p.func_at(mi, eq).map(|f| m.funcs[f].body))
-                .unwrap_or((0, m.toks.len()))
+            }
+            (0, m.toks.len())
         };
         let module_scoped = scope == (0, m.toks.len());
         let mention = |i: usize| m.ident(i) == Some(name);
@@ -1583,19 +1612,33 @@ impl<'a> Laws<'_, 'a> {
                 continue;
             };
             let f = &m.funcs[fi];
-            // Skip lookups shadowed by a later local `const|let|var <name>` redeclaration (e.g. `const opts = Object.create(null)`).
+            // Skip lookups shadowed by a same-block (brace_depth == 0) `const|let|var <name>`
+            // redeclaration — ignore block-scoped redeclarations inside nested `{ ... }`!
             let redecl_lo = if module_scoped {
                 f.body.0
             } else {
-                (eq + 3).max(f.body.0)
+                (eq + 3).max(scope.0)
             };
-            if (module_scoped && f.params.iter().any(|p| p.name == name))
-                || (redecl_lo < i
-                    && (redecl_lo..i).any(|j| {
-                        m.ident(j) == Some(name)
-                            && matches!(m.text(j.wrapping_sub(1)), "const" | "let" | "var")
-                    }))
-            {
+            let shadowed_same_block = redecl_lo < i && {
+                let mut bdepth = 0i32;
+                let mut found = false;
+                for j in redecl_lo..i {
+                    match m.text(j) {
+                        "{" => bdepth += 1,
+                        "}" => bdepth -= 1,
+                        _ if bdepth == 0
+                            && m.ident(j) == Some(name)
+                            && matches!(m.text(j.wrapping_sub(1)), "const" | "let" | "var") =>
+                        {
+                            found = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            };
+            if (module_scoped && f.params.iter().any(|p| p.name == name)) || shadowed_same_block {
                 continue;
             }
             let origin = key_origin(m, f, i, word, name);
@@ -2140,22 +2183,36 @@ fn is_pipe_joined_expr(m: &Module<'_>, mut lo: usize, mut hi: usize) -> bool {
     false
 }
 
+/// Conservative straight-line binding check for dynamic `'|'.join(...)` regex variables.
+/// Returns `true` ONLY when the last top-level unconditional assignment to `name` in `start..end`
+/// is a raw pipe-joined expression AND `name` is never reassigned in any subsequent block,
+/// arrow, or conditional before `end` (fail-closed to `false` / `Status::Open` on ambiguity).
 fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) -> bool {
     let mut paren_depth = 0i32;
-    let mut scope_bindings: Vec<Option<(usize, usize)>> = vec![None];
+    let mut brace_depth = 0i32;
+    let mut latest: Option<(usize, usize)> = None;
     let mut k = start;
     while k < end {
         let txt = m.text(k);
-        // Skip nested function / closure bodies completely so inner `def helper(): p = ...` or
-        // `function f(p) { p = ... }` NEVER mutates outer `p`.
-        if matches!(txt, "def" | "fn" | "function")
-            && k > start
-            && let Some(open_b) = (k + 1..end).find(|&j| m.text(j) == "{")
-            && let Some(cl) = close_of(&m.toks, open_b)
-            && cl <= end
-        {
-            k = cl;
-            continue;
+        // Skip nested function bodies cleanly (skip past parameter parens first so `def f(cfg={}):`
+        // doesn't mistake `{}` in defaults/types for the function body!).
+        if matches!(txt, "def" | "fn" | "function") && k > start {
+            let mut j = k + 1;
+            while j < end && m.text(j) != "{" {
+                if matches!(m.text(j), "(" | "[") {
+                    j = close_of(&m.toks, j).unwrap_or(end);
+                } else {
+                    j += 1;
+                }
+            }
+            if j < end
+                && m.text(j) == "{"
+                && let Some(cl) = close_of(&m.toks, j)
+                && cl <= end
+            {
+                k = cl;
+                continue;
+            }
         }
         if txt == "=>"
             && m.text(k + 1) == "{"
@@ -2177,24 +2234,26 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                 continue;
             }
             "{" => {
-                // Skip JS/TS object destructuring (`const { p = ... } = cfg`) and object literals.
-                if matches!(
-                    m.text(k.wrapping_sub(1)),
-                    "const" | "let" | "var" | "=" | "(" | "," | ":" | "return"
-                ) && let Some(cl) = close_of(&m.toks, k)
+                // Skip JS/TS object destructuring (`const { p = ... } = cfg`) & object literals ONLY
+                // (NEVER skip Python layout blocks after `:` where `Kind::Layout`!).
+                if m.lang == Lang::Web
+                    && m.toks[k].kind != Kind::Layout
+                    && matches!(
+                        m.text(k.wrapping_sub(1)),
+                        "const" | "let" | "var" | "=" | "(" | "," | "return"
+                    )
+                    && let Some(cl) = close_of(&m.toks, k)
                     && cl <= end
                 {
                     k = cl;
                     continue;
                 }
-                scope_bindings.push(None);
+                brace_depth += 1;
                 k += 1;
                 continue;
             }
             "}" => {
-                if scope_bindings.len() > 1 {
-                    scope_bindings.pop();
-                }
+                brace_depth = (brace_depth - 1).max(0);
                 k += 1;
                 continue;
             }
@@ -2206,8 +2265,27 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
             && m.text(k.wrapping_sub(1)) != "."
             && matches!(m.text(k + 1), "=" | "+=")
         {
+            // Check whether this assignment is preceded on the same statement by an arrow `=>`
+            // or unbraced control-flow header (`if (...) p = ...`, `else p = ...`).
+            let stmt_lo = (start..k)
+                .rev()
+                .find(|&t| matches!(m.text(t), ";" | "{" | "}"))
+                .map_or(start, |t| t + 1);
+            let is_conditional_or_arrow = (stmt_lo..k).any(|t| {
+                matches!(
+                    m.text(t),
+                    "=>" | "if" | "else" | "for" | "while" | "try" | "catch" | "case"
+                )
+            });
+            if brace_depth > 0 || is_conditional_or_arrow {
+                // Assignment inside a nested block (e.g. Python `if '|' in p: p = f'(?:{p})'`),
+                // expression arrow `() => p = ...`, or unbraced `if`: cannot prove raw pipe-join
+                // and invalidates any earlier outer pipe-join binding!
+                latest = None;
+                k += 1;
+                continue;
+            }
             let is_plain_assign = m.text(k + 1) == "=";
-            let is_block_decl = matches!(m.text(k.wrapping_sub(1)), "const" | "let" | "var");
             let mut j = k + 2;
             let mut depth = 0i32;
             let mut stmt_end = end;
@@ -2239,29 +2317,15 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                 }
                 j += 1;
             }
-            let rhs = if is_plain_assign {
-                (k + 2, stmt_end)
+            latest = if is_plain_assign {
+                Some((k + 2, stmt_end))
             } else {
-                (stmt_end, stmt_end)
+                None
             };
-            if is_block_decl || scope_bindings.len() == 1 {
-                if let Some(slot) = scope_bindings.last_mut() {
-                    *slot = Some(rhs);
-                }
-            } else {
-                // Reassigning an outer binding inside a conditional/nested block makes its
-                // post-block value path-dependent (e.g. early-return `if`), so clear outer slots
-                // instead of promoting the conditional RHS to outer scope!
-                let n = scope_bindings.len();
-                for outer in &mut scope_bindings[..n - 1] {
-                    *outer = None;
-                }
-                scope_bindings[n - 1] = Some(rhs);
-            }
         }
         k += 1;
     }
-    let Some((lo, hi)) = scope_bindings.into_iter().rev().flatten().next() else {
+    let Some((lo, hi)) = latest else {
         return false;
     };
     is_pipe_joined_expr(m, lo, hi)
@@ -2507,7 +2571,13 @@ fn key_origin<'a>(
         }
         let binds_key = match (i + 2..close).find(|&k| matches!(m.text(k), "of" | "in")) {
             Some(of) => m.mentions((i + 2, of), &[key]),
-            None => m.mentions((i + 2, close), &[key]),
+            // For C-style `for (let j = 0; j < k.length; j++)`, only match if `key` is actually
+            // declared or mutated in the header, NOT merely read (`k.length`)!
+            None => (i + 2..close).any(|t| {
+                m.ident(t) == Some(key)
+                    && (matches!(m.text(t.wrapping_sub(1)), "let" | "var" | "const")
+                        || matches!(m.text(t + 1), "=" | "+=" | "-=" | "++" | "--"))
+            }),
         };
         if !binds_key {
             continue;
@@ -2526,12 +2596,20 @@ fn key_origin<'a>(
         return KeyOrigin::Closed;
     }
     let source = flow(m, f.body, (of + 1, close - 1));
-    // Any function/method call other than a bare `.split(...)` may filter/sanitize keys (e.g.
-    // `.filter`, `.map`, `.reduce`, `.match(/[0-9]+/g)`, or a sanitizing helper call).
-    let has_non_split_call = source.iter().any(|&k| {
-        m.text(k) == "(" && !(k >= 2 && m.text(k - 1) == "split" && m.text(k - 2) == ".")
+    // Reject ternary expressions (`items.length > 0 ? ['a'] : ['c']`) where a StrSeq param only
+    // appears in the condition, and reject any function/method call except `.split("<literal>")`
+    // (never regex `.split(/[^0-9]+/)`, `.filter`, `.map`, `.reduce`, `.match`, or helper calls).
+    if source.iter().any(|&k| m.text(k) == "?") {
+        return KeyOrigin::Unknown;
+    }
+    let has_non_literal_split_call = source.iter().any(|&k| {
+        m.text(k) == "("
+            && !(k >= 2
+                && m.text(k - 1) == "split"
+                && m.text(k - 2) == "."
+                && m.toks.get(k + 1).is_some_and(|t| t.kind == Kind::Str))
     });
-    if has_non_split_call {
+    if has_non_literal_split_call {
         return KeyOrigin::Unknown;
     }
     let direct = close - 1 - (of + 1) == 1;

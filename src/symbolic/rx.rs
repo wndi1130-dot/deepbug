@@ -609,7 +609,7 @@ fn has_inline_flag_group(pattern: &str) -> bool {
                 && bytes.get(i + 1) == Some(&b'?')
                 && bytes.get(i + 2).is_some_and(|b| {
                     (b.is_ascii_alphabetic() && (*b != b'P' || bytes.get(i + 3) != Some(&b'<')))
-                        || *b == b'-'
+                        || matches!(*b, b'-' | b'#' | b'>')
                 }) =>
             {
                 return true;

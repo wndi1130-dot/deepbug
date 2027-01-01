@@ -18,6 +18,13 @@ pub enum Num {
     Int,
     Uint,
     Real,
+    F32,
+}
+
+impl Num {
+    fn is_float(self) -> bool {
+        matches!(self, Self::Real | Self::F32)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -304,14 +311,33 @@ impl<'m, 'a> Eval<'m, 'a> {
     }
 
     fn arithmetic(&self, op: &str, (x, kx): (f64, Num), (y, ky): (f64, Num)) -> Val {
-        let kind = if kx == Num::Real || ky == Num::Real {
+        let kind = if kx == Num::F32 || ky == Num::F32 {
+            Num::F32
+        } else if kx == Num::Real || ky == Num::Real {
             Num::Real
         } else if kx == Num::Uint || ky == Num::Uint {
             Num::Uint
         } else {
             Num::Int
         };
-        let integral = kind != Num::Real && self.m.lang != Lang::Web;
+        let integral = !kind.is_float() && self.m.lang != Lang::Web;
+        if kind == Num::F32 {
+            let (xf, yf) = (x as f32, y as f32);
+            let value = match op {
+                "<" => return Val::Bool(xf < yf),
+                "<=" => return Val::Bool(xf <= yf),
+                ">" => return Val::Bool(xf > yf),
+                ">=" => return Val::Bool(xf >= yf),
+                "+" => (xf + yf) as f64,
+                "-" => (xf - yf) as f64,
+                "*" => (xf * yf) as f64,
+                "/" => (xf / yf) as f64,
+                "%" => (xf % yf) as f64,
+                "**" => xf.powf(yf) as f64,
+                _ => return Val::Tainted,
+            };
+            return Val::Num(value, Num::F32);
+        }
         let value = match op {
             "<" => return Val::Bool(x < y),
             "<=" => return Val::Bool(x <= y),
@@ -379,9 +405,7 @@ impl<'m, 'a> Eval<'m, 'a> {
             "-" => {
                 *pos += 1;
                 match self.unary(pos, hi) {
-                    Val::Num(n, k) => {
-                        Val::Num(-n, if k == Num::Real { Num::Real } else { Num::Int })
-                    }
+                    Val::Num(n, k) => Val::Num(-n, if k.is_float() { k } else { Num::Int }),
                     other => other,
                 }
             }
@@ -430,7 +454,9 @@ impl<'m, 'a> Eval<'m, 'a> {
                     || clean.starts_with("0B")
                     || clean.starts_with("0o")
                     || clean.starts_with("0O");
-                let kind = if !base_prefix && (clean.ends_with("f64") || clean.ends_with("f32")) {
+                let kind = if !base_prefix && clean.ends_with("f32") {
+                    Num::F32
+                } else if !base_prefix && clean.ends_with("f64") {
                     Num::Real
                 } else if ["usize", "u128", "u64", "u32", "u16", "u8"]
                     .iter()
@@ -449,7 +475,14 @@ impl<'m, 'a> Eval<'m, 'a> {
                 } else {
                     Num::Int
                 };
-                parse_num(t.text).map_or(Val::Free, |n| Val::Num(n, kind))
+                parse_num(t.text).map_or(Val::Free, |n| {
+                    let v = if kind == Num::F32 {
+                        (n as f32) as f64
+                    } else {
+                        n
+                    };
+                    Val::Num(v, kind)
+                })
             }
             Kind::Str | Kind::Char => Val::Str(unescape(&t)),
             Kind::Template if !t.text.contains('{') => Val::Str(unescape(&t)),
@@ -662,7 +695,8 @@ impl<'m, 'a> Eval<'m, 'a> {
             "abs" => number(one).map(|(n, k)| Val::Num(n.abs(), k)),
             "isnan" | "isNaN" | "IsNaN" => number(one).map(|(n, _)| Val::Bool(n.is_nan())),
             "isfinite" | "isFinite" => number(one).map(|(n, _)| Val::Bool(n.is_finite())),
-            "float" | "float64" | "float32" => number(one).map(|(n, _)| Val::Num(n, Num::Real)),
+            "float" | "float64" => number(one).map(|(n, _)| Val::Num(n, Num::Real)),
+            "float32" => number(one).map(|(n, _)| Val::Num((n as f32) as f64, Num::F32)),
             "int" | "int64" | "int32" | "uint" | "uint64" | "uint32" => {
                 number(one).map(|(n, _)| Val::Num(n.trunc(), Num::Int))
             }
@@ -730,10 +764,10 @@ impl<'m, 'a> Eval<'m, 'a> {
                     *pos += 2;
                     if let Val::Num(n, k) = v {
                         const EXACT_MAX: f64 = (1u64 << 53) as f64;
-                        v = if k == Num::Real {
+                        v = if k.is_float() {
                             match ty {
                                 "f64" => Val::Num(n, Num::Real),
-                                "f32" => Val::Num((n as f32) as f64, Num::Real),
+                                "f32" => Val::Num((n as f32) as f64, Num::F32),
                                 "u8" => Val::Num(
                                     if n.is_nan() {
                                         0.0
@@ -805,7 +839,7 @@ impl<'m, 'a> Eval<'m, 'a> {
                         } else if ty == "f64" {
                             Val::Num(n, Num::Real)
                         } else if ty == "f32" {
-                            Val::Num((n as f32) as f64, Num::Real)
+                            Val::Num((n as f32) as f64, Num::F32)
                         } else if !n.is_finite() || n.abs() > EXACT_MAX {
                             Val::Tainted
                         } else {
@@ -1553,11 +1587,28 @@ impl<'a> Replay<'_, 'a> {
     fn exits(&self, r: Range) -> bool {
         let mut i = r.0;
         while i < r.1 {
+            let txt = self.m.text(i);
+            // Skip nested function/class definitions (their `return` does not exit the outer function),
+            // but DO inspect nested `if`/`match`/plain `{ ... }` blocks so opaque nested exits taint!
+            if matches!(txt, "fn" | "def" | "class" | "function")
+                && let Some(open) = block_open(self.m, i + 1)
+                && let Some(close) = close_of(&self.m.toks, open)
+            {
+                i = close;
+                continue;
+            }
+            if txt == "=>"
+                && self.m.text(i + 1) == "{"
+                && let Some(close) = close_of(&self.m.toks, i + 1)
+            {
+                i = close;
+                continue;
+            }
             if self.m.ident(i).is_some_and(Self::is_exit_ident) {
                 return true;
             }
-            i = match self.m.text(i) {
-                "{" | "(" | "[" => close_of(&self.m.toks, i).unwrap_or(r.1),
+            i = match txt {
+                "(" | "[" => close_of(&self.m.toks, i).unwrap_or(r.1),
                 _ => i + 1,
             };
         }
@@ -1791,7 +1842,8 @@ impl<'a> Replay<'_, 'a> {
                 self.chain(chain, k + 1)
             }
             Tri::Unknown => {
-                if self.exits(*body) {
+                let then_exits = self.exits(*body);
+                if then_exits {
                     self.tainted = true;
                 }
                 if self.m.lang == Lang::Go {
@@ -1800,16 +1852,27 @@ impl<'a> Replay<'_, 'a> {
                     if step != Step::Arrived {
                         self.pop_scope();
                     }
+                    // If the `else` branch blocks while the `then` branch did NOT exit,
+                    // `Tri::Unknown` cannot soundly discharge the post-if site!
+                    if matches!(step, Step::Blocked(_)) && !then_exits {
+                        self.tainted = true;
+                        return Step::Passed;
+                    }
                     return step;
                 }
                 self.pop_scope();
                 self.env = saved;
                 self.taint_writes(*body);
-                self.chain(chain, k + 1)
+                let step = self.chain(chain, k + 1);
+                if matches!(step, Step::Blocked(_)) && !then_exits {
+                    self.tainted = true;
+                    return Step::Passed;
+                }
+                step
             }
             Tri::Free => {
-                // The condition is ours to choose: skip the branch, or take it when skipping blocks.
-                // A later test of the same free variable could undo that choice, so track assumptions.
+                // The condition is ours to choose: skip the branch, or take it when skipping blocks
+                // or when skipping (`else`) overwrites concrete witness bindings while `then` passes.
                 let branch_exits = self.contains_exit(*body);
                 if self.m.lang == Lang::Go {
                     let after_init = self.env.clone();
@@ -1820,21 +1883,33 @@ impl<'a> Replay<'_, 'a> {
                     }
                     self.taint_writes(*body);
                     let skipped = self.chain(chain, k + 1);
-                    if skipped == Step::Passed {
+                    let else_mutated = k + 1 < chain.branches.len() && self.env != after_init;
+                    if skipped == Step::Passed && (!else_mutated || branch_exits) {
                         self.pop_scope();
                         return skipped;
                     }
+                    let skipped_env = self.env.clone();
+                    let skipped_tainted = self.tainted;
+                    let skipped_free = self.free_assumptions.clone();
                     self.env = after_init;
                     self.tainted = was_tainted;
                     self.free_assumptions = saved_free;
                     self.record_free_guard(*c);
                     let step = self.walk(body.0, body.1);
-                    if step != Step::Arrived {
-                        self.pop_scope();
+                    if step == Step::Passed || skipped != Step::Passed {
+                        if step != Step::Arrived {
+                            self.pop_scope();
+                        }
+                        return step;
                     }
-                    return step;
+                    self.env = skipped_env;
+                    self.tainted = skipped_tainted;
+                    self.free_assumptions = skipped_free;
+                    self.pop_scope();
+                    return skipped;
                 }
                 let entered = std::mem::replace(&mut self.env, saved);
+                let pre_skip = self.env.clone();
                 let saved_scope = self.scopes.pop();
                 let was_tainted = self.tainted;
                 let saved_free = self.free_assumptions.clone();
@@ -1843,9 +1918,13 @@ impl<'a> Replay<'_, 'a> {
                 }
                 self.taint_writes(*body);
                 let skipped = self.chain(chain, k + 1);
-                if skipped == Step::Passed {
+                let else_mutated = k + 1 < chain.branches.len() && self.env != pre_skip;
+                if skipped == Step::Passed && (!else_mutated || branch_exits) {
                     return skipped;
                 }
+                let skipped_env = self.env.clone();
+                let skipped_tainted = self.tainted;
+                let skipped_free = self.free_assumptions.clone();
                 self.env = entered;
                 self.tainted = was_tainted;
                 self.free_assumptions = saved_free;
@@ -1854,10 +1933,17 @@ impl<'a> Replay<'_, 'a> {
                     self.scopes.push(frame);
                 }
                 let step = self.walk(body.0, body.1);
-                if step != Step::Arrived {
-                    self.pop_scope();
+                if step == Step::Passed || skipped != Step::Passed {
+                    if step != Step::Arrived {
+                        self.pop_scope();
+                    }
+                    return step;
                 }
-                step
+                self.pop_scope();
+                self.env = skipped_env;
+                self.tainted = skipped_tainted;
+                self.free_assumptions = skipped_free;
+                skipped
             }
         }
     }
@@ -1885,6 +1971,8 @@ impl<'a> Replay<'_, 'a> {
         let mut maybe_fall = false;
         let mut free_passed_clean = false;
         let mut free_passed_tainted = false;
+        let mut any_free_tainted = false;
+        let mut any_arm_free = false;
         let mut free_guard_ranges: Vec<Range> = Vec::new();
         for (arm_idx, arm) in arms.iter().enumerate() {
             if self.has(arm.head) || arm.guard.is_some_and(|g| self.has(g)) {
@@ -1907,11 +1995,13 @@ impl<'a> Replay<'_, 'a> {
                 };
             }
             if hit == Tri::Free {
+                any_arm_free = true;
                 if subject.0 < subject.1 {
                     free_guard_ranges.push(subject);
                 } else {
-                    // Tagless Go `switch { case cond: ... }` constrains variables in `arm.head`.
-                    free_guard_ranges.push(arm.head);
+                    // Tagless Go `switch { case cond1: ... case cond2: ... }`: each case is an
+                    // independent predicate (like if/else-if), so record per-arm without deduping!
+                    self.record_free_guard(arm.head);
                 }
                 if let Some(g) = arm.guard {
                     free_guard_ranges.push(g);
@@ -1962,15 +2052,20 @@ impl<'a> Replay<'_, 'a> {
                     falling = true;
                     continue;
                 }
-                // A JS `break` only leaves the switch.
-                let left = !rust && matches!(step, Step::Blocked(_)) && !self.returns(arm.body);
+                // A JS/Go `break` only leaves the switch; if both `break` and `return`/`assert`
+                // exist in the same arm, be conservative (taint rather than misclassifying).
+                let has_break = (arm.body.0..arm.body.1).any(|k| self.m.text(k) == "break");
+                let has_ret = self.returns(arm.body);
+                let left = !rust && matches!(step, Step::Blocked(_)) && has_break && !has_ret;
                 if left {
                     if !free_guard_ranges.is_empty() {
                         self.record_free_guard_many(&free_guard_ranges);
                     }
                     return Some((Step::Passed, close));
                 }
-                if matches!(step, Step::Blocked(_)) && (free_passed_clean || free_passed_tainted) {
+                if matches!(step, Step::Blocked(_))
+                    && (free_passed_clean || free_passed_tainted || any_free_tainted)
+                {
                     if !free_guard_ranges.is_empty() {
                         self.record_free_guard_many(&free_guard_ranges);
                     }
@@ -1989,9 +2084,13 @@ impl<'a> Replay<'_, 'a> {
                 let was_tainted = self.tainted;
                 self.tainted = false;
                 let mut cur_step = self.walk(arm.body.0, arm.body.1);
+                let mut arm_has_break = (arm.body.0..arm.body.1).any(|k| self.m.text(k) == "break");
+                let mut arm_has_ret = self.returns(arm.body);
                 let mut arm_left =
-                    !rust && matches!(cur_step, Step::Blocked(_)) && !self.returns(arm.body);
-                let mut arm_escaped = if self.m.lang == Lang::Web {
+                    !rust && matches!(cur_step, Step::Blocked(_)) && arm_has_break && !arm_has_ret;
+                let arm_ambig_break =
+                    !rust && matches!(cur_step, Step::Blocked(_)) && arm_has_break && arm_has_ret;
+                let arm_escaped = if self.m.lang == Lang::Web {
                     if arm_left {
                         true
                     } else if cur_step == Step::Passed {
@@ -2000,13 +2099,20 @@ impl<'a> Replay<'_, 'a> {
                         let mut escaped = true;
                         for next_arm in &arms[arm_idx + 1..] {
                             cur_step = self.walk(next_arm.body.0, next_arm.body.1);
+                            arm_has_break = (next_arm.body.0..next_arm.body.1)
+                                .any(|k| self.m.text(k) == "break");
+                            arm_has_ret = self.returns(next_arm.body);
                             arm_left = matches!(cur_step, Step::Blocked(_))
-                                && !self.returns(next_arm.body);
+                                && arm_has_break
+                                && !arm_has_ret;
                             if arm_left {
                                 escaped = true;
                                 break;
                             }
                             if matches!(cur_step, Step::Blocked(_)) {
+                                if arm_has_break && arm_has_ret {
+                                    self.tainted = true;
+                                }
                                 escaped = false;
                                 break;
                             }
@@ -2018,6 +2124,9 @@ impl<'a> Replay<'_, 'a> {
                 } else {
                     cur_step == Step::Passed || arm_left
                 };
+                if self.tainted || arm_ambig_break {
+                    any_free_tainted = true;
+                }
                 if arm_escaped {
                     if self.tainted {
                         free_passed_tainted = true;
@@ -2025,7 +2134,6 @@ impl<'a> Replay<'_, 'a> {
                         free_passed_clean = true;
                     }
                 }
-                let _ = &mut arm_escaped;
                 self.tainted = was_tainted;
             } else if hit == Tri::Unknown && self.exits(arm.body) {
                 self.tainted = true;
@@ -2043,6 +2151,15 @@ impl<'a> Replay<'_, 'a> {
         if !free_guard_ranges.is_empty() {
             self.record_free_guard_many(&free_guard_ranges);
         }
+        // Rust `match` is always exhaustive even without a `_` wildcard (e.g. Option/Result/enum):
+        // if no arm passed cleanly, either taint (if any arm passed/blocked tainted) or block!
+        if rust && any_arm_free && !free_passed_clean {
+            if free_passed_tainted || any_free_tainted {
+                self.tainted = true;
+                return Some((Step::Passed, close));
+            }
+            return Some((Step::Blocked(self.line(at)), close));
+        }
         Some((Step::Passed, close))
     }
 
@@ -2050,7 +2167,7 @@ impl<'a> Replay<'_, 'a> {
         (r.0..r.1).any(|i| {
             self.m
                 .ident(i)
-                .is_some_and(|t| EXITS.contains(&t) && t != "break")
+                .is_some_and(|t| Self::is_exit_ident(t) && t != "break")
         })
     }
 
@@ -2237,7 +2354,36 @@ impl<'a> Replay<'_, 'a> {
                     not(t)
                 };
                 if ok == Tri::Free {
-                    self.record_free_guard_many(&[a, b]);
+                    let identical_tokens = (a.0..a.1)
+                        .map(|i| self.m.text(i))
+                        .eq((b.0..b.1).map(|i| self.m.text(i)));
+                    let is_eq = matches!(head, "assert_eq" | "debug_assert_eq");
+                    if identical_tokens && is_eq {
+                        self.record_free_guard_many(&[a, b]);
+                    } else {
+                        // Overlapping free vars between operands (e.g. `assert_ne!(tag, tag)` or
+                        // `assert_eq!(tag, tag + 1)`) may be unsatisfiable — taint conservatively!
+                        let free_in = |r: Range| -> Vec<&'a str> {
+                            (r.0..r.1.min(self.m.toks.len()))
+                                .filter_map(|i| {
+                                    let n = self.m.ident(i)?;
+                                    if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
+                                        || self.env.contains_key(n)
+                                        || is_keyword(n)
+                                    {
+                                        return None;
+                                    }
+                                    Some(n)
+                                })
+                                .collect()
+                        };
+                        let fa = free_in(a);
+                        let fb = free_in(b);
+                        if fa.iter().any(|n| fb.contains(n)) {
+                            self.tainted = true;
+                        }
+                        self.record_free_guard_many(&[a, b]);
+                    }
                 }
                 self.tainted |= ok == Tri::Unknown;
                 return (ok == Tri::False).then(|| Step::Blocked(self.line(lo)));
