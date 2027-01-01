@@ -68,15 +68,49 @@ impl Output {
     }
 }
 
-fn read(path: &Path) -> io::Result<String> {
+fn read(path: &Path, lossy: bool) -> io::Result<String> {
     let mut buf = Vec::new();
     File::open(path)?
         .take(MAX_OUTPUT + 1)
         .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_OUTPUT {
+    if !lossy && buf.len() as u64 > MAX_OUTPUT {
         return Err(io::Error::other("child output exceeded 1 MiB"));
     }
-    String::from_utf8(buf).map_err(|_| io::Error::other("non-UTF-8 process output"))
+    if buf.len() as u64 > MAX_OUTPUT {
+        buf.truncate(MAX_OUTPUT as usize);
+    }
+    if lossy {
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    } else {
+        String::from_utf8(buf).map_err(|_| io::Error::other("non-UTF-8 process output"))
+    }
+}
+
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-P", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn file_exceeded(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.len() > MAX_OUTPUT)
 }
 
 /// The owner of the Child always waits, including on timeout or a poll error.
@@ -88,6 +122,7 @@ pub(crate) fn run(
     timeout: Duration,
 ) -> Result<Output, String> {
     let io_dir = Scratch::new()?;
+    let tmp_dir = io_dir.path().join("tmp");
     let (stdin, stdout, stderr) = (
         io_dir.path().join("in"),
         io_dir.path().join("out"),
@@ -96,14 +131,15 @@ pub(crate) fn run(
     let capture = |path: &Path| OpenOptions::new().create_new(true).write(true).open(path);
     let start = Instant::now();
     let mut work = || -> io::Result<Output> {
+        fs::create_dir(&tmp_dir)?;
         fs::write(&stdin, input)?;
         cmd.current_dir(cwd)
             .stdin(Stdio::from(File::open(&stdin)?))
             .stdout(Stdio::from(capture(&stdout)?))
             .stderr(Stdio::from(capture(&stderr)?))
-            .env("TMP", cwd)
-            .env("TEMP", cwd)
-            .env("TMPDIR", cwd);
+            .env("TMP", &tmp_dir)
+            .env("TEMP", &tmp_dir)
+            .env("TMPDIR", &tmp_dir);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -114,7 +150,16 @@ pub(crate) fn run(
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut child = result?;
+        let pid = child.id();
+        let mut overflowed = false;
         let (status, timed_out) = loop {
+            if file_exceeded(&stdout) || file_exceeded(&stderr) {
+                overflowed = true;
+                kill_tree(pid);
+                let _ = child.kill();
+                let status = child.wait()?;
+                break (status, false);
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break (status, false),
                 Ok(None) if start.elapsed() < timeout => {
@@ -123,6 +168,7 @@ pub(crate) fn run(
                     );
                 }
                 result => {
+                    kill_tree(pid);
                     let _ = child.kill();
                     let status = child.wait()?;
                     result?;
@@ -130,10 +176,13 @@ pub(crate) fn run(
                 }
             }
         };
+        if overflowed {
+            return Err(io::Error::other("child output exceeded 1 MiB"));
+        }
         Ok(Output {
             code: status.code(),
-            stdout: read(&stdout)?,
-            stderr: read(&stderr)?,
+            stdout: read(&stdout, timed_out)?,
+            stderr: read(&stderr, true)?,
             timed_out,
         })
     };

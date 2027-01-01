@@ -244,11 +244,22 @@ impl Plan {
         archive: &mut BTreeSet<String>,
     ) -> Result<Vec<Case>, String> {
         let mut all = self.cases.clone();
+        let user_inputs: BTreeSet<String> = self.cases.iter().map(|c| c.input.clone()).collect();
         if self.run.is_some() {
             for draft in proposals.iter().flatten() {
-                archive.extend(draft.inputs.iter().cloned());
+                for inp in &draft.inputs {
+                    if all.len() + archive.len() >= 384 {
+                        break;
+                    }
+                    archive.insert(inp.clone());
+                }
             }
-            all.extend(archive.iter().map(|s| Case::probe(s)));
+            for s in archive.iter() {
+                if all.len() >= 384 {
+                    break;
+                }
+                all.push(Case::probe(s));
+            }
         }
         let labelled: BTreeSet<_> = all
             .iter()
@@ -259,18 +270,31 @@ impl Plan {
         all.sort_by(|a, b| a.input.len().cmp(&b.input.len()).then(a.cmp(b)));
         all.dedup();
         if all.len() > 384 {
-            return Err("probe budget exceeded".into());
+            all.truncate(384);
         }
         if let Some(command) = &self.reference {
             let w = self.base.instantiate(&self.base.original)?;
-            for case in &mut all {
+            let mut filtered = Vec::with_capacity(all.len());
+            for mut case in all {
                 if case.property == Property::Probe {
-                    case.property = Property::Expected(
-                        oracle::execute(&w, command, &case.input, self.timeout)
-                            .map_err(|e| format!("reference oracle: {e}"))?,
-                    );
+                    match oracle::execute(&w, command, &case.input, self.timeout) {
+                        Ok(expected) => {
+                            case.property = Property::Expected(expected);
+                            filtered.push(case);
+                        }
+                        Err(e) if user_inputs.contains(&case.input) => {
+                            return Err(format!("reference oracle: {e}"));
+                        }
+                        Err(_) => {
+                            // Drop out-of-domain candidate-proposed probes rejected by reference oracle
+                            archive.remove(&case.input);
+                        }
+                    }
+                } else {
+                    filtered.push(case);
                 }
             }
+            all = filtered;
         }
         Ok(all)
     }
@@ -287,7 +311,11 @@ impl Plan {
         slicer::collect_all_sources_pub(&w.root, &mut files);
         let rel = self.base.target.to_string_lossy().replace('\\', "/");
         if !files.iter().any(|f| f.rel_path == rel) {
-            return Err(format!("unanalysed target {rel}"));
+            files.push(slicer::SourceFile {
+                rel_path: rel.clone(),
+                lang: self.base.lang,
+                lines: t.source.lines().map(str::to_owned).collect(),
+            });
         }
         let report = proof::analyze_files(&files);
         t.proven = Some(report.proven_count);
@@ -341,10 +369,14 @@ impl Plan {
             }
         }
         if let Some(command) = &self.run {
+            let user_inputs: BTreeSet<&str> = self.cases.iter().map(|c| c.input.as_str()).collect();
             for case in cases {
                 let obs = oracle::observe(&w, command, case, self.timeout);
                 if let Some(e) = &obs.error {
-                    t.fail(e.clone());
+                    if case.property != Property::Probe || user_inputs.contains(case.input.as_str())
+                    {
+                        t.fail(e.clone());
+                    }
                 } else if case.property != Property::Probe {
                     t.passed += 1;
                 }
@@ -406,7 +438,12 @@ impl Plan {
             let rows = trials
                 .iter()
                 .map(|t| {
-                    if t.integrity && t.formal_ok {
+                    if t.integrity
+                        && t.formal_ok
+                        && t.total > 0
+                        && t.passed == t.total
+                        && t.error.is_none()
+                    {
                         t.executable.as_slice()
                     } else {
                         &[]

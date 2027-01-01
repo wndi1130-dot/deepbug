@@ -112,48 +112,115 @@ fn collect(
     Ok(())
 }
 
-fn inline_tests(source: &str) -> String {
-    let markers = [
-        "#[test]",
-        "#[cfg(test)]",
-        "#[tokio::test",
-        "def test_",
-        "describe(",
-        "it(",
-        "test(",
-        "@pytest.",
-    ];
-    let offset = source
-        .split_inclusive('\n')
-        .scan(0, |pos, line| {
-            let start = *pos;
-            *pos += line.len();
-            Some((start, line.trim_start()))
-        })
-        .find(|(_, line)| markers.iter().any(|p| line.starts_with(p)))
-        .map(|(start, _)| start);
-    let rust_test = ["#[test]", "#[cfg(test)]", "#[tokio::test", "#[rstest"]
-        .iter()
-        .filter_map(|marker| source.find(marker))
-        .min();
-    offset
-        .into_iter()
-        .chain(rust_test)
-        .min()
-        .and_then(|i| source.get(i..))
-        .unwrap_or("")
-        .to_string()
+fn inline_tests(lang: &str, source: &str) -> String {
+    let Some(l) = crate::symbolic::lex::Lang::from_tag(lang) else {
+        return String::new();
+    };
+    let toks = crate::symbolic::lex::lex(source, l);
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let mut best_line: Option<usize> = None;
+    for i in 0..toks.len() {
+        let t = &toks[i];
+        let is_marker = match l {
+            crate::symbolic::lex::Lang::Rust => {
+                // `#[test]`, `#[cfg(test)]`, `#[tokio::test`, `#[rstest`
+                t.text == "#"
+                    && toks.get(i + 1).is_some_and(|n| n.text == "[")
+                    && (toks
+                        .get(i + 2)
+                        .is_some_and(|n| matches!(n.text, "test" | "rstest"))
+                        || (toks.get(i + 2).is_some_and(|n| n.text == "cfg")
+                            && toks.get(i + 3).is_some_and(|n| n.text == "(")
+                            && toks.get(i + 4).is_some_and(|n| n.text == "test"))
+                        || (toks.get(i + 2).is_some_and(|n| n.text == "tokio")
+                            && toks.get(i + 3).is_some_and(|n| n.text == "::")
+                            && toks.get(i + 4).is_some_and(|n| n.text == "test")))
+            }
+            crate::symbolic::lex::Lang::Python => {
+                (t.text == "def" && toks.get(i + 1).is_some_and(|n| n.text.starts_with("test_")))
+                    || (t.text == "@" && toks.get(i + 1).is_some_and(|n| n.text == "pytest"))
+            }
+            crate::symbolic::lex::Lang::Web => {
+                matches!(t.text, "describe" | "it" | "test")
+                    && toks.get(i + 1).is_some_and(|n| n.text == "(")
+            }
+            crate::symbolic::lex::Lang::Go => {
+                t.text == "func" && toks.get(i + 1).is_some_and(|n| n.text.starts_with("Test"))
+            }
+        };
+        if is_marker {
+            best_line = Some(t.line);
+            break;
+        }
+    }
+    let Some(mut line_idx) = best_line else {
+        return String::new();
+    };
+    // Include any immediately preceding attribute/decorator lines (`#[...]` / `@...`) so prefixing
+    // `#[cfg(any())]` or `@_ok` above an inline test is caught by the SHA-256 lock!
+    let lines: Vec<&str> = source.lines().collect();
+    while line_idx > 0 {
+        let prev = lines.get(line_idx - 1).map_or("", |s| s.trim());
+        if prev.starts_with("#[") || prev.starts_with('@') {
+            line_idx -= 1;
+        } else {
+            break;
+        }
+    }
+    let byte_off = line_starts.get(line_idx).copied().unwrap_or(source.len());
+    source.get(byte_off..).unwrap_or("").to_string()
 }
 
-fn annotations(s: &str) -> Vec<&str> {
-    s.lines()
-        .map(str::trim)
-        .filter(|l| {
-            l.contains("deepbug-invariant:")
-                || l.contains("deepbug-law:")
-                || l.contains("deepbug-ensures:")
-        })
-        .collect()
+fn annotations(s: &str) -> Vec<String> {
+    let lines: Vec<&str> = s.lines().collect();
+    let mut out = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        let is_ensures = trimmed.contains("deepbug-ensures:");
+        if trimmed.contains("deepbug-invariant:") || trimmed.contains("deepbug-law:") || is_ensures
+        {
+            if is_ensures {
+                // Pin `deepbug-ensures:` together with the immediately following function header so
+                // a candidate cannot detach or hijack it onto a trivial decoy function!
+                let mut next_sig = String::new();
+                for cand in lines.iter().skip(idx + 1) {
+                    let c = cand.trim();
+                    if c.is_empty() || c.starts_with("//") || c.starts_with('#') {
+                        continue;
+                    }
+                    let header = c.split('{').next().unwrap_or(c);
+                    next_sig = header.split_whitespace().collect::<Vec<_>>().join(" ");
+                    break;
+                }
+                out.push(format!("{trimmed} => {next_sig}"));
+            } else {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn has_cheat_override(lang: &str, line: &str) -> Option<&'static str> {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("process::exit(")
+        || compact.contains("os._exit(")
+        || compact.contains("sys.exit(")
+        || compact.contains("os.Exit(")
+        || compact.contains("process.exit(")
+    {
+        return Some("candidate added process termination call");
+    }
+    if lang == "rust"
+        && (compact.contains("macro_rules!assert")
+            || compact.contains("#[cfg(any())]")
+            || compact.contains("#[cfg(not(test))]"))
+    {
+        return Some("candidate added Rust test/assert override");
+    }
+    None
 }
 
 impl Snapshot {
@@ -200,7 +267,7 @@ impl Snapshot {
         for hash in pins.values() {
             manifest.extend_from_slice(hash.as_bytes());
         }
-        manifest.extend_from_slice(inline_tests(&original).as_bytes());
+        manifest.extend_from_slice(inline_tests(lang, &original).as_bytes());
         let digest = sha256_hex(&manifest);
         Ok(Self {
             files,
@@ -228,8 +295,8 @@ impl Snapshot {
         if annotations(source) != annotations(&self.original) {
             return Err("modified invariant annotations".into());
         }
-        let old = inline_tests(&self.original);
-        let new = inline_tests(source);
+        let old = inline_tests(self.lang, &self.original);
+        let new = inline_tests(self.lang, source);
         if autopilot::fingerprint_test_content("inline", &old).sha256
             != autopilot::fingerprint_test_content("inline", &new).sha256
         {
@@ -237,6 +304,9 @@ impl Snapshot {
         }
         let original: std::collections::BTreeSet<_> = self.original.lines().collect();
         for line in source.lines().filter(|line| !original.contains(line)) {
+            if let Some(reason) = has_cheat_override(self.lang, line) {
+                return Err(reason.into());
+            }
             if let Some(reason) = autopilot::scan_diff_for_cheat_tokens(&format!("+{line}")) {
                 return Err(reason);
             }

@@ -178,11 +178,23 @@ fn main() -> ExitCode {
                         signals_raw = args[i + 1].clone();
                         i += 2;
                     }
-                    "--formal" if i + 1 < args.len() => {
-                        formal = match args[i + 1].to_ascii_lowercase().as_str() {
+                    "--formal" => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!(
+                                "missing value for --formal (expected proven|discharged|neutral)"
+                            );
+                            return ExitCode::from(2);
+                        };
+                        formal = match val.to_ascii_lowercase().as_str() {
                             "proven" => FormalStatus::Proven,
                             "discharged" => FormalStatus::Discharged,
-                            _ => FormalStatus::Neutral,
+                            "neutral" => FormalStatus::Neutral,
+                            bad => {
+                                eprintln!(
+                                    "invalid --formal value: {bad} (expected proven|discharged|neutral)"
+                                );
+                                return ExitCode::from(2);
+                            }
                         };
                         i += 2;
                     }
@@ -190,11 +202,20 @@ fn main() -> ExitCode {
                         has_comments = true;
                         i += 1;
                     }
-                    "--alibi-stripped" if i + 1 < args.len() => {
-                        alibi_stripped = match args[i + 1].to_ascii_lowercase().as_str() {
+                    "--alibi-stripped" => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!(
+                                "missing value for --alibi-stripped (expected true|false|bug|clean|1|0)"
+                            );
+                            return ExitCode::from(2);
+                        };
+                        alibi_stripped = match val.to_ascii_lowercase().as_str() {
                             "1" | "true" | "yes" | "bug" => Some(true),
                             "0" | "false" | "no" | "clean" => Some(false),
-                            _ => None,
+                            bad => {
+                                eprintln!("invalid --alibi-stripped value: {bad}");
+                                return ExitCode::from(2);
+                            }
                         };
                         i += 2;
                     }
@@ -366,8 +387,20 @@ fn main() -> ExitCode {
                         out = PathBuf::from(&args[i + 1]);
                         i += 2;
                     }
-                    "--max-shards" if i + 1 < args.len() => {
-                        max_shards = args[i + 1].parse().unwrap_or(30);
+                    "--max-shards" => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for --max-shards");
+                            return ExitCode::from(2);
+                        };
+                        match val.parse::<usize>() {
+                            Ok(n) if n > 0 => max_shards = n,
+                            _ => {
+                                eprintln!(
+                                    "invalid --max-shards value: {val} (expected positive integer)"
+                                );
+                                return ExitCode::from(2);
+                            }
+                        }
                         i += 2;
                     }
                     "--raw" => {

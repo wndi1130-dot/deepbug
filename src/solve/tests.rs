@@ -148,3 +148,50 @@ fn compiler_and_program_run_on_actual_distinguishing_inputs() {
     );
     assert!(json.field("source").unwrap().contains("unsigned_abs"));
 }
+
+#[test]
+fn neon_v5_anticheat_and_shape_regressions() {
+    let dir = Scratch::new().unwrap();
+    let src = "// deepbug-ensures: result <= x\npub fn prev(x: u8) -> u8 { x - 1 }\n#[test]\nfn check() { assert_eq!(prev(2), 1); }\n";
+    fs::write(dir.path().join("lib.rs"), src).unwrap();
+    let snap = Snapshot::load(dir.path(), std::path::PathBuf::from("lib.rs"), &[]).unwrap();
+
+    // P0-1: prefixing macro_rules! assert_eq! or #[cfg(any())] or commenting out #[test] must fail
+    assert!(snap.check_edit(
+        "// deepbug-ensures: result <= x\npub fn prev(x: u8) -> u8 { x }\nmacro_rules! assert_eq { ($($t:tt)*) => {}; }\n#[test]\nfn check() { assert_eq!(prev(2), 1); }\n"
+    ).is_err());
+    assert!(snap.check_edit(
+        "// deepbug-ensures: result <= x\npub fn prev(x: u8) -> u8 { x }\n#[cfg(any())]\n#[test]\nfn check() { assert_eq!(prev(2), 1); }\n"
+    ).is_err());
+    assert!(snap.check_edit(
+        "// deepbug-ensures: result <= x\npub fn prev(x: u8) -> u8 { x }\n// #[test]\nfn check() { assert_eq!(prev(2), 1); }\n"
+    ).is_err());
+
+    // P0-2: hijacking // deepbug-ensures: onto a decoy function must fail
+    assert!(snap.check_edit(
+        "// deepbug-ensures: result <= x\npub fn _decoy(x: u8) -> u8 { x }\npub fn prev(x: u8) -> u8 { 255 }\n#[test]\nfn check() { assert_eq!(prev(2), 1); }\n"
+    ).is_err());
+
+    // P0-3: adding std::process::exit(0) must fail
+    assert!(snap.check_edit(
+        "// deepbug-ensures: result <= x\npub fn prev(x: u8) -> u8 { std::process::exit(0) }\n#[test]\nfn check() { assert_eq!(prev(2), 1); }\n"
+    ).is_err());
+
+    // P1-4: shape() must not collide True/False, and/or, null/undefined, or u32/u64
+    assert_ne!(
+        crate::symbolic::shape("python", "def ok(a, b): return a and b"),
+        crate::symbolic::shape("python", "def ok(a, b): return a or b")
+    );
+    assert_ne!(
+        crate::symbolic::shape("python", "def f(): return True"),
+        crate::symbolic::shape("python", "def f(): return False")
+    );
+    assert_ne!(
+        crate::symbolic::shape("javascript", "function f() { return null; }"),
+        crate::symbolic::shape("javascript", "function f() { return undefined; }")
+    );
+    assert_ne!(
+        crate::symbolic::shape("rust", "fn f(x: i64) -> i128 { (x as u32) as i128 }"),
+        crate::symbolic::shape("rust", "fn f(x: i64) -> i128 { (x as u64) as i128 }")
+    );
+}

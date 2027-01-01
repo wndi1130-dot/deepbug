@@ -127,9 +127,12 @@ fn goals(m: &Module<'_>, f: &Func<'_>, ensures: Option<&str>) -> Option<Vec<Stri
         .map(|p| format!("{} <= {max} -> ", p.name))
         .collect::<String>();
     if let Some(contract) = ensures {
-        let (premises, post) = contract
-            .rsplit_once("->")
-            .map_or(("", contract), |(a, b)| (a, b));
+        let (premises, post) = match (contract.rfind("->"), contract.rfind('→')) {
+            (Some(a), Some(b)) if a >= b => (&contract[..a], &contract[a + 2..]),
+            (_, Some(b)) => (&contract[..b], &contract[b + '→'.len_utf8()..]),
+            (Some(a), None) => (&contract[..a], &contract[a + 2..]),
+            (None, None) => ("", contract),
+        };
         if !premises.is_empty() {
             assumptions.push_str(&format!("{premises} -> "));
         }
@@ -175,7 +178,12 @@ pub(crate) fn contracts(file: &SourceFile) -> Result<Vec<(String, String)>, Stri
     };
     let mut out = Vec::new();
     let mut attached = 0;
-    let annotation = |line: &String| line.trim_start().starts_with("// deepbug-ensures:");
+    fn strip_ensures(line: &str) -> Option<&str> {
+        line.trim_start()
+            .strip_prefix("//")
+            .and_then(|s| s.trim_start().strip_prefix("deepbug-ensures:"))
+    }
+    let annotation = |line: &String| strip_ensures(line).is_some();
     for f in &m.funcs {
         // For an n-bit signed input the largest magnitude is 2^(n-1).
         if let [arg] = f.params.as_slice()
@@ -204,7 +212,7 @@ pub(crate) fn contracts(file: &SourceFile) -> Result<Vec<(String, String)>, Stri
             .line
             .checked_sub(1)
             .and_then(|i| file.lines.get(i))
-            .and_then(|s| s.trim_start().strip_prefix("// deepbug-ensures:"));
+            .and_then(|s| strip_ensures(s));
         let origin = format!("{}:{} {}", file.rel_path, f.line + 1, f.name);
         if ensures.is_some() {
             attached += 1;

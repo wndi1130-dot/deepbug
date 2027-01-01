@@ -22,7 +22,7 @@ mod corpus;
 #[cfg(test)]
 mod integration;
 mod laws;
-mod lex;
+pub(crate) mod lex;
 mod module;
 mod par;
 mod replay;

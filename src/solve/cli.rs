@@ -103,7 +103,11 @@ impl Args {
             let bin = self
                 .ds
                 .clone()
-                .or_else(|| std::env::var_os("DEEPBUG_SWARM_BIN").map(PathBuf::from))
+                .or_else(|| {
+                    std::env::var_os("DEEPBUG_SWARM_BIN")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                })
                 .unwrap_or_else(|| PathBuf::from("ds-fast"));
             let bin = if bin.components().count() > 1 {
                 fs::canonicalize(&bin).map_err(|e| e.to_string())?

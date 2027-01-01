@@ -54,11 +54,13 @@ impl Candidate {
     fn reply(raw: &str) -> Result<Self, String> {
         let clean = provider::strip_thinking_blocks(raw);
         let s = clean.trim();
-        let s = s
-            .strip_prefix("```json")
-            .and_then(|r| r.strip_suffix("```"))
-            .unwrap_or(s);
-        let value = spec::parse(s)?;
+        let inner = if let Some(rest) = s.strip_prefix("```") {
+            let after_tag = rest.split_once('\n').map_or(rest, |(_, body)| body);
+            after_tag.strip_suffix("```").unwrap_or(after_tag).trim()
+        } else {
+            s
+        };
+        let value = spec::parse(inner)?;
         Self::parse(&value)
     }
 }
@@ -259,8 +261,16 @@ fn local(source: &str, slot: usize, feedback: Option<&str>) -> Result<Candidate,
                     format!("{a}.wrapping_{method}({b})"),
                 ]
             };
-            if let Some(patch) = variants.get(slot) {
-                return Ok(Candidate::code(source.replacen(expr, patch, 1)));
+            if let Some(patch) = variants.get(slot)
+                && let Some(brace_open) = source.find('{')
+                && let Some(rel_pos) = source[brace_open..].find(expr)
+            {
+                let start = brace_open + rel_pos;
+                let mut replaced = String::with_capacity(source.len() + patch.len());
+                replaced.push_str(&source[..start]);
+                replaced.push_str(patch);
+                replaced.push_str(&source[start + expr.len()..]);
+                return Ok(Candidate::code(replaced));
             }
         }
     }
