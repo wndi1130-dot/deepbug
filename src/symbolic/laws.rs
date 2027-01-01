@@ -254,9 +254,7 @@ impl<'a> Laws<'_, 'a> {
             match m.toks[i].kind {
                 Kind::Regex => self.regex(mi, i),
                 Kind::Str | Kind::Template => {
-                    if m.toks[i].kind == Kind::Str {
-                        self.regex(mi, i);
-                    }
+                    self.regex(mi, i);
                     self.composite_key(mi, i);
                 }
                 Kind::Punct => match (m.lang, m.text(i)) {
@@ -295,16 +293,31 @@ impl<'a> Laws<'_, 'a> {
     fn regex(&mut self, mi: usize, i: usize) {
         let m = &self.p.modules[mi];
         let t = &m.toks[i];
-        if !t.text.contains('|') || !(t.text.contains('^') || t.text.contains('$')) {
+        if !(t.text.contains('^') || t.text.contains('$')) {
+            return;
+        }
+        let has_literal_pipe = t.text.contains('|');
+        if !has_literal_pipe
+            && !(matches!(t.kind, Kind::Template | Kind::Str)
+                && (t.text.contains("${") || (m.lang == Lang::Python && t.text.contains('{'))))
+        {
             return;
         }
         let Some(usage) = regex_usage(m, i) else {
             return;
         };
-        let pattern = if t.kind == Kind::Regex {
+        let raw_pattern = if t.kind == Kind::Regex {
             t.text.to_string()
         } else {
             unescape(t)
+        };
+        let pattern = if has_literal_pipe {
+            raw_pattern
+        } else {
+            match materialize_joined_alt(m, self.p.func_at(mi, i), i, &raw_pattern) {
+                Some(mat) => mat,
+                None => return,
+            }
         };
         let implicit = match usage {
             Usage::Decides(implicit) => implicit,
@@ -1059,6 +1072,43 @@ impl<'a> Laws<'_, 'a> {
                     break;
                 }
             }
+            if !matches!(best, Some((Status::Proved, _))) {
+                let num_params: Vec<(&str, Num)> = f
+                    .params
+                    .iter()
+                    .filter(|q| {
+                        matches!(q.class, Ty::Uint | Ty::Int) && uses(m, &index_flow, q.name)
+                    })
+                    .map(|q| {
+                        (
+                            q.name,
+                            if q.class == Ty::Uint {
+                                Num::Uint
+                            } else {
+                                Num::Int
+                            },
+                        )
+                    })
+                    .collect();
+                'pair: for (q_name, q_num) in num_params {
+                    for w in witnesses(m, f, Ty::Str) {
+                        for k in [1.0f64, 2.0f64] {
+                            let mut env = witness_env(f, p.name, &w);
+                            env.insert(q_name, Val::Num(k, q_num));
+                            let outcome = self.p.settle((mi, fi), &env, true, &run);
+                            let improved = stronger(best.clone(), outcome);
+                            if improved != best {
+                                witness =
+                                    format!("{}={}, {}={}", p.name, show(&w), q_name, k as i64);
+                                best = improved;
+                            }
+                            if matches!(best, Some((Status::Proved, _))) {
+                                break 'pair;
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(outcome @ (Status::Open, _)) = &mut best
             && uses_any(m, &index_flow, BOUNDARY_APIS)
@@ -1619,6 +1669,89 @@ fn method_usage(name: &str) -> Option<Usage> {
     })
 }
 
+/// If a template/f-string regex embeds `${var}` or `{var}` where `var` was built from `.join("|")`
+/// (or `"|".join(...)` in Python) in the enclosing scope before `tok_idx`, materialize `alpha|beta`
+/// so the differential regex AST engine can formally prove or discharge anchor precedence.
+fn materialize_joined_alt(
+    m: &Module<'_>,
+    fi: Option<usize>,
+    tok_idx: usize,
+    raw: &str,
+) -> Option<String> {
+    let (start, end) = fi.map_or((0, tok_idx), |f| {
+        (m.funcs[f].body.0, tok_idx.min(m.funcs[f].body.1))
+    });
+    let mut out = raw.to_string();
+    let mut replaced = false;
+    let bytes = raw.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let (marker_start, name_start) =
+            if bytes[pos] == b'$' && pos + 1 < bytes.len() && bytes[pos + 1] == b'{' {
+                (pos, pos + 2)
+            } else if m.lang == Lang::Python && bytes[pos] == b'{' {
+                (pos, pos + 1)
+            } else {
+                pos += 1;
+                continue;
+            };
+        if let Some(rel_close) = raw[name_start..].find('}') {
+            let ident = raw[name_start..name_start + rel_close].trim();
+            if !ident.is_empty()
+                && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && is_pipe_joined_binding(m, start, end, ident)
+            {
+                let placeholder = &raw[marker_start..name_start + rel_close + 1];
+                out = out.replace(placeholder, "alpha|beta|gamma");
+                replaced = true;
+            }
+            pos = name_start + rel_close + 1;
+        } else {
+            break;
+        }
+    }
+    replaced.then_some(out)
+}
+
+fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) -> bool {
+    let mut k = start;
+    while k + 2 < end {
+        if m.ident(k) == Some(name) && m.text(k + 1) == "=" {
+            let mut j = k + 2;
+            let mut stmt_end = end;
+            while j < end {
+                if matches!(m.text(j), ";" | "\n")
+                    || (m.toks[j].line > m.toks[k].line
+                        && matches!(
+                            m.text(j),
+                            "const" | "let" | "var" | "return" | "if" | "for" | "while" | "def"
+                        ))
+                {
+                    stmt_end = j;
+                    break;
+                }
+                j += 1;
+            }
+            for t in k + 2..stmt_end {
+                if m.text(t) == "join" && m.text(t.wrapping_sub(1)) == "." && m.text(t + 1) == "(" {
+                    if t + 2 < stmt_end
+                        && m.toks[t + 2].kind == Kind::Str
+                        && unescape(&m.toks[t + 2]) == "|"
+                    {
+                        return true;
+                    }
+                    if t >= 2 && m.toks[t - 2].kind == Kind::Str && unescape(&m.toks[t - 2]) == "|"
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
 /// How the regex literal at `i` is used, or `None` when it is an ordinary string.
 fn regex_usage(m: &Module<'_>, i: usize) -> Option<Usage> {
     let python = |name: &str| {
@@ -1630,7 +1763,7 @@ fn regex_usage(m: &Module<'_>, i: usize) -> Option<Usage> {
     };
     let callee = (m.text(i.wrapping_sub(1)) == "(").then(|| m.text(i.wrapping_sub(2)));
     let mut end = i + 1;
-    if m.toks[i].kind == Kind::Str {
+    if matches!(m.toks[i].kind, Kind::Str | Kind::Template) {
         match (m.lang, callee?) {
             (Lang::Web, "RegExp") | (Lang::Go, "MustCompile" | "Compile") => {}
             (Lang::Rust, "new") if m.text(i.wrapping_sub(4)).ends_with("Regex") => {}

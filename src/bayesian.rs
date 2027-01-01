@@ -279,7 +279,11 @@ pub fn logit(p: f64) -> f64 {
 }
 
 /// Inverse logit (logistic sigmoid) `1 / (1 + exp(-x))`, numerically stable for all finite `x`.
+/// Maps `NaN` strictly to neutral `0.5` (symmetric with `logit(NaN) == 0.0`).
 pub fn sigmoid(x: f64) -> f64 {
+    if x.is_nan() {
+        return 0.5;
+    }
     if !x.is_finite() {
         return if x.is_sign_positive() { 1.0 } else { 0.0 };
     }
@@ -784,5 +788,11 @@ mod tests {
         assert_eq!(normalize_family("vertex-flash"), "gemini");
         assert_eq!(normalize_family("neon-flash"), "gemini");
         assert_eq!(normalize_family("formal-rme"), "formal");
+
+        // 4. Neon Pass-2 P2: sigmoid(±NaN) must return neutral 0.5, never 1.0 or 0.0
+        assert!((sigmoid(f64::NAN) - 0.5).abs() < 1e-12);
+        assert!((sigmoid(-f64::NAN) - 0.5).abs() < 1e-12);
+        assert_eq!(sigmoid(f64::INFINITY), 1.0);
+        assert_eq!(sigmoid(f64::NEG_INFINITY), 0.0);
     }
 }

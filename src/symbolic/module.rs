@@ -276,15 +276,20 @@ impl<'a> Builder<'a, '_> {
             "[" => close_of(self.toks, i).unwrap_or(i),
             "<" => {
                 let mut depth = 0i32;
+                let mut nest = 0i32;
                 for (k, t) in self.toks.iter().enumerate().skip(i).take(400) {
-                    if t.is("<") {
+                    if t.is("(") || t.is("[") || t.is("{") {
+                        nest += 1;
+                    } else if t.is(")") || t.is("]") || t.is("}") {
+                        nest = (nest - 1).max(0);
+                    } else if t.is("<") {
                         depth += 1;
                     } else if t.is(">") {
                         depth -= 1;
-                        if depth == 0 {
+                        if depth == 0 && nest == 0 {
                             return k + 1;
                         }
-                    } else if t.is(";") && depth <= 1 {
+                    } else if t.is(";") && depth <= 1 && nest == 0 {
                         break;
                     }
                 }

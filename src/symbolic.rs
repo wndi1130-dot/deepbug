@@ -745,9 +745,11 @@ fn utf8_witnesses(m: &Module<'_>, f: &Func<'_>) -> Vec<Val> {
     let mut out = vec![
         "é".to_string(),
         "aé".to_string(),
+        "éa".to_string(),
         String::new(),
         wide.clone(),
         format!("a{wide}"),
+        format!("{wide}a"),
     ];
     let mut literals = 0;
     for t in &m.toks[f.body.0..f.body.1] {

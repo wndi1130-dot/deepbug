@@ -375,10 +375,12 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoEntropyReport {
             h_struct,
             trans_density,
         });
-        dir_groups
-            .entry(parent_dir_key(&f.rel_path, f.lang))
-            .or_default()
-            .push(idx);
+        if code_lines > 0 {
+            dir_groups
+                .entry(parent_dir_key(&f.rel_path, f.lang))
+                .or_default()
+                .push(idx);
+        }
     }
 
     let mut scored = Vec::with_capacity(files.len());
@@ -391,11 +393,13 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoEntropyReport {
             trans_density,
         } = raw_entries[idx];
         let key = parent_dir_key(&f.rel_path, f.lang);
-        let group = &dir_groups[&key];
 
         let mut peer_jsd_bits = 0.0_f64;
         let mut missing_peer_guards = Vec::new();
-        if group.len() >= 2 {
+        if code_lines > 0
+            && let Some(group) = dir_groups.get(&key)
+            && group.len() >= 2
+        {
             // Compute peer average guard vector excluding self (leave-one-out).
             let mut peer_counts = [0usize; 6];
             let peer_n = (group.len() - 1) as f64;
@@ -437,9 +441,13 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoEntropyReport {
             0.0
         };
         let peer_bonus = peer_jsd_bits * 2.5 + (missing_peer_guards.len() as f64) * 0.75;
-        let dual_entropy_score = h_struct * (0.65 + 0.50 * hazard_density + 0.25 * trans_density)
-            + 0.35 * (total_hazards as f64).ln_1p()
-            + peer_bonus;
+        let dual_entropy_score = if code_lines == 0 {
+            0.0
+        } else {
+            h_struct * (0.65 + 0.50 * hazard_density + 0.25 * trans_density)
+                + 0.35 * (total_hazards as f64).ln_1p()
+                + peer_bonus
+        };
 
         scored.push(FileEntropyScore {
             rel_path: f.rel_path.clone(),
@@ -701,5 +709,43 @@ mod tests {
         ];
         let same_rep = analyze_files(&same_files);
         assert!(same_rep.files[0].peer_jsd_bits.abs() < 1e-12);
+
+        // Neon Pass-2 P2: empty/comment-only file (`code_lines == 0`) must NOT distort peers or rank #1
+        let with_empty = vec![
+            SourceFile {
+                rel_path: "pkg/a.py".into(),
+                lang: "python",
+                lines: vec![
+                    "def f(p):".into(),
+                    "    if p.is_relative_to('/'):".into(),
+                    "        return 1".into(),
+                ],
+            },
+            SourceFile {
+                rel_path: "pkg/b.py".into(),
+                lang: "python",
+                lines: vec![
+                    "def g(p):".into(),
+                    "    if p.is_relative_to('/'):".into(),
+                    "        return 2".into(),
+                ],
+            },
+            SourceFile {
+                rel_path: "pkg/__init__.py".into(),
+                lang: "python",
+                lines: vec!["# empty package marker".into()],
+            },
+        ];
+        let empty_rep = analyze_files(&with_empty);
+        let init_entry = empty_rep
+            .files
+            .iter()
+            .find(|f| f.rel_path == "pkg/__init__.py")
+            .unwrap();
+        assert_eq!(init_entry.code_lines, 0);
+        assert_eq!(init_entry.peer_jsd_bits, 0.0);
+        assert_eq!(init_entry.dual_entropy_score, 0.0);
+        assert!(init_entry.missing_peer_guards.is_empty());
+        assert_eq!(empty_rep.peer_anomalies, 0);
     }
 }

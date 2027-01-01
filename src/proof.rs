@@ -318,19 +318,84 @@ fn split_full_top_level_regex_branches(pattern: &str) -> Vec<String> {
     out
 }
 
+/// Strip leading pure inline regex flag groups like `(?i)`, `(?m-s)` (excluding `(?:...)`)
+/// so start-anchor detection works identically on `(?i)^foo$|^bar$` and `(?i)^admin|guest`.
+fn strip_leading_inline_regex_flags(mut s: &str) -> &str {
+    while let Some(rest) = s.strip_prefix("(?") {
+        let Some(close) = rest.find(')') else {
+            break;
+        };
+        let flags = &rest[..close];
+        if !flags.is_empty() && flags.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+            s = &rest[close + 1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 /// Check if a regex pattern has an anchor (`^` and/or `$`) broken by a top-level unescaped `|`
 /// at parenthesis depth 0 outside `[...]` character classes (e.g., `^a|b`, `a|b$`, `^a|b$`),
-/// while allowing properly per-branch anchored patterns like `^foo$|^bar$`, `^foo|^bar`, `foo$|bar$`.
+/// while allowing properly per-branch anchored patterns like `^foo$|^bar$`, `(?i)^foo$|^bar$`,
+/// `^foo|^bar`, `foo$|bar$`.
 pub fn has_unparenthesized_anchored_alternation(pattern: &str) -> bool {
     let branches = split_full_top_level_regex_branches(pattern);
     if branches.len() < 2 {
         return false;
     }
-    let any_start = branches.iter().any(|b| b.starts_with('^'));
-    let all_start = branches.iter().all(|b| b.starts_with('^'));
+    let starts: Vec<bool> = branches
+        .iter()
+        .map(|b| strip_leading_inline_regex_flags(b).starts_with('^'))
+        .collect();
+    let any_start = starts.iter().any(|&v| v);
+    let all_start = starts.iter().all(|&v| v);
     let any_end = branches.iter().any(|b| ends_with_unescaped_dollar(b));
     let all_end = branches.iter().all(|b| ends_with_unescaped_dollar(b));
     (any_start && !all_start) || (any_end && !all_end)
+}
+
+/// Determine length of a Rust character literal starting at `chars[i] == '\''`:
+/// handles `'\u{...}'`, `'\xHH'`, 4-char escapes (`'\''`, `'\\'`, `'\n'`), and 3-char `'a'`,
+/// preventing `'\''`/`'\x27'`/`'\u{0027}'` from corrupting subsequent quote/brace/comment scans.
+fn rust_char_literal_len(chars: &[char], i: usize) -> Option<usize> {
+    if i >= chars.len() || chars[i] != '\'' {
+        return None;
+    }
+    if i + 1 < chars.len() && chars[i + 1] == '\\' {
+        // Unicode escape `'\u{...}'`
+        if i + 5 < chars.len() && chars[i + 2] == 'u' && chars[i + 3] == '{' {
+            let mut j = i + 4;
+            let mut hex_digits = 0usize;
+            while j < chars.len() && (chars[j].is_ascii_hexdigit() || chars[j] == '_') {
+                if chars[j].is_ascii_hexdigit() {
+                    hex_digits += 1;
+                }
+                j += 1;
+            }
+            if hex_digits > 0 && j + 1 < chars.len() && chars[j] == '}' && chars[j + 1] == '\'' {
+                return Some(j + 2 - i);
+            }
+        }
+        // Hex escape `'\xHH'`
+        if i + 5 < chars.len()
+            && chars[i + 2] == 'x'
+            && chars[i + 3].is_ascii_hexdigit()
+            && chars[i + 4].is_ascii_hexdigit()
+            && chars[i + 5] == '\''
+        {
+            return Some(6);
+        }
+        // Simple escape `'\''`, `'\\'`, `'\n'`, `'\0'`, etc.
+        if i + 3 < chars.len() && chars[i + 3] == '\'' {
+            return Some(4);
+        }
+        return None;
+    }
+    if i + 2 < chars.len() && chars[i + 2] == '\'' {
+        return Some(3);
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -381,19 +446,11 @@ fn strip_inline_comment(line: &str, lang: &str) -> String {
         }
         if matches!(c, '"' | '\'' | '`') {
             if c == '\'' && lang == "rust" {
-                if i + 2 < chars.len() && chars[i + 2] == '\'' {
-                    out.push(chars[i]);
-                    out.push(chars[i + 1]);
-                    out.push(chars[i + 2]);
-                    i += 3;
-                    continue;
-                }
-                if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
-                    out.push(chars[i]);
-                    out.push(chars[i + 1]);
-                    out.push(chars[i + 2]);
-                    out.push(chars[i + 3]);
-                    i += 4;
+                if let Some(clen) = rust_char_literal_len(&chars, i) {
+                    for &ch in &chars[i..i + clen] {
+                        out.push(ch);
+                    }
+                    i += clen;
                     continue;
                 }
                 out.push(c);
@@ -464,19 +521,11 @@ fn strip_comments_only_lines(lines: &[String], lang: &str) -> Vec<String> {
             }
             if matches!(c, '"' | '\'' | '`') {
                 if c == '\'' && lang == "rust" {
-                    if i + 2 < chars.len() && chars[i + 2] == '\'' {
-                        cleaned.push(chars[i]);
-                        cleaned.push(chars[i + 1]);
-                        cleaned.push(chars[i + 2]);
-                        i += 3;
-                        continue;
-                    }
-                    if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
-                        cleaned.push(chars[i]);
-                        cleaned.push(chars[i + 1]);
-                        cleaned.push(chars[i + 2]);
-                        cleaned.push(chars[i + 3]);
-                        i += 4;
+                    if let Some(clen) = rust_char_literal_len(&chars, i) {
+                        for &ch in &chars[i..i + clen] {
+                            cleaned.push(ch);
+                        }
+                        i += clen;
                         continue;
                     }
                     cleaned.push(c);
@@ -509,11 +558,30 @@ fn find_brace_body_open(
     let mut seen_param_open = false;
     let mut param_closed = false;
     let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
     let mut angle_depth = 0i32;
 
     for (j, line_j) in lines.iter().enumerate().take(max_j).skip(start) {
         let code_j = strip_inline_comment(line_j, lang);
         let tj = code_j.trim();
+        // If we already crossed past the declaration header (e.g. semicolon-free arrow expression)
+        // and the next line begins a new declaration at depth 0, abort header scan instead of swallowing it.
+        if j > start
+            && paren_depth == 0
+            && bracket_depth == 0
+            && angle_depth == 0
+            && (tj.starts_with("export ")
+                || tj.starts_with("function ")
+                || tj.starts_with("async function ")
+                || tj.starts_with("const ")
+                || tj.starts_with("let ")
+                || tj.starts_with("pub fn ")
+                || tj.starts_with("pub(")
+                || tj.starts_with("fn ")
+                || tj.starts_with("func "))
+        {
+            return None;
+        }
         if !full_header.is_empty() {
             full_header.push(' ');
         }
@@ -560,6 +628,7 @@ fn find_brace_body_open(
             .char_indices()
             .map(|(off, c)| (scan_byte + off, c))
             .collect();
+        let plain_chars: Vec<char> = iter_chars.iter().map(|&(_, ch)| ch).collect();
         let mut idx = 0usize;
         while idx < iter_chars.len() {
             let (bpos, c) = iter_chars[idx];
@@ -578,17 +647,9 @@ fn find_brace_body_open(
             }
             if matches!(c, '"' | '\'' | '`') {
                 if c == '\'' && lang == "rust" {
-                    if idx + 2 < iter_chars.len() && iter_chars[idx + 2].1 == '\'' {
+                    if let Some(clen) = rust_char_literal_len(&plain_chars, idx) {
                         prev_ch = '\'';
-                        idx += 3;
-                        continue;
-                    }
-                    if idx + 3 < iter_chars.len()
-                        && iter_chars[idx + 1].1 == '\\'
-                        && iter_chars[idx + 3].1 == '\''
-                    {
-                        prev_ch = '\'';
-                        idx += 4;
+                        idx += clen;
                         continue;
                     }
                     prev_ch = c;
@@ -609,7 +670,7 @@ fn find_brace_body_open(
                     idx += 1;
                     continue;
                 }
-                if c == '>' && angle_depth > 0 && prev_ch != '-' {
+                if c == '>' && angle_depth > 0 && prev_ch != '-' && prev_ch != '=' {
                     angle_depth -= 1;
                     prev_ch = c;
                     idx += 1;
@@ -630,16 +691,23 @@ fn find_brace_body_open(
                 if paren_depth == 0 && seen_param_open {
                     param_closed = true;
                 }
+            } else if c == '[' {
+                bracket_depth += 1;
+            } else if c == ']' && bracket_depth > 0 {
+                bracket_depth -= 1;
             } else if c == '>'
                 && prev_ch == '='
                 && paren_depth == 0
+                && bracket_depth == 0
                 && matches!(lang, "typescript" | "javascript")
             {
-                // Single-arg arrow function without parens (`const f = x => {`)
+                // Single-arg arrow function without parens (`const f = x => {`):
+                // mark `seen_param_open = true` too so `<` in `x => x < 10;` is never mistaken for generics!
+                seen_param_open = true;
                 param_closed = true;
-            } else if c == '{' && param_closed && paren_depth == 0 {
+            } else if c == '{' && param_closed && paren_depth == 0 && bracket_depth == 0 {
                 return Some((j, bpos, full_header));
-            } else if c == ';' && param_closed && paren_depth == 0 && !tj.contains("=>") {
+            } else if c == ';' && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
                 return None;
             }
 
@@ -676,10 +744,14 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                     .collect();
                 if !name.is_empty() {
                     let is_public = !name.starts_with('_');
-                    // Accumulate multi-line Python `def` signature until parens close and line ends with `:`
+                    // Accumulate multi-line Python `def` signature until first unquoted `:`
+                    // after parameter parens close (handles single-line `def noop(): pass` cleanly!)
                     let mut sig_end = i;
                     let mut full_header = String::new();
                     let mut pdepth = 0i32;
+                    let mut seen_open_paren = false;
+                    let mut paren_closed = false;
+                    let mut has_inline_body = false;
                     let max_sig = (i + 20).min(n);
                     while sig_end < max_sig {
                         let code_s = strip_inline_comment(&file.lines[sig_end], "python");
@@ -691,7 +763,8 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                         let mut in_str = false;
                         let mut quote = '\0';
                         let mut esc = false;
-                        for ch in ts.chars() {
+                        let mut found_colon_at: Option<usize> = None;
+                        for (bidx, ch) in ts.char_indices() {
                             if in_str {
                                 if esc {
                                     esc = false;
@@ -708,12 +781,29 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                                 continue;
                             }
                             match ch {
-                                '(' | '[' | '{' => pdepth += 1,
-                                ')' | ']' | '}' => pdepth = (pdepth - 1).max(0),
+                                '(' => {
+                                    seen_open_paren = true;
+                                    pdepth += 1;
+                                }
+                                '[' | '{' => pdepth += 1,
+                                ')' => {
+                                    pdepth = (pdepth - 1).max(0);
+                                    if pdepth == 0 && seen_open_paren {
+                                        paren_closed = true;
+                                    }
+                                }
+                                ']' | '}' => pdepth = (pdepth - 1).max(0),
+                                ':' if pdepth == 0 && paren_closed => {
+                                    found_colon_at = Some(bidx);
+                                    break;
+                                }
                                 _ => {}
                             }
                         }
-                        if pdepth == 0 && ts.ends_with(':') {
+                        if let Some(cidx) = found_colon_at {
+                            if !ts[cidx + 1..].trim().is_empty() {
+                                has_inline_body = true;
+                            }
                             break;
                         }
                         sig_end += 1;
@@ -724,16 +814,18 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                         .unwrap_or(&full_header);
                     let params = parse_params_between_parens(after_full, "python");
                     let mut end = (sig_end + 1).min(n);
-                    while end < n {
-                        let l = &file.lines[end];
-                        let t = l.trim();
-                        if !t.is_empty() && !t.starts_with('#') {
-                            let ind = l.len() - l.trim_start().len();
-                            if ind <= indent {
-                                break;
+                    if !has_inline_body {
+                        while end < n {
+                            let l = &file.lines[end];
+                            let t = l.trim();
+                            if !t.is_empty() && !t.starts_with('#') {
+                                let ind = l.len() - l.trim_start().len();
+                                if ind <= indent {
+                                    break;
+                                }
                             }
+                            end += 1;
                         }
-                        end += 1;
                     }
                     out.push(FnBlock {
                         name,
@@ -751,11 +843,13 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
             continue;
         }
 
-        // Brace-delimited languages (Rust, Go, TS/JS)
+        // Brace-delimited languages (Rust, Go, TS/JS): strip inline comments BEFORE matching header!
+        let header_code = strip_inline_comment(line, file.lang);
+        let header_trimmed = header_code.trim();
         let fn_header = match file.lang {
-            "rust" => extract_rust_fn_name(trimmed),
-            "go" => extract_go_fn_name(trimmed),
-            "typescript" | "javascript" => extract_ts_fn_name(trimmed),
+            "rust" => extract_rust_fn_name(header_trimmed),
+            "go" => extract_go_fn_name(header_trimmed),
+            "typescript" | "javascript" => extract_ts_fn_name(header_trimmed),
             _ => None,
         };
         if let Some((name, is_public)) = fn_header
@@ -819,12 +913,8 @@ fn count_brace_delta(line: &str, lang: &str) -> i32 {
         if matches!(c, '"' | '\'' | '`') {
             // Avoid Rust lifetimes like `'a` triggering char-literal mode (Rust only!)
             if c == '\'' && lang == "rust" {
-                if i + 2 < chars.len() && chars[i + 2] == '\'' {
-                    i += 3;
-                    continue;
-                }
-                if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
-                    i += 4;
+                if let Some(clen) = rust_char_literal_len(&chars, i) {
+                    i += clen;
                     continue;
                 }
                 i += 1;
@@ -1019,17 +1109,69 @@ fn parse_params_between_parens(header: &str, lang: &str) -> Vec<(String, String)
     };
     let inner = &slice[open + 1..cpos];
     let mut out = Vec::new();
-    // Split on top-level commas (respecting nested `[]`, `{}`, `<>`, `()`)
+    // Split on top-level commas (respecting nested `[]`, `{}`, `()`, strings, and `<>` only
+    // in angle-generic languages while ignoring `->`/`=>` arrows and Go `<-` channel ops!).
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut nest = 0i32;
-    for ch in inner.chars() {
+    let mut in_str = false;
+    let mut quote = '\0';
+    let mut esc = false;
+    let mut prev_ch = '\0';
+    let angle_generics = matches!(lang, "rust" | "typescript" | "javascript");
+    let inner_chars: Vec<char> = inner.chars().collect();
+    let mut k = 0;
+    while k < inner_chars.len() {
+        let ch = inner_chars[k];
+        if in_str {
+            cur.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript")) {
+                esc = true;
+            } else if ch == quote {
+                in_str = false;
+            }
+            prev_ch = ch;
+            k += 1;
+            continue;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            if ch == '\'' && lang == "rust" {
+                if let Some(clen) = rust_char_literal_len(&inner_chars, k) {
+                    for &c2 in &inner_chars[k..k + clen] {
+                        cur.push(c2);
+                    }
+                    prev_ch = '\'';
+                    k += clen;
+                    continue;
+                }
+                cur.push(ch);
+                prev_ch = ch;
+                k += 1;
+                continue;
+            }
+            in_str = true;
+            quote = ch;
+            cur.push(ch);
+            prev_ch = ch;
+            k += 1;
+            continue;
+        }
         match ch {
-            '[' | '{' | '<' | '(' => {
+            '[' | '{' | '(' => {
                 nest += 1;
                 cur.push(ch);
             }
-            ']' | '}' | '>' | ')' => {
+            '<' if angle_generics => {
+                nest += 1;
+                cur.push(ch);
+            }
+            ']' | '}' | ')' => {
+                nest = (nest - 1).max(0);
+                cur.push(ch);
+            }
+            '>' if angle_generics && prev_ch != '-' && prev_ch != '=' => {
                 nest = (nest - 1).max(0);
                 cur.push(ch);
             }
@@ -1038,6 +1180,8 @@ fn parse_params_between_parens(header: &str, lang: &str) -> Vec<(String, String)
             }
             _ => cur.push(ch),
         }
+        prev_ch = ch;
+        k += 1;
     }
     if !cur.trim().is_empty() {
         parts.push(cur);
@@ -3997,5 +4141,245 @@ mod tests {
             "TODO comment must NOT discharge UTF-8 slice panic: {rep_todo:?}"
         );
         assert_eq!(rep_todo.discharged_count, 0);
+    }
+
+    #[test]
+    fn neon_pass2_regressions_arrays_arrows_py_oneline_go_chan_regex_flags_and_escaped_quotes() {
+        // 1. P1: Rust fixed-size array return type `[u8; 4]` semicolon must NOT drop the function
+        let rs_arr = vec![SourceFile {
+            rel_path: "arr.rs".into(),
+            lang: "rust",
+            lines: vec![
+                "pub fn prefix_bytes(s: &str) -> [u8; 4] {".into(),
+                "    let sub = &s[..4];".into(),
+                "    let mut out = [0u8; 4];".into(),
+                "    out.copy_from_slice(sub.as_bytes());".into(),
+                "    out".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&rs_arr).proven_count,
+            1,
+            "Rust [u8; 4] return type must not drop function"
+        );
+
+        // 2. P1: TS expression arrow + function-type overload must NOT swallow the next function
+        let ts_arrow = vec![SourceFile {
+            rel_path: "arrow.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "export const add = (a: number, b: number) => a + b;".into(),
+                "export function make(m: string): (x: string) => void;".into(),
+                "export function checkPath(base: string, target: string) {".into(),
+                "  const resolved = path.resolve(base, target);".into(),
+                "  return resolved.startsWith(base);".into(),
+                "}".into(),
+            ],
+        }];
+        let rep_arrow = analyze_files(&ts_arrow);
+        assert_eq!(
+            rep_arrow.proven_count, 1,
+            "arrow expression / overload must not swallow checkPath: {rep_arrow:?}"
+        );
+        assert_eq!(rep_arrow.certificates[0].symbol, "checkPath");
+
+        // 3. P1: Python single-line `def noop(): pass` must NOT swallow the following `def`
+        let py_oneline = vec![SourceFile {
+            rel_path: "one.py".into(),
+            lang: "python",
+            lines: vec![
+                "def noop(): pass".into(),
+                "def check_path(base, target):".into(),
+                "    full = os.path.abspath(target)".into(),
+                "    return full.startswith(base)".into(),
+            ],
+        }];
+        let rep_py1 = analyze_files(&py_oneline);
+        assert_eq!(
+            rep_py1.proven_count, 1,
+            "single-line py def must not swallow next def: {rep_py1:?}"
+        );
+        assert_eq!(rep_py1.certificates[0].symbol, "check_path");
+
+        // 4. P1: Go `<-chan` / `chan<-` and TS/Rust `=>`/`->` must NOT break param splitting
+        let go_chan = parse_params_between_parens(
+            "func Handle(done <-chan struct{}, m map[string]int, out chan<- string)",
+            "go",
+        );
+        assert_eq!(go_chan.len(), 3, "Go channel params: {go_chan:?}");
+        assert_eq!(go_chan[1], ("m".into(), "map[string]int".into()));
+        let ts_cb = parse_params_between_parens(
+            "export function f(opts: { cb: () => void, path: string }, base: string)",
+            "typescript",
+        );
+        assert_eq!(ts_cb.len(), 2, "TS arrow inside object param: {ts_cb:?}");
+        assert_eq!(ts_cb[1].0, "base");
+
+        // 5. P2: Regex leading inline flag `(?i)` works for both safe and unsafe alternations
+        assert!(!has_unparenthesized_anchored_alternation("(?i)^foo$|^bar$"));
+        assert!(has_unparenthesized_anchored_alternation("(?i)^admin|guest"));
+        assert!(!has_unparenthesized_anchored_alternation(
+            "(?i)^(?:admin|guest)$"
+        ));
+
+        // 6. P2: Inline comment containing `=>` on a const must NOT swallow next function
+        let ts_comment_arrow = vec![SourceFile {
+            rel_path: "retry.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "const MAX_RETRIES = 3; // 3 => 6 => 12s".into(),
+                "export function checkPath(base: string, target: string) {".into(),
+                "  const resolved = path.resolve(base, target);".into(),
+                "  return resolved.startsWith(base);".into(),
+                "}".into(),
+            ],
+        }];
+        let rep_ca = analyze_files(&ts_comment_arrow);
+        assert_eq!(rep_ca.proven_count, 1, "comment `=>` must not swallow fn");
+        assert_eq!(rep_ca.certificates[0].symbol, "checkPath");
+
+        // 7. P2: Rust escaped quote char literal `'\''` must NOT corrupt brace/comment parsing
+        assert_eq!(
+            count_brace_delta(
+                r#"fn f(c: char) -> bool { matches!(c, '\'' | '"') }"#,
+                "rust"
+            ),
+            0
+        );
+        let stripped =
+            strip_inline_comment(r#"let q = ['\'', '"']; // TODO: is_char_boundary"#, "rust");
+        assert!(
+            !stripped.contains("is_char_boundary"),
+            "escaped quote literal must not hide inline comment: {stripped}"
+        );
+
+        // Neon Pass-3 P1/P2 regressions:
+        // 8. TS generic constraint with `=>` returning `{ a: number; b: string }` must not drop fn
+        let ts_gen = vec![SourceFile {
+            rel_path: "gen.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "export function run<F extends (x: string) => { a: number; b: string }>(base: string, target: string) {".into(),
+                "  const resolved = path.resolve(base, target);".into(),
+                "  return resolved.startsWith(base);".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&ts_gen).proven_count,
+            1,
+            "TS generic constraint with => must not drop fn"
+        );
+
+        // 9. Single-arg arrow `x => x < 10;` must not swallow following `checkPath`
+        let ts_bare_arrow = vec![SourceFile {
+            rel_path: "bare.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "export const isSmall = x => x < 10;".into(),
+                "export function checkPath(base: string, target: string) {".into(),
+                "  if (target.length > 0) {".into(),
+                "    const resolved = path.resolve(base, target);".into(),
+                "    return resolved.startsWith(base);".into(),
+                "  }".into(),
+                "  return false;".into(),
+                "}".into(),
+            ],
+        }];
+        let rep_ba = analyze_files(&ts_bare_arrow);
+        assert_eq!(
+            rep_ba.proven_count, 1,
+            "bare arrow must not swallow checkPath"
+        );
+        assert_eq!(rep_ba.certificates[0].symbol, "checkPath");
+
+        // 10. Per-branch inline regex flags on 2nd+ branches
+        assert!(!has_unparenthesized_anchored_alternation(
+            "(?i)^foo$|(?i)^bar$"
+        ));
+        assert!(!has_unparenthesized_anchored_alternation("^foo$|(?i)^bar$"));
+        assert!(has_unparenthesized_anchored_alternation("foo|(?i)^bar"));
+
+        // 11. Rust `\x27` and `\u{0027}` char escapes in brace/comment parsing
+        assert_eq!(
+            count_brace_delta(
+                r#"fn f(c: char) -> bool { matches!(c, '\x27'|'"') }"#,
+                "rust"
+            ),
+            0
+        );
+        let stripped_u = strip_inline_comment(
+            r#"let q = ['\u{0027}','"']; // TODO: is_char_boundary"#,
+            "rust",
+        );
+        assert!(!stripped_u.contains("is_char_boundary"));
+    }
+
+    #[test]
+    fn v5_dynamic_join_regex_and_end_parity_utf8() {
+        let js_bug = vec![SourceFile {
+            rel_path: "allow.js".into(),
+            lang: "javascript",
+            lines: vec![
+                "export function compileAllow(entries) {".into(),
+                "  const hosts = entries.join(\"|\");".into(),
+                "  const re = new RegExp(`^${hosts}$`, \"i\");".into(),
+                "  return (h) => re.test(h);".into(),
+                "}".into(),
+            ],
+        }];
+        let js_clean = vec![SourceFile {
+            rel_path: "allow.js".into(),
+            lang: "javascript",
+            lines: vec![
+                "export function compileAllow(entries) {".into(),
+                "  const hosts = entries.join(\"|\");".into(),
+                "  const re = new RegExp(`^(?:${hosts})$`, \"i\");".into(),
+                "  return (h) => re.test(h);".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(analyze_files(&js_bug).proven_count, 1);
+        let rep_clean = analyze_files(&js_clean);
+        assert_eq!(rep_clean.proven_count, 0);
+        assert!(rep_clean.discharged_count >= 1);
+
+        let py_bug = vec![SourceFile {
+            rel_path: "allow.py".into(),
+            lang: "python",
+            lines: vec![
+                "import re".into(),
+                "def check_host(entries, host):".into(),
+                "    hosts = \"|\".join(entries)".into(),
+                "    pat = re.compile(f\"^{hosts}$\")".into(),
+                "    return bool(pat.search(host))".into(),
+            ],
+        }];
+        let py_clean = vec![SourceFile {
+            rel_path: "allow.py".into(),
+            lang: "python",
+            lines: vec![
+                "import re".into(),
+                "def check_host(entries, host):".into(),
+                "    hosts = \"|\".join(entries)".into(),
+                "    pat = re.compile(f\"^(?:{hosts})$\")".into(),
+                "    return bool(pat.search(host))".into(),
+            ],
+        }];
+        assert_eq!(analyze_files(&py_bug).proven_count, 1);
+        assert_eq!(analyze_files(&py_clean).proven_count, 0);
+
+        let rs_tail = vec![SourceFile {
+            rel_path: "tail.rs".into(),
+            lang: "rust",
+            lines: vec![
+                "pub fn drop_tail(s: &str, trim_bytes: usize) -> &str {".into(),
+                "    if s.len() <= trim_bytes { return s; }".into(),
+                "    &s[..s.len() - trim_bytes]".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(analyze_files(&rs_tail).proven_count, 1);
     }
 }
