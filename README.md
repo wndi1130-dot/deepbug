@@ -100,6 +100,6 @@ The full stage diagram and the nine kinds of false positive behind the eight que
 
 ## License
 
-No license has been chosen yet. Until a license file is added, standard copyright applies.
+Released under the [MIT License](LICENSE).
 
 <sub>Made by [Gwijebi](https://wndi1130-dot.github.io/).</sub>
