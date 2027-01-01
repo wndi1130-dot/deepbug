@@ -192,27 +192,24 @@ fn main() -> ExitCode {
                     }
                 };
                 // Parse from right to preserve colons in model tags (e.g. `qwen3-coder:30b:1:9`).
+                // Try 3-field `<lane>:<flag>:<conf>` FIRST so conf `0` or `1` is never misread as `<flag>`!
                 let parsed = if let Some((rest, last)) = raw.rsplit_once(':') {
-                    if let Some(flag) = parse_flag(last) {
-                        if rest.trim().is_empty() {
-                            None
-                        } else {
-                            Some((rest.trim(), flag, 9u32))
-                        }
-                    } else if let Ok(conf) = last.trim().parse::<u32>() {
-                        if let Some((lane, flag_tok)) = rest.rsplit_once(':') {
-                            if let Some(flag) = parse_flag(flag_tok) {
-                                if lane.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some((lane.trim(), flag, conf))
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                    let three_field = if let Ok(conf) = last.trim().parse::<u32>()
+                        && let Some((lane, flag_tok)) = rest.rsplit_once(':')
+                        && let Some(flag) = parse_flag(flag_tok)
+                        && !lane.trim().is_empty()
+                    {
+                        Some((lane.trim(), flag, conf))
+                    } else {
+                        None
+                    };
+                    if three_field.is_some() {
+                        three_field
+                    } else if let Some(flag) = parse_flag(last)
+                        && !rest.trim().is_empty()
+                        && !rest.trim().starts_with(':')
+                    {
+                        Some((rest.trim(), flag, 9u32))
                     } else {
                         None
                     }
