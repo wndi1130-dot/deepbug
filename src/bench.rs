@@ -307,6 +307,7 @@ pub fn run_ablation(cfg: &AblateConfig) -> Result<String, String> {
             max_shards: cfg.max_shards,
             raw_baseline: true,
             inject_contracts: false,
+            math_lift: false,
         },
     )?;
     let v3_stats = slicer::generate_shards_with_options(
@@ -317,6 +318,7 @@ pub fn run_ablation(cfg: &AblateConfig) -> Result<String, String> {
             max_shards: cfg.max_shards,
             raw_baseline: false,
             inject_contracts: true,
+            math_lift: false,
         },
     )?;
 

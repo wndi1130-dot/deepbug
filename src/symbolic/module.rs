@@ -1,0 +1,964 @@
+//! Functions, parameters, declared types and call sites on top of [`crate::symbolic::lex`].
+
+use std::collections::{HashMap, HashSet};
+
+use crate::slicer::SourceFile;
+use crate::symbolic::lex::{Kind, Lang, Tok, close_of, lex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ty {
+    Uint,
+    Int,
+    Float,
+    Bool,
+    Str,
+    StrSeq,
+    FloatSeq,
+    Seq,
+    Map,
+    /// Declared, but not a domain the engine can build a witness for.
+    Other,
+    /// No annotation at all.
+    Untyped,
+}
+
+#[derive(Clone, Debug)]
+pub struct Param<'a> {
+    /// Empty for destructuring patterns; the slot still counts for argument positions.
+    pub name: &'a str,
+    pub ty: String,
+    pub class: Ty,
+    pub optional: bool,
+    pub default: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Func<'a> {
+    pub name: &'a str,
+    pub owner: Option<&'a str>,
+    pub params: Vec<Param<'a>>,
+    pub ret: String,
+    /// Token range strictly inside the body braces (or the arrow expression).
+    pub body: (usize, usize),
+    /// Token index of the name.
+    pub sig: usize,
+    /// Callable from outside the repository.
+    pub public: bool,
+    pub line: usize,
+    pub end_line: usize,
+}
+
+impl Func<'_> {
+    pub fn contains(&self, tok: usize) -> bool {
+        self.body.0 <= tok && tok < self.body.1
+    }
+}
+
+pub struct Module<'a> {
+    pub rel: &'a str,
+    pub tag: &'static str,
+    pub lang: Lang,
+    pub lines: &'a [String],
+    pub toks: Vec<Tok<'a>>,
+    pub funcs: Vec<Func<'a>>,
+    /// Module-level numeric constants (`const MAX: usize = 80`).
+    pub consts: HashMap<&'a str, f64>,
+    /// Token positions of every identifier, ascending.
+    places: HashMap<&'a str, Vec<usize>>,
+}
+
+/// Split `[lo, hi)` at top-level commas. Angle brackets nest only where they can be type arguments.
+pub fn split_commas(toks: &[Tok<'_>], lo: usize, hi: usize, angles: bool) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = lo;
+    for (i, t) in toks.iter().enumerate().take(hi).skip(lo) {
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "<" if angles => depth += 1,
+            ">" if angles => depth -= 1,
+            "," if depth == 0 => {
+                parts.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < hi {
+        parts.push((start, hi));
+    }
+    parts
+}
+
+pub fn join(toks: &[Tok<'_>], lo: usize, hi: usize) -> String {
+    let mut out = String::new();
+    let mut prev_word = false;
+    for t in toks.iter().take(hi).skip(lo) {
+        let word = matches!(t.kind, Kind::Ident | Kind::Num);
+        if word && prev_word {
+            out.push(' ');
+        }
+        if matches!(t.kind, Kind::Str | Kind::Char) {
+            out.push('"');
+            out.push_str(t.text);
+            out.push('"');
+        } else {
+            out.push_str(t.text);
+        }
+        prev_word = word;
+    }
+    out
+}
+
+fn strip_wrapper<'t>(ty: &'t str, names: &[&str], open: char, close: char) -> Option<&'t str> {
+    names
+        .iter()
+        .find_map(|n| ty.strip_prefix(n)?.strip_prefix(open)?.strip_suffix(close))
+}
+
+/// Map a declared type to `(class, optional)`.
+pub fn classify(ty: &str, lang: Lang) -> (Ty, bool) {
+    let mut t = ty.trim();
+    if t.is_empty() {
+        return (Ty::Untyped, false);
+    }
+    let mut optional = false;
+    match lang {
+        Lang::Rust => {
+            loop {
+                let before = t;
+                t = t.trim_start_matches('&').trim_start_matches("mut ");
+                t = t
+                    .strip_prefix("mut")
+                    .filter(|r| r.starts_with('['))
+                    .unwrap_or(t);
+                if let Some(inner) = strip_wrapper(t, &["Option"], '<', '>') {
+                    optional = true;
+                    t = inner;
+                }
+                if t == before {
+                    break;
+                }
+            }
+            let class = match t {
+                "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => Ty::Uint,
+                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => Ty::Int,
+                "f32" | "f64" => Ty::Float,
+                "bool" => Ty::Bool,
+                "str" | "String" | "impl AsRef<str>" | "impl Into<String>" | "Cow<str>" => Ty::Str,
+                _ => {
+                    let inner = t
+                        .strip_prefix('[')
+                        .and_then(|r| r.strip_suffix(']'))
+                        .or_else(|| strip_wrapper(t, &["Vec", "VecDeque"], '<', '>'));
+                    match inner {
+                        // `[T; 4]` has a fixed length, so emptiness is not a witness.
+                        Some(e) if e.contains(';') => Ty::Other,
+                        Some("f32" | "f64") => Ty::FloatSeq,
+                        Some("String" | "&str") => Ty::StrSeq,
+                        Some(_) => Ty::Seq,
+                        None if t.contains("Map<") => Ty::Map,
+                        None => Ty::Other,
+                    }
+                }
+            };
+            (class, optional)
+        }
+        Lang::Go => {
+            let class = match t.trim_start_matches("...") {
+                "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "byte" => Ty::Uint,
+                "int" | "int8" | "int16" | "int32" | "int64" => Ty::Int,
+                "float32" | "float64" => Ty::Float,
+                "bool" => Ty::Bool,
+                "string" => Ty::Str,
+                "[]float64" | "[]float32" => Ty::FloatSeq,
+                "[]string" => Ty::StrSeq,
+                _ if t.starts_with("map[") => Ty::Map,
+                _ if t.starts_with("[]") => Ty::Seq,
+                _ => Ty::Other,
+            };
+            (class, false)
+        }
+        Lang::Python => {
+            if let Some(inner) = strip_wrapper(t, &["Optional", "typing.Optional"], '[', ']') {
+                optional = true;
+                t = inner;
+            }
+            if let Some(inner) = t.strip_suffix("|None") {
+                optional = true;
+                t = inner;
+            }
+            let head = t.split('[').next().unwrap_or(t);
+            let head = head.rsplit('.').next().unwrap_or(head);
+            let class = match head {
+                "int" => Ty::Int,
+                "float" => Ty::Float,
+                "bool" => Ty::Bool,
+                "str" => Ty::Str,
+                "list" | "List" | "Sequence" | "Iterable" | "tuple" | "Tuple" | "set" | "Set"
+                | "Collection" => {
+                    if t.ends_with("[str]") {
+                        Ty::StrSeq
+                    } else if t.ends_with("[float]") {
+                        Ty::FloatSeq
+                    } else {
+                        Ty::Seq
+                    }
+                }
+                "dict" | "Dict" | "Mapping" | "MutableMapping" => Ty::Map,
+                "Any" => Ty::Untyped,
+                _ => Ty::Other,
+            };
+            (class, optional)
+        }
+        Lang::Web => {
+            for suffix in ["|undefined", "|null"] {
+                if let Some(inner) = t.strip_suffix(suffix) {
+                    optional = true;
+                    t = inner;
+                }
+            }
+            t = t.strip_prefix("readonly ").unwrap_or(t);
+            let element = t.strip_suffix("[]").or_else(|| {
+                strip_wrapper(t, &["Array", "ReadonlyArray", "Iterable", "Set"], '<', '>')
+            });
+            let class = match (t, element) {
+                ("string", _) => Ty::Str,
+                ("number" | "bigint", _) => Ty::Int,
+                ("boolean", _) => Ty::Bool,
+                ("any" | "unknown", _) => Ty::Untyped,
+                (_, Some("string")) => Ty::StrSeq,
+                (_, Some("number")) => Ty::FloatSeq,
+                (_, Some(_)) => Ty::Seq,
+                _ if t.starts_with("Record<") || t.starts_with("Map<") => Ty::Map,
+                _ => Ty::Other,
+            };
+            (class, optional)
+        }
+    }
+}
+
+struct Scope<'a> {
+    name: &'a str,
+    range: (usize, usize),
+    public: bool,
+}
+
+struct Builder<'a, 't> {
+    toks: &'t [Tok<'a>],
+    lang: Lang,
+}
+
+impl<'a> Builder<'a, '_> {
+    fn text(&self, i: usize) -> &'a str {
+        self.toks
+            .get(i)
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    Kind::Str | Kind::Template | Kind::Regex | Kind::Char
+                )
+            })
+            .map_or("", |t| t.text)
+    }
+
+    fn ident(&self, i: usize) -> Option<&'a str> {
+        self.toks.get(i).filter(|t| t.is_ident()).map(|t| t.text)
+    }
+
+    /// Past a `<...>` or `[...]` generic list starting at `i`, if there is one.
+    fn skip_generics(&self, i: usize) -> usize {
+        match self.text(i) {
+            "[" => close_of(self.toks, i).unwrap_or(i),
+            "<" => {
+                let mut depth = 0i32;
+                for (k, t) in self.toks.iter().enumerate().skip(i).take(400) {
+                    if t.is("<") {
+                        depth += 1;
+                    } else if t.is(">") {
+                        depth -= 1;
+                        if depth == 0 {
+                            return k + 1;
+                        }
+                    } else if t.is(";") && depth <= 1 {
+                        break;
+                    }
+                }
+                i
+            }
+            _ => i,
+        }
+    }
+
+    fn params(&self, open: usize, close: usize) -> Vec<Param<'a>> {
+        let angles = matches!(self.lang, Lang::Rust | Lang::Web);
+        let mut out: Vec<Param<'a>> = Vec::new();
+        let mut untyped_go: Vec<usize> = Vec::new();
+        for (index, (a, b)) in split_commas(self.toks, open + 1, close - 1, angles)
+            .into_iter()
+            .enumerate()
+        {
+            let mut lo = a;
+            while lo < b
+                && matches!(
+                    self.text(lo),
+                    "mut"
+                        | "&"
+                        | "*"
+                        | "**"
+                        | "..."
+                        | "public"
+                        | "private"
+                        | "protected"
+                        | "readonly"
+                )
+                && lo + 1 < b
+            {
+                lo += 1;
+            }
+            let first = self.ident(lo).unwrap_or("");
+            if index == 0 && matches!(first, "self" | "cls") && self.lang != Lang::Go {
+                continue;
+            }
+            if self.lang == Lang::Go {
+                if b - lo == 1 && !first.is_empty() {
+                    untyped_go.push(out.len());
+                    out.push(self.param(first, String::new(), None));
+                } else {
+                    let ty = join(self.toks, lo + 1, b);
+                    for k in untyped_go.drain(..) {
+                        let name = out[k].name;
+                        out[k] = self.param(name, ty.clone(), None);
+                    }
+                    out.push(self.param(first, ty, None));
+                }
+                continue;
+            }
+            let mut depth = 0i32;
+            let mut colon = None;
+            let mut equals = None;
+            for k in lo..b {
+                match self.text(k) {
+                    "(" | "[" | "{" | "<" => depth += 1,
+                    ")" | "]" | "}" | ">" => depth -= 1,
+                    ":" if depth == 0 && colon.is_none() && equals.is_none() => colon = Some(k),
+                    "=" if depth == 0 && equals.is_none() => equals = Some(k),
+                    _ => {}
+                }
+            }
+            if self.text(lo) == "/" || (first.is_empty() && b - lo == 1) {
+                continue;
+            }
+            let ty_end = equals.unwrap_or(b);
+            let ty = colon.map_or(String::new(), |c| join(self.toks, c + 1, ty_end));
+            let default = equals.map(|e| (e + 1, b));
+            let mut param = self.param(first, ty, default);
+            param.optional |= self.text(lo + 1) == "?";
+            out.push(param);
+        }
+        out
+    }
+
+    fn param(&self, name: &'a str, ty: String, default: Option<(usize, usize)>) -> Param<'a> {
+        let (class, optional) = classify(&ty, self.lang);
+        Param {
+            name,
+            ty,
+            class,
+            optional,
+            default,
+        }
+    }
+
+    /// Find the body after a parameter list: `(return type text, inner token range)`.
+    fn body(&self, after_params: usize) -> Option<(String, (usize, usize))> {
+        let mut i = after_params;
+        let ret_start = i;
+        while i < self.toks.len() {
+            let t = &self.toks[i];
+            match t.text {
+                "{" if matches!(t.kind, Kind::Punct | Kind::Layout) => {
+                    let end = close_of(self.toks, i)?;
+                    let type_literal = match self.lang {
+                        Lang::Web => {
+                            matches!(self.text(i.wrapping_sub(1)), ":" | "|" | "&")
+                        }
+                        Lang::Go => matches!(self.text(i.wrapping_sub(1)), "struct" | "interface"),
+                        _ => false,
+                    };
+                    if type_literal {
+                        i = end;
+                        continue;
+                    }
+                    let ret = join(self.toks, ret_start, i);
+                    let ret = ret
+                        .trim_start_matches("->")
+                        .trim_start_matches(':')
+                        .trim_end_matches(':')
+                        .to_string();
+                    return Some((ret, (i + 1, end - 1)));
+                }
+                "=>" if self.lang == Lang::Web && t.kind == Kind::Punct => {
+                    let ret = join(self.toks, ret_start, i)
+                        .trim_start_matches(':')
+                        .to_string();
+                    if self.text(i + 1) == "{" {
+                        let end = close_of(self.toks, i + 1)?;
+                        return Some((ret, (i + 2, end - 1)));
+                    }
+                    return Some((ret, (i + 1, self.expression_end(i + 1))));
+                }
+                "(" | "[" if t.kind == Kind::Punct => {
+                    i = close_of(self.toks, i)?;
+                    continue;
+                }
+                ";" | "}" | "=" if matches!(t.kind, Kind::Punct | Kind::Layout) => return None,
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn expression_end(&self, start: usize) -> usize {
+        let mut i = start;
+        while i < self.toks.len() {
+            match self.text(i) {
+                "(" | "[" | "{" => match close_of(self.toks, i) {
+                    Some(end) => {
+                        i = end;
+                        continue;
+                    }
+                    None => return self.toks.len(),
+                },
+                ")" | "]" | "}" | "," | ";" => return i,
+                _ => {}
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// `impl`/`class` bodies with the type that owns their methods.
+    fn scopes(&self, exported: &dyn Fn(usize, &str) -> bool) -> Vec<Scope<'a>> {
+        let mut out = Vec::new();
+        for i in 0..self.toks.len() {
+            let head = self.text(i);
+            let is_scope = match self.lang {
+                Lang::Rust => head == "impl",
+                Lang::Python | Lang::Web => head == "class" && self.text(i.wrapping_sub(1)) != ".",
+                Lang::Go => false,
+            };
+            if !is_scope {
+                continue;
+            }
+            let mut j = self.skip_generics(i + 1);
+            let mut name = self.ident(j).unwrap_or("");
+            let mut trait_impl = false;
+            while j < self.toks.len() && !matches!(self.text(j), "{" | ";" | "where") {
+                match self.text(j) {
+                    "for" if self.lang == Lang::Rust => {
+                        trait_impl = true;
+                        name = self.ident(j + 1).unwrap_or(name);
+                    }
+                    "::" => name = self.ident(j + 1).unwrap_or(name),
+                    "<" => {
+                        let end = self.skip_generics(j);
+                        if end > j {
+                            j = end;
+                            continue;
+                        }
+                    }
+                    "(" | "[" => {
+                        j = close_of(self.toks, j).unwrap_or(j + 1);
+                        continue;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            while j < self.toks.len() && !matches!(self.text(j), "{" | ";") {
+                j += 1;
+            }
+            if self.text(j) == "{"
+                && let Some(end) = close_of(self.toks, j)
+            {
+                out.push(Scope {
+                    name,
+                    range: (j + 1, end - 1),
+                    public: match self.lang {
+                        Lang::Web => exported(i, name),
+                        Lang::Python => !name.starts_with('_'),
+                        _ => !trait_impl,
+                    },
+                });
+            }
+        }
+        out
+    }
+
+    fn rust_public(&self, fn_tok: usize) -> bool {
+        let mut k = fn_tok;
+        while k > 0 && matches!(self.text(k - 1), "async" | "const" | "unsafe" | "extern") {
+            k -= 1;
+        }
+        (k > 0 && self.text(k - 1) == "pub")
+            || (k >= 4
+                && self.text(k - 4) == "pub"
+                && self.text(k - 3) == "("
+                && self.text(k - 2) == "crate"
+                && self.text(k - 1) == ")")
+    }
+
+    /// Names listed in `export { a, b }`, `module.exports = { a }` or `exports.a =`.
+    fn web_exports(&self) -> (HashSet<&'a str>, bool) {
+        let mut names = HashSet::new();
+        let mut any = false;
+        for i in 0..self.toks.len() {
+            match self.text(i) {
+                "export" => {
+                    any = true;
+                    if self.text(i + 1) == "{"
+                        && let Some(end) = close_of(self.toks, i + 1)
+                    {
+                        names.extend((i + 2..end - 1).filter_map(|k| self.ident(k)));
+                    } else if self.text(i + 1) == "default" {
+                        names.extend(self.ident(i + 2));
+                    }
+                }
+                "exports" => {
+                    any = true;
+                    if self.text(i + 1) == "." {
+                        names.extend(self.ident(i + 2));
+                    } else if self.text(i + 1) == "=" {
+                        names.extend(self.ident(i + 2));
+                        if self.text(i + 2) == "{"
+                            && let Some(end) = close_of(self.toks, i + 2)
+                        {
+                            names.extend((i + 3..end - 1).filter_map(|k| self.ident(k)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (names, any)
+    }
+
+    fn funcs(&self) -> Vec<Func<'a>> {
+        let (exports, has_exports) = if self.lang == Lang::Web {
+            self.web_exports()
+        } else {
+            (HashSet::new(), false)
+        };
+        let exported = |at: usize, name: &str| {
+            // A file without any export is a classic script: its top level is globally reachable.
+            let near = (1..=3).any(|k| at >= k && self.text(at - k) == "export");
+            !has_exports || near || exports.contains(name)
+        };
+        let scopes = self.scopes(&exported);
+        let owner_of = |i: usize| {
+            scopes
+                .iter()
+                .filter(|s| s.range.0 <= i && i < s.range.1)
+                .min_by_key(|s| s.range.1 - s.range.0)
+        };
+        let mut out: Vec<Func<'a>> = Vec::new();
+        for i in 0..self.toks.len() {
+            let scope = owner_of(i);
+            let found = match (self.lang, self.text(i)) {
+                (Lang::Rust, "fn") => self.ident(i + 1).map(|name| {
+                    let public = self.rust_public(i) && scope.is_none_or(|s| s.public);
+                    (i + 1, name, self.skip_generics(i + 2), public, None)
+                }),
+                (Lang::Python, "def") => self.ident(i + 1).map(|name| {
+                    let public = (!name.starts_with('_') || name == "__init__")
+                        && scope.is_none_or(|s| s.public);
+                    (i + 1, name, self.skip_generics(i + 2), public, None)
+                }),
+                (Lang::Go, "func") => {
+                    let (at, receiver) = if self.text(i + 1) == "(" {
+                        let end = close_of(self.toks, i + 1).unwrap_or(i + 1);
+                        let owner = (i + 2..end.saturating_sub(1))
+                            .filter_map(|k| self.ident(k))
+                            .nth(1);
+                        (end, owner)
+                    } else {
+                        (i + 1, None)
+                    };
+                    self.ident(at).map(|name| {
+                        let public = name.starts_with(|c: char| c.is_uppercase());
+                        (at, name, self.skip_generics(at + 1), public, receiver)
+                    })
+                }
+                (Lang::Web, "function") => {
+                    let at = i + 1 + usize::from(self.text(i + 1) == "*");
+                    self.ident(at).map(|name| {
+                        (
+                            at,
+                            name,
+                            self.skip_generics(at + 1),
+                            exported(i, name),
+                            None,
+                        )
+                    })
+                }
+                (Lang::Web, "const" | "let" | "var") => self
+                    .web_arrow(i)
+                    .map(|(at, name, open)| (at, name, open, exported(i, name), None)),
+                (Lang::Web, _) if scope.is_some() => self.web_method(i, scope),
+                _ => None,
+            };
+            let Some((sig, name, open, public, receiver)) = found else {
+                continue;
+            };
+            let single = self.lang == Lang::Web && self.text(open + 1) == "=>";
+            let (params, after) = if single {
+                let param = self.param(self.ident(open).unwrap_or(""), String::new(), None);
+                (vec![param], open + 1)
+            } else {
+                if self.text(open) != "(" {
+                    continue;
+                }
+                let Some(close) = close_of(self.toks, open) else {
+                    continue;
+                };
+                (self.params(open, close), close)
+            };
+            let Some((ret, body)) = self.body(after) else {
+                continue;
+            };
+            let end_line = self
+                .toks
+                .get(body.1.min(self.toks.len().saturating_sub(1)))
+                .map_or(0, |t| t.line);
+            out.push(Func {
+                name,
+                owner: receiver.or(scope.map(|s| s.name)),
+                params,
+                ret,
+                body,
+                sig,
+                public,
+                line: self.toks[sig].line,
+                end_line,
+            });
+        }
+        // Closures and local functions are only reachable through their parent.
+        let bodies: Vec<(usize, usize)> = out.iter().map(|f| f.body).collect();
+        for f in &mut out {
+            if bodies.iter().any(|b| b.0 <= f.sig && f.sig < b.1) {
+                f.public = false;
+            }
+        }
+        out
+    }
+
+    /// `const name = async <T>(…) =>` / `const name = x =>`.
+    fn web_arrow(&self, i: usize) -> Option<(usize, &'a str, usize)> {
+        let name = self.ident(i + 1)?;
+        let mut k = i + 2;
+        if self.text(k) == ":" {
+            while k < self.toks.len() && !matches!(self.text(k), "=" | ";") {
+                k = match self.text(k) {
+                    "(" | "{" | "[" => close_of(self.toks, k)?,
+                    _ => k + 1,
+                };
+            }
+        }
+        if self.text(k) != "=" {
+            return None;
+        }
+        k += 1;
+        if self.text(k) == "async" {
+            k += 1;
+        }
+        if self.text(k) == "function" {
+            k += 1;
+            k += usize::from(self.text(k) == "*");
+            k += usize::from(self.ident(k).is_some());
+            return Some((i + 1, name, k));
+        }
+        k = self.skip_generics(k);
+        if self.ident(k).is_some() && self.text(k + 1) == "=>" {
+            return Some((i + 1, name, k));
+        }
+        if self.text(k) != "(" {
+            return None;
+        }
+        let mut after = close_of(self.toks, k)?;
+        if self.text(after) == ":" {
+            while after < self.toks.len() && !matches!(self.text(after), "=>" | ";" | "=") {
+                after = match self.text(after) {
+                    "(" | "{" | "[" => close_of(self.toks, after)?,
+                    _ => after + 1,
+                };
+            }
+        }
+        (self.text(after) == "=>").then_some((i + 1, name, k))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn web_method(
+        &self,
+        i: usize,
+        scope: Option<&Scope<'a>>,
+    ) -> Option<(usize, &'a str, usize, bool, Option<&'a str>)> {
+        let name = self.ident(i)?;
+        let scope = scope?;
+        if matches!(
+            name,
+            "if" | "for" | "while" | "switch" | "catch" | "return" | "function" | "super" | "await"
+        ) || !matches!(
+            self.text(i.wrapping_sub(1)),
+            "{" | "}"
+                | ";"
+                | "async"
+                | "static"
+                | "public"
+                | "private"
+                | "protected"
+                | "get"
+                | "set"
+                | "*"
+                | "override"
+        ) {
+            return None;
+        }
+        let open = self.skip_generics(i + 1);
+        if self.text(open) != "(" {
+            return None;
+        }
+        let after = close_of(self.toks, open)?;
+        if !matches!(self.text(after), "{" | ":") {
+            return None;
+        }
+        // Only direct members: the enclosing brace must be the class body itself.
+        let mut depth = 0i32;
+        for k in (scope.range.0..i).rev() {
+            match self.text(k) {
+                "}" | ")" | "]" => depth += 1,
+                "{" | "(" | "[" => depth -= 1,
+                _ => {}
+            }
+            if depth < 0 {
+                return None;
+            }
+        }
+        let hidden =
+            (1..=3).any(|k| i >= k && self.text(i - k) == "private") || name.starts_with('_');
+        Some((i, name, open, scope.public && !hidden, None))
+    }
+}
+
+pub fn parse_num(text: &str) -> Option<f64> {
+    let clean = text.replace('_', "");
+    if let Some(hex) = clean.strip_prefix("0x") {
+        let digits: String = hex.chars().take_while(char::is_ascii_hexdigit).collect();
+        return u64::from_str_radix(&digits, 16).ok().map(|v| v as f64);
+    }
+    let digits: String = clean
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    digits.parse().ok()
+}
+
+fn module_consts<'a>(toks: &[Tok<'a>], funcs: &[Func<'a>]) -> HashMap<&'a str, f64> {
+    let mut out = HashMap::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != Kind::Num || i < 2 {
+            continue;
+        }
+        let single = toks
+            .get(i + 1)
+            .is_none_or(|n| n.is(";") || n.is(")") || n.line > t.line);
+        if !single || !(toks[i - 1].is("=") || toks[i - 1].is(":=")) {
+            continue;
+        }
+        if funcs.iter().any(|f| f.contains(i)) {
+            continue;
+        }
+        // Walk left over `NAME`, `NAME: usize` or `NAME int`; the leftmost word is the name.
+        let mut name = None;
+        for left in toks[..i - 1].iter().rev() {
+            let keyword = matches!(
+                left.text,
+                "const" | "static" | "mut" | "let" | "var" | "pub"
+            );
+            if left.line != t.line || keyword || !(left.is_ident() || left.is(":")) {
+                break;
+            }
+            name = left.is_ident().then_some(left.text);
+        }
+        if let (Some(name), Some(value)) = (name, parse_num(t.text)) {
+            out.insert(name, value);
+        }
+    }
+    out
+}
+
+impl<'a> Module<'a> {
+    pub fn build(file: &'a SourceFile, src: &'a str) -> Option<Self> {
+        let lang = Lang::from_tag(file.lang)?;
+        let toks = lex(src, lang);
+        let funcs = Builder { toks: &toks, lang }.funcs();
+        let consts = module_consts(&toks, &funcs);
+        let mut places: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.is_ident()) {
+            places.entry(t.text).or_default().push(i);
+        }
+        Some(Self {
+            places,
+            rel: &file.rel_path,
+            tag: file.lang,
+            lang,
+            lines: &file.lines,
+            toks,
+            funcs,
+            consts,
+        })
+    }
+
+    /// Text of a structural token; literal bodies never match syntax checks.
+    pub fn text(&self, i: usize) -> &'a str {
+        self.toks
+            .get(i)
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    Kind::Str | Kind::Template | Kind::Regex | Kind::Char
+                )
+            })
+            .map_or("", |t| t.text)
+    }
+
+    pub fn ident(&self, i: usize) -> Option<&'a str> {
+        self.toks.get(i).filter(|t| t.is_ident()).map(|t| t.text)
+    }
+
+    /// Positions of the identifier `name` inside `range`.
+    pub fn occurrences(&self, name: &str, range: (usize, usize)) -> &[usize] {
+        let all = self.places.get(name).map_or(&[][..], Vec::as_slice);
+        let lo = all.partition_point(|&i| i < range.0);
+        let hi = all.partition_point(|&i| i < range.1);
+        all.get(lo..hi).unwrap_or(&[])
+    }
+
+    /// Innermost function containing the token.
+    pub fn func_at(&self, tok: usize) -> Option<usize> {
+        (0..self.funcs.len())
+            .filter(|&f| self.funcs[f].contains(tok))
+            .min_by_key(|&f| self.funcs[f].body.1 - self.funcs[f].body.0)
+    }
+
+    /// Doc comment or docstring attached to a function, lowercased.
+    pub fn doc_of(&self, func: &Func<'_>) -> String {
+        let mut doc = String::new();
+        if self.lang == Lang::Python {
+            if let Some(t) = self.toks.get(func.body.0)
+                && t.kind == Kind::Str
+            {
+                doc.push_str(t.text);
+            }
+        } else {
+            for line in self.lines[..func.line.min(self.lines.len())]
+                .iter()
+                .rev()
+                .take(40)
+            {
+                let t = line.trim();
+                let comment = t.starts_with("//") || t.starts_with('*') || t.starts_with("/*");
+                if !(comment || t.starts_with("#[") || t.starts_with('@')) {
+                    break;
+                }
+                if comment {
+                    doc.push_str(t);
+                    doc.push('\n');
+                }
+            }
+        }
+        doc.to_lowercase()
+    }
+
+    pub fn mentions(&self, range: (usize, usize), names: &[&str]) -> bool {
+        (range.0..range.1).any(|i| self.ident(i).is_some_and(|t| names.contains(&t)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_module(lang: &'static str, src: &str, check: impl Fn(&Module<'_>)) {
+        let file = SourceFile {
+            rel_path: "m".into(),
+            lang,
+            lines: src.lines().map(str::to_string).collect(),
+        };
+        let text = file.lines.join("\n");
+        let module = Module::build(&file, &text).unwrap();
+        check(&module);
+    }
+
+    #[test]
+    fn extracts_functions_params_and_visibility_in_every_language() {
+        with_module(
+            "rust",
+            "const MAX: usize = 80;\npub fn a(s: &str, n: Option<usize>) -> usize { n }\nimpl<T> Foo<T> { fn b(&self, x: f64) {} pub fn c(v: &mut [f64]) {} }\n",
+            |m| {
+                let names: Vec<_> = m.funcs.iter().map(|f| (f.name, f.public)).collect();
+                assert_eq!(names, [("a", true), ("b", false), ("c", true)]);
+                assert_eq!(m.funcs[0].params[0].class, Ty::Str);
+                assert_eq!(m.funcs[0].params[1].class, Ty::Uint);
+                assert!(m.funcs[0].params[1].optional);
+                assert_eq!(m.funcs[1].owner, Some("Foo"));
+                assert_eq!(m.funcs[2].params[0].class, Ty::FloatSeq);
+                assert_eq!(m.consts.get("MAX"), Some(&80.0));
+            },
+        );
+        with_module(
+            "go",
+            "package p\nfunc (c *Client) Put(dst map[string]int, a, b int) error {\n return nil\n}\nfunc low() {}\n",
+            |m| {
+                assert_eq!(m.funcs[0].owner, Some("Client"));
+                assert!(m.funcs[0].public && !m.funcs[1].public);
+                let classes: Vec<_> = m.funcs[0].params.iter().map(|p| p.class).collect();
+                assert_eq!(classes, [Ty::Map, Ty::Int, Ty::Int]);
+            },
+        );
+        with_module(
+            "python",
+            "class Box:\n    def put(self, xs: list[str], *, k=[]):\n        return xs\n\ndef _hidden(a): return a\n",
+            |m| {
+                assert_eq!(m.funcs[0].params.len(), 2, "{:?}", m.funcs[0].params);
+                assert_eq!(m.funcs[0].params[0].class, Ty::StrSeq);
+                assert!(m.funcs[0].params[1].default.is_some());
+                assert!(!m.funcs[1].public);
+            },
+        );
+        with_module(
+            "typescript",
+            "export const f = (a: string, b?: number): string => `${a}`;\nfunction g(x) { return x }\nexport class C { run(k: string) { return k } private hid(z: number) { return z } }\n",
+            |m| {
+                let got: Vec<_> = m.funcs.iter().map(|f| (f.name, f.public)).collect();
+                assert_eq!(
+                    got,
+                    [("f", true), ("g", false), ("run", true), ("hid", false)]
+                );
+                assert!(m.funcs[0].params[1].optional);
+            },
+        );
+    }
+
+    #[test]
+    fn script_without_exports_is_globally_reachable() {
+        with_module("javascript", "function g(x) { return x }\n", |m| {
+            assert!(m.funcs[0].public);
+        });
+    }
+}

@@ -922,6 +922,7 @@ pub fn run_hunt(cfg: &HuntConfig) -> Result<String, String> {
             max_shards: cfg.max_shards,
             raw_baseline: cfg.raw_baseline,
             inject_contracts: !cfg.raw_baseline,
+            math_lift: false,
         },
     )?;
     let _ = trail.append(

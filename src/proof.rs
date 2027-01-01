@@ -1,7 +1,7 @@
 //! Pure-Rust Proof-Carrying Bug Certificates (PCBC), Restricted Micro-Evaluation (RME),
-//! Finite-State Typestate Automata & Interprocedural Discharge Engine (v4.0).
+//! Finite-State Typestate Automata & Interprocedural Discharge Engine (v5.0).
 //!
-//! Zero-unsafe, zero-dependency (`std`-only), `<5ms` per repository.
+//! Zero-unsafe, zero-dependency (`std`-only). Symbolic results are bounded by the replay model.
 //!
 //! Implements the neuro-symbolic 3-partition contract:
 //! 1. **Statically Proven (`FormalStatus::Proven`)**:
@@ -50,6 +50,7 @@ pub enum ProofLaw {
     PostFallibleStateCommit,
     ComparatorAxiomViolation,
     HelperInvariantDischarge,
+    SiblingSafeguard,
 }
 
 impl ProofLaw {
@@ -68,6 +69,7 @@ impl ProofLaw {
             Self::LockReentrancyHazard => "LockReentrancyHazard",
             Self::PostFallibleStateCommit => "PostFallibleStateCommit",
             Self::ComparatorAxiomViolation => "ComparatorAxiomViolation",
+            Self::SiblingSafeguard => "SiblingSafeguard",
             Self::HelperInvariantDischarge => "HelperInvariantDischarge",
         }
     }
@@ -122,14 +124,14 @@ impl Witness {
                 a2,
                 b2,
                 delimiter,
-                ..
+                verified_output,
             } => {
                 if a1 == a2 && b1 == b2 {
                     return Err("trivial collision: input tuples are identical");
                 }
                 let out1 = format!("{a1}{delimiter}{b1}");
                 let out2 = format!("{a2}{delimiter}{b2}");
-                if out1 == out2 {
+                if out1 == out2 && &out1 == verified_output {
                     Ok(format!(
                         "RME PROVEN: enc({a1:?},{b1:?}) == enc({a2:?},{b2:?}) == {out1:?}"
                     ))
@@ -165,12 +167,22 @@ impl Witness {
                 left_escape,
                 right_escape,
             } => {
-                if has_unparenthesized_anchored_alternation(pattern) {
+                use crate::symbolic::rx::{Implicit, Precedence, anchor_precedence, distinguishes};
+                let Some(
+                    Precedence::Divergent { grouped, .. } | Precedence::Ambiguous { grouped, .. },
+                ) = anchor_precedence(pattern, Implicit::None)
+                else {
+                    return Err("no modelled language difference");
+                };
+                if [left_escape, right_escape]
+                    .iter()
+                    .all(|s| distinguishes(pattern, &grouped, s, Implicit::None))
+                {
                     Ok(format!(
-                        "RME PROVEN: ungrouped ^...|...$ in {pattern:?} accepts {left_escape:?} and {right_escape:?}"
+                        "RME PROVEN: {pattern:?} accepts {left_escape:?} and {right_escape:?}, {grouped:?} rejects both"
                     ))
                 } else {
-                    Err("refuted: alternation is properly parenthesized")
+                    Err("input did not distinguish original from grouped")
                 }
             }
             Self::FloatNan { operation, .. } => {
@@ -224,7 +236,20 @@ pub struct RepoProofReport {
 
 /// Verify an untrusted LLM-submitted RME witness in `<1ms`.
 pub fn verify_untrusted_witness(witness: &Witness) -> Result<String, &'static str> {
-    witness.verify_rme()
+    match witness {
+        Witness::DomainCounterexample { .. } | Witness::TypestateTrace { .. } => {
+            Err("a textual trace requires source-site replay")
+        }
+        Witness::FloatNan { operation, .. }
+            if !matches!(
+                operation.as_str(),
+                "float::clamp" | "float::partial_cmp().unwrap()"
+            ) =>
+        {
+            Err("unknown float operation")
+        }
+        _ => witness.verify_rme(),
+    }
 }
 
 /// Check whether `s` ends with an unescaped `$` (i.e. preceded by an even number of backslashes).
@@ -306,22 +331,6 @@ pub fn has_unparenthesized_anchored_alternation(pattern: &str) -> bool {
     let any_end = branches.iter().any(|b| ends_with_unescaped_dollar(b));
     let all_end = branches.iter().all(|b| ends_with_unescaped_dollar(b));
     (any_start && !all_start) || (any_end && !all_end)
-}
-
-/// Extract top-level anchored alternation branches (with outer anchors trimmed) for RME witnesses.
-fn split_top_level_regex_branches(pattern: &str) -> Vec<String> {
-    split_full_top_level_regex_branches(pattern)
-        .into_iter()
-        .map(|b| {
-            let s = b.strip_prefix('^').unwrap_or(&b);
-            let s = if ends_with_unescaped_dollar(s) {
-                &s[..s.len() - 1]
-            } else {
-                s
-            };
-            s.to_string()
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1073,49 +1082,7 @@ fn parse_params_between_parens(header: &str, lang: &str) -> Vec<(String, String)
     out
 }
 
-/// Extract quoted string literals on a line (double or single quoted).
-fn extract_string_literals(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '"' || c == '\'' || c == '`' {
-            // Skip Rust lifetimes `'a`
-            if c == '\'' && !(i + 2 < chars.len() && (chars[i + 2] == '\'' || chars[i + 1] == '\\'))
-            {
-                // Could be JS/Py single-quoted string; check if another `'` exists on line
-                if !chars[i + 1..].contains(&'\'') {
-                    i += 1;
-                    continue;
-                }
-            }
-            let quote = c;
-            i += 1;
-            let mut s = String::new();
-            let mut esc = false;
-            while i < chars.len() {
-                let ch = chars[i];
-                if esc {
-                    s.push('\\');
-                    s.push(ch);
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == quote {
-                    out.push(s);
-                    break;
-                } else {
-                    s.push(ch);
-                }
-                i += 1;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
+#[cfg(test)]
 /// Extract JS/TS `/regex/flags` literals on a line, skipping quoted strings and inline `//` comments.
 fn extract_js_regex_literals(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1501,6 +1468,9 @@ fn inspect_repo_callers(
             if fidx == target_file_idx && lidx >= target_fn_start && lidx < target_fn_end {
                 continue;
             }
+            if !raw.contains(&needle) || !contains_word(raw, target_fn) {
+                continue;
+            }
             let code_line = strip_inline_comment(raw, f.lang);
             let t = code_line.trim();
             if t.is_empty() || is_comment_line(t, f.lang) {
@@ -1585,6 +1555,14 @@ fn inspect_repo_callers(
 fn collect_safe_fs_helpers(files: &[SourceFile]) -> BTreeMap<String, (String, usize)> {
     let mut safe_helpers = BTreeMap::new();
     for f in files {
+        if !f.lines.iter().any(|l| {
+            l.contains("create_dir_all(")
+                || l.contains("makedirs(")
+                || l.contains("MkdirAll(")
+                || l.contains("mkdirSync(")
+        }) {
+            continue;
+        }
         let fns = extract_functions(f);
         for func in fns {
             let mut has_dir_call = false;
@@ -1793,94 +1771,13 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
         }
 
         for func in &fns {
-            let body_lines = &file.lines[func.start_line..func.end_line];
-            let code_lines = strip_comments_only_lines(body_lines, file.lang);
+            let body_lines = &file_code_lines[func.start_line..func.end_line];
+            let code_lines = body_lines;
             let body = code_lines.join("\n");
             let fn_low = func.name.to_ascii_lowercase();
 
             // -----------------------------------------------------------------
-            // LAW 1: InjectivityViolation (Unescaped Delimiter Concatenation)
-            // -----------------------------------------------------------------
-            let is_key_context = fn_low.contains("key")
-                || fn_low.contains("cache")
-                || fn_low.contains("token")
-                || fn_low.contains("sig")
-                || fn_low.contains("hash")
-                || fn_low.contains("bucket")
-                || fn_low.contains("entry")
-                || fn_low.contains("lookup")
-                || body.contains("cache_key")
-                || body.contains("cacheKey");
-            let is_display_only = fn_low.contains("log")
-                || fn_low.contains("fmt")
-                || fn_low.contains("display")
-                || fn_low.contains("error")
-                || fn_low.contains("render")
-                || fn_low.contains("print")
-                || fn_low.contains("debug")
-                || fn_low.contains("to_string")
-                || fn_low.contains("summary");
-            if is_key_context && !is_display_only && func.params.len() >= 2 {
-                let has_injectivity_guard = body.contains(".contains(")
-                    || body.contains("escape")
-                    || body.contains("encode")
-                    || body.contains("replace(")
-                    || body.contains("JSON.stringify")
-                    || body.contains("len(")
-                    || body.contains(".len()")
-                    || body.contains("tuple(")
-                    || body.contains("serde_json");
-                for (off, raw) in body_lines.iter().enumerate() {
-                    let t = raw.trim();
-                    if is_comment_line(t, file.lang) {
-                        continue;
-                    }
-                    if let Some(delim) = detect_unescaped_delim_concat(t, file.lang, &func.params) {
-                        if has_injectivity_guard {
-                            push_cert(ProofCertificate {
-                                law: ProofLaw::InjectivityViolation,
-                                status: FormalStatus::Discharged,
-                                file: file.rel_path.clone(),
-                                line: func.start_line + off + 1,
-                                symbol: func.name.clone(),
-                                summary:
-                                    "Composite key encoding guarded against delimiter collision"
-                                        .into(),
-                                rme_verification: "DISCHARGED".into(),
-                                discharge_reason:
-                                    "Escaping, length-prefixing, or delimiter validation present"
-                                        .into(),
-                            });
-                        } else {
-                            let w = Witness::Collision {
-                                a1: "a".into(),
-                                b1: format!("b{delim}c"),
-                                a2: format!("a{delim}b"),
-                                b2: "c".into(),
-                                delimiter: delim.to_string(),
-                                verified_output: format!("a{delim}b{delim}c"),
-                            };
-                            if let Ok(rme) = w.verify_rme() {
-                                push_cert(ProofCertificate {
-                                    law: ProofLaw::InjectivityViolation,
-                                    status: FormalStatus::Proven,
-                                    file: file.rel_path.clone(),
-                                    line: func.start_line + off + 1,
-                                    symbol: func.name.clone(),
-                                    summary: format!(
-                                        "Non-injective composite key concatenation with unescaped delimiter `{delim}`"
-                                    ),
-                                    rme_verification: rme,
-                                    discharge_reason: String::new(),
-                                });
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-
-            // -----------------------------------------------------------------
+            // LAW 1 is handled by replay of both full tuples in symbolic.
             // LAW 2: CharBoundaryViolation (Rust UTF-8 Byte-Index Slicing)
             // -----------------------------------------------------------------
             if file.lang == "rust" {
@@ -1897,14 +1794,6 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                     .filter(|(_, (_, ty))| ty.contains("str") || ty.contains("String"))
                     .map(|(idx, _)| idx)
                     .collect();
-                let caller_info = inspect_repo_callers(
-                    files,
-                    &func.name,
-                    fidx,
-                    func.start_line,
-                    func.end_line,
-                    &str_param_indices,
-                );
                 for (off, raw) in body_lines.iter().enumerate() {
                     let t = raw.trim();
                     if is_comment_line(t, file.lang) {
@@ -1913,6 +1802,16 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                     if let Some((target_var, slice_expr)) =
                         detect_rust_str_slice(t, &func.params, &body)
                     {
+                        let caller_info = (!func.is_public).then(|| {
+                            inspect_repo_callers(
+                                files,
+                                &func.name,
+                                fidx,
+                                func.start_line,
+                                func.end_line,
+                                &str_param_indices,
+                            )
+                        });
                         if has_utf8_guard {
                             push_cert(ProofCertificate {
                                 law: ProofLaw::CharBoundaryViolation,
@@ -1927,7 +1826,9 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                                 discharge_reason:
                                     "Local char-boundary / ASCII / chars() guard present".into(),
                             });
-                        } else if !func.is_public && caller_info.all_string_args_ascii_literal {
+                        } else if let Some(caller_info) =
+                            caller_info.filter(|c| c.all_string_args_ascii_literal)
+                        {
                             push_cert(ProofCertificate {
                                 law: ProofLaw::CharBoundaryViolation,
                                 status: FormalStatus::Discharged,
@@ -2022,11 +1923,7 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                             || ((file.lang == "typescript" || file.lang == "javascript")
                                 && t.contains(".startsWith(")
                                 && (body.contains("path.resolve") || body.contains("path.join")))
-                            || (file.lang == "go"
-                                && t.contains("strings.HasPrefix(")
-                                && (body.contains("filepath.Clean")
-                                    || body.contains("filepath.Abs")
-                                    || body.contains("filepath.Join")))
+                            // Go HasPrefix requires the traced base and target in symbolic.
                             || (file.lang == "rust" && t.contains(".starts_with(") && {
                                 let recv: String = t
                                     .split_once(".starts_with(")
@@ -2139,7 +2036,21 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                             } else {
                                 "float::partial_cmp().unwrap()"
                             };
-                            if has_nan_guard {
+                            if op == "float::clamp" && (!has_nan_guard || body.contains("assert!("))
+                            {
+                                // RME establishes propagation. Only replay can establish that
+                                // a consuming assertion or partial comparison actually fails.
+                                push_cert(ProofCertificate {
+                                    law: ProofLaw::DomainEmptiness,
+                                    status: FormalStatus::Neutral,
+                                    file:file.rel_path.clone(),
+                                    line:func.start_line+off+1,
+                                    symbol:func.name.clone(),
+                                    summary:"Float clamp preserves NaN; finite-output contract not established at this site".into(),
+                                    rme_verification:format!("NaN.clamp(0, 1).is_nan() = {}",f64::NAN.clamp(0.0,1.0).is_nan()),
+                                    discharge_reason:String::new(),
+                                });
+                            } else if has_nan_guard {
                                 push_cert(ProofCertificate {
                                     law: ProofLaw::DomainEmptiness,
                                     status: FormalStatus::Discharged,
@@ -2286,158 +2197,9 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
             }
 
             // -----------------------------------------------------------------
-            // LAW 5: RegexAnchorEscape (Ungrouped `^A|B$` alternation)
-            // -----------------------------------------------------------------
-            for (off, raw) in body_lines.iter().enumerate() {
-                let t = raw.trim();
-                if is_comment_line(t, file.lang) {
-                    continue;
-                }
-                let mut candidates = extract_string_literals(t);
-                if matches!(file.lang, "typescript" | "javascript") {
-                    candidates.extend(extract_js_regex_literals(t));
-                }
-                let looks_regex_line = t.contains("Regex")
-                    || t.contains("RegExp")
-                    || t.contains("re.compile")
-                    || t.contains("re.match")
-                    || t.contains("re.search")
-                    || t.contains("regexp.")
-                    || t.contains(".test(")
-                    || (matches!(file.lang, "typescript" | "javascript") && t.contains('/'));
-                if !looks_regex_line {
-                    continue;
-                }
-                for pat in candidates {
-                    let branches = split_full_top_level_regex_branches(&pat);
-                    let has_anchor = pat.starts_with('^')
-                        || ends_with_unescaped_dollar(&pat)
-                        || branches
-                            .iter()
-                            .any(|b| b.starts_with('^') || ends_with_unescaped_dollar(b));
-                    if has_anchor && pat.contains('|') {
-                        if has_unparenthesized_anchored_alternation(&pat) {
-                            let branches = split_top_level_regex_branches(&pat);
-                            let left = branches.first().cloned().unwrap_or_default();
-                            let right = branches.last().cloned().unwrap_or_default();
-                            let w = Witness::RegexEscape {
-                                pattern: pat.clone(),
-                                left_escape: format!("{left}__UNANCHORED_SUFFIX"),
-                                right_escape: format!("UNANCHORED_PREFIX__{right}"),
-                            };
-                            if let Ok(rme) = w.verify_rme() {
-                                push_cert(ProofCertificate {
-                                    law: ProofLaw::RegexAnchorEscape,
-                                    status: FormalStatus::Proven,
-                                    file: file.rel_path.clone(),
-                                    line: func.start_line + off + 1,
-                                    symbol: func.name.clone(),
-                                    summary: format!(
-                                        "Unparenthesized regex alternation `{pat}` breaks anchor precedence due to top-level `|`"
-                                    ),
-                                    rme_verification: rme,
-                                    discharge_reason: String::new(),
-                                });
-                            }
-                        } else {
-                            push_cert(ProofCertificate {
-                                law: ProofLaw::RegexAnchorEscape,
-                                status: FormalStatus::Discharged,
-                                file: file.rel_path.clone(),
-                                line: func.start_line + off + 1,
-                                symbol: func.name.clone(),
-                                summary: format!(
-                                    "Anchored alternation `{pat}` is properly grouped"
-                                ),
-                                rme_verification: "DISCHARGED".into(),
-                                discharge_reason:
-                                    "All `|` operators occur inside `(...)` / `(?:...)` group"
-                                        .into(),
-                            });
-                        }
-                    }
-                }
-            }
-
-            // -----------------------------------------------------------------
-            // LAW 6a: Go NilMapPanic (writing to potentially nil map parameter)
-            // -----------------------------------------------------------------
-            if file.lang == "go" {
-                for (pname, pty) in &func.params {
-                    if !pty.starts_with("map[") {
-                        continue;
-                    }
-                    let write_pat = format!("{pname}[");
-                    let mut guard_seen = false;
-                    for (off, raw) in body_lines.iter().enumerate() {
-                        let t = raw.trim();
-                        if is_comment_line(t, file.lang) {
-                            continue;
-                        }
-                        // Post-guard kill (AIS Audit §2): reassigning `m = nil` invalidates any prior guard!
-                        if t.contains(&format!("{pname} = nil")) {
-                            guard_seen = false;
-                        }
-                        // Sound dominance check: only count a nil-guard as dominating subsequent writes
-                        // when it allocates `make(map...)` or handles `m == nil` with return/allocation
-                        // (not a non-dominating single-line `if m != nil { m["a"] = 1 }`).
-                        let next_lines_ctx =
-                            body_lines[off..(off + 4).min(body_lines.len())].join(" ");
-                        let dominates_alloc_or_return = t.contains(&format!("{pname} = make(map"))
-                            || t.contains(&format!("{pname} := make(map"))
-                            || (t.contains(&format!("{pname} == nil"))
-                                && (next_lines_ctx.contains("make(map")
-                                    || next_lines_ctx.contains("return")));
-                        if dominates_alloc_or_return {
-                            guard_seen = true;
-                        }
-                        if let Some(pos) = t.find(&write_pat) {
-                            let rest = &t[pos + write_pat.len()..];
-                            if let Some(rb) = rest.find(']') {
-                                let after_rb = rest[rb + 1..].trim_start();
-                                if after_rb.starts_with('=') && !after_rb.starts_with("==") {
-                                    if guard_seen {
-                                        push_cert(ProofCertificate {
-                                            law: ProofLaw::NilMapPanic,
-                                            status: FormalStatus::Discharged,
-                                            file: file.rel_path.clone(),
-                                            line: func.start_line + off + 1,
-                                            symbol: func.name.clone(),
-                                            summary: format!("Go map write `{pname}[...] = ...` guarded against nil map"),
-                                            rme_verification: "DISCHARGED".into(),
-                                            discharge_reason: "Dominating `== nil` check or `make(map...)` initialization present".into(),
-                                        });
-                                    } else {
-                                        let w = Witness::DomainCounterexample {
-                                            input: format!("{pname} = nil"),
-                                            violation:
-                                                "runtime panic: assignment to entry in nil map"
-                                                    .into(),
-                                        };
-                                        if let Ok(rme) = w.verify_rme() {
-                                            push_cert(ProofCertificate {
-                                                law: ProofLaw::NilMapPanic,
-                                                status: FormalStatus::Proven,
-                                                file: file.rel_path.clone(),
-                                                line: func.start_line + off + 1,
-                                                symbol: func.name.clone(),
-                                                summary: format!(
-                                                    "Unguarded write to Go map parameter `{pname}` panics when caller passes `nil`"
-                                                ),
-                                                rme_verification: rme,
-                                                discharge_reason: String::new(),
-                                            });
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // -----------------------------------------------------------------
+            // LAW 5 is handled by the dual AST matcher in symbolic.
+            // LAW 6a is checked at each Go map write by symbolic::laws::nil_map.
+            // Only path replay can distinguish a guarded write from a subsequent reset.
             // LAW 6b: JS/TS PrototypeLookup (`obj[key]` on plain `{}` without Object.hasOwn/create(null))
             // -----------------------------------------------------------------
             if matches!(file.lang, "typescript" | "javascript") {
@@ -2476,23 +2238,6 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                                     rme_verification: "DISCHARGED".into(),
                                     discharge_reason: "`Object.create(null)`, `Object.hasOwn`, `hasOwnProperty`, or `Map` present".into(),
                                 });
-                            } else {
-                                let w = Witness::DomainCounterexample {
-                                    input: "key = \"constructor\" / \"toString\" / \"__proto__\"".into(),
-                                    violation: "Object.prototype property returned as truthy hit on plain object".into(),
-                                };
-                                if let Ok(rme) = w.verify_rme() {
-                                    push_cert(ProofCertificate {
-                                        law: ProofLaw::PrototypeLookup,
-                                        status: FormalStatus::Proven,
-                                        file: file.rel_path.clone(),
-                                        line: func.start_line + off + 1,
-                                        symbol: func.name.clone(),
-                                        summary: "Dynamic lookup on plain JS object inherits `Object.prototype` keys (`constructor`, `toString`)".into(),
-                                        rme_verification: rme,
-                                        discharge_reason: String::new(),
-                                    });
-                                }
                             }
                             break;
                         }
@@ -2561,52 +2306,7 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
             }
 
             // -----------------------------------------------------------------
-            // LAW 6c: Python MutableDefault (`def f(x=[])` + mutation)
-            // -----------------------------------------------------------------
-            if file.lang == "python" {
-                for (pname, pty) in &func.params {
-                    let is_mutable_def = pty.ends_with("=[]")
-                        || pty.ends_with("= []")
-                        || pty.ends_with("={}")
-                        || pty.ends_with("= {}")
-                        || pty.ends_with("=set()")
-                        || pty.ends_with("= set()");
-                    if is_mutable_def {
-                        let mutated = body.contains(&format!("{pname}.append("))
-                            || body.contains(&format!("{pname}.extend("))
-                            || body.contains(&format!("{pname}.update("))
-                            || body.contains(&format!("{pname}.add("))
-                            || body.contains(&format!("{pname}.insert("))
-                            || body.contains(&format!("{pname}.setdefault("))
-                            || body.contains(&format!("{pname}[")) && body.contains("] =");
-                        if mutated {
-                            let w = Witness::TypestateTrace {
-                                automaton: "PythonMutableDefault".into(),
-                                states: vec![
-                                    format!("Call 1: {pname} mutated in-place"),
-                                    format!("Call 2: default {pname} leaks Call 1 elements"),
-                                ],
-                            };
-                            if let Ok(rme) = w.verify_rme() {
-                                push_cert(ProofCertificate {
-                                    law: ProofLaw::MutableDefault,
-                                    status: FormalStatus::Proven,
-                                    file: file.rel_path.clone(),
-                                    line: func.start_line + 1,
-                                    symbol: func.name.clone(),
-                                    summary: format!(
-                                        "Mutable default argument `{pname}` is mutated in place, leaking state across calls"
-                                    ),
-                                    rme_verification: rme,
-                                    discharge_reason: String::new(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            // -----------------------------------------------------------------
+            // Python mutable defaults are checked at the actual mutation by symbolic.
             // LAW 7: IdempotenceViolation (Non-Idempotent Backup-Overwrite `f(f(x)) != f(x)`)
             // -----------------------------------------------------------------
             if let Some((line_off, backup_var, target_var, guarded)) =
@@ -2823,6 +2523,7 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
         }
     }
 
+    merge_symbolic(&mut certs, crate::symbolic::prove_sources(files));
     certs.sort_by(|a, b| {
         let rank = |s: FormalStatus| match s {
             FormalStatus::Proven => 0,
@@ -2852,58 +2553,93 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
     }
 }
 
-fn detect_unescaped_delim_concat(
-    trimmed: &str,
-    lang: &str,
-    params: &[(String, String)],
-) -> Option<&'static str> {
-    let delims = [":", "|", "/", ",", "-", "_"];
-    let param_names: Vec<&str> = params
+/// Reconcile by *operation*, never by proximity. A bounded search which ran out
+/// of fuel is neither a positive certificate nor evidence of an invariant.
+fn merge_symbolic(certs: &mut Vec<ProofCertificate>, report: crate::symbolic::Report) {
+    use crate::symbolic::{Law, Status};
+    // Lookup may use a nearby discharge for the same symbol. A locally
+    // protected write cannot discharge a later failure on the same map.
+    let failed_maps: BTreeSet<_> = report
+        .obligations
         .iter()
-        .map(|(n, _)| n.as_str())
-        .filter(|n| !n.is_empty())
+        .filter(|o| o.law == Law::NilMapWrite && o.status == Status::Proved)
+        .map(|o| (o.file.clone(), o.symbol.clone(), o.witness.clone()))
         .collect();
-    if param_names.len() < 2 {
-        return None;
-    }
-
-    // Count how many distinct parameters appear on this line
-    let present = param_names
-        .iter()
-        .filter(|&&p| contains_word(trimmed, p))
-        .count();
-    if present < 2 {
-        return None;
-    }
-
-    let is_template = match lang {
-        "rust" => trimmed.contains("format!("),
-        "python" => trimmed.contains("f\"") || trimmed.contains("f'") || trimmed.contains(".join("),
-        "typescript" | "javascript" => {
-            (trimmed.contains('`') && trimmed.contains("${")) || trimmed.contains(" + ")
+    for o in report.obligations {
+        if o.law == Law::NilMapWrite
+            && o.status == Status::Discharged
+            && failed_maps.contains(&(o.file.clone(), o.symbol.clone(), o.witness.clone()))
+        {
+            continue;
         }
-        "go" => trimmed.contains("fmt.Sprintf(") || trimmed.contains(" + "),
-        _ => false,
-    };
-    if !is_template {
-        return None;
-    }
-
-    // Check literal delimiter between placeholders/interpolations
-    for &d in &delims {
-        let pats = [
-            format!("}}{d}{{"),
-            format!("}}{d}$"),
-            format!("%s{d}%s"),
-            format!("%v{d}%v"),
-            format!("\"{d}\""),
-            format!("'{d}'"),
-        ];
-        if pats.iter().any(|p| trimmed.contains(p.as_str())) {
-            return Some(d);
+        let law = match o.law {
+            Law::RegexAnchor => ProofLaw::RegexAnchorEscape,
+            Law::KeyInjectivity => ProofLaw::InjectivityViolation,
+            Law::PathPrefix => ProofLaw::PathContainmentEscape,
+            Law::NanOrder | Law::FiniteResult | Law::ZeroDivisor | Law::UnsignedUnderflow => {
+                ProofLaw::DomainEmptiness
+            }
+            Law::Utf8Slice => ProofLaw::CharBoundaryViolation,
+            Law::MutableDefault => ProofLaw::MutableDefault,
+            Law::PrototypeKey => ProofLaw::PrototypeLookup,
+            Law::NilMapWrite => ProofLaw::NilMapPanic,
+            Law::SiblingSafeguard => ProofLaw::SiblingSafeguard,
+        };
+        let same = |c: &ProofCertificate| {
+            c.file == o.file
+                && c.line == o.line
+                && c.law == law
+                && (law != ProofLaw::DomainEmptiness
+                    || match o.law {
+                        Law::NanOrder | Law::FiniteResult => c.summary.contains("NaN"),
+                        Law::ZeroDivisor => c.summary.contains("ivision"),
+                        Law::UnsignedUnderflow => c.summary.contains("subtraction"),
+                        _ => false,
+                    })
+        };
+        if o.status == Status::Open {
+            if matches!(
+                o.law,
+                Law::Utf8Slice | Law::PathPrefix | Law::NanOrder | Law::PrototypeKey
+            ) {
+                certs.retain(|c| !(same(c) && c.status == FormalStatus::Proven));
+            }
+            continue;
         }
+        // The constructor/ASCII summaries have additional
+        // evidence outside the local path. Do not invalidate a stronger guard.
+        if let Some(c) = certs.iter().find(|c| same(c)) {
+            if c.status == FormalStatus::Discharged
+                && c.rme_verification.contains("INTERPROCEDURAL")
+            {
+                continue;
+            }
+            certs.retain(|c| !same(c));
+        }
+        let status = if o.status == Status::Proved {
+            FormalStatus::Proven
+        } else {
+            FormalStatus::Discharged
+        };
+        certs.push(ProofCertificate {
+            law,
+            status,
+            file: o.file,
+            line: o.line,
+            symbol: o.symbol,
+            summary: format!("{}: {}", o.law.id(), o.law.precondition()),
+            rme_verification: if status == FormalStatus::Proven {
+                format!("{} | {}", o.witness, o.reason)
+            } else {
+                "BOUNDED REPLAY".into()
+            },
+            discharge_reason: if status == FormalStatus::Discharged {
+                o.reason
+            } else {
+                String::new()
+            },
+        });
     }
-    None
 }
 
 fn detect_rust_str_slice(
@@ -3548,6 +3284,7 @@ pub fn claim_matches_law(law: ProofLaw, summary: &str) -> bool {
         ]
         .iter()
         .any(|k| low.contains(k)),
+        ProofLaw::SiblingSafeguard => crate::symbolic::Law::SiblingSafeguard.matches_claim(&low),
         ProofLaw::HelperInvariantDischarge => [
             "dir",
             "parent",

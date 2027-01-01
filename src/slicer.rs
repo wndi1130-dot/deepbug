@@ -196,7 +196,7 @@ pub struct SourceFile {
     pub lines: Vec<String>,
 }
 
-fn detect_lang(path: &Path) -> Option<&'static str> {
+pub(crate) fn detect_lang(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()? {
         "rs" => Some("rust"),
         "py" => Some("python"),
@@ -1411,6 +1411,7 @@ pub struct SliceOptions {
     pub max_shards: usize,
     pub raw_baseline: bool,
     pub inject_contracts: bool,
+    pub math_lift: bool,
 }
 
 impl Default for SliceOptions {
@@ -1419,6 +1420,7 @@ impl Default for SliceOptions {
             max_shards: 30,
             raw_baseline: false,
             inject_contracts: true,
+            math_lift: false,
         }
     }
 }
@@ -1445,6 +1447,7 @@ pub fn generate_shards(
             max_shards,
             raw_baseline: false,
             inject_contracts: true,
+            math_lift: false,
         },
     )
 }
@@ -1664,6 +1667,10 @@ pub fn generate_shards_with_options(
             }
         }
 
+        if opts.math_lift {
+            prompt.push_str("\n\n=== MATH LIFT ===\n");
+            prompt.push_str(&crate::symbolic::math_lift(file, start_line, end_line));
+        }
         let task_id = format!("{tag}-{:03}", idx + 1);
         let row = format!(
             "{{\"id\":{},\"prompt\":{}}}",
@@ -1690,6 +1697,30 @@ pub fn generate_shards_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn math_lift_is_an_opt_in_shard_field() {
+        let dir = crate::execution::Scratch::new().unwrap();
+        fs::write(
+            dir.path().join("calc.rs"),
+            "pub fn div(a:u32,d:u32)->u32 { if d==0 { return 0; } a/d }",
+        )
+        .unwrap();
+        for enabled in [false, true] {
+            let out = dir.path().join("shards.jsonl");
+            let options = SliceOptions {
+                math_lift: enabled,
+                raw_baseline: true,
+                ..SliceOptions::default()
+            };
+            generate_shards_with_options(dir.path(), "unit/math", &out, options).unwrap();
+            let row = fs::read_to_string(out).unwrap();
+            let prompt = crate::json::extract_str_field(&row, "prompt").unwrap();
+            for s in ["Hoare {P} C {Q}", "SP0 = P", "d ≠ 0", "¬(d_0==0)"] {
+                assert_eq!(prompt.contains(s), enabled, "{s} in {prompt}");
+            }
+        }
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     // Exercise the raw snippet scanner independently of language-specific comment rules.
@@ -2785,6 +2816,7 @@ mod tests {
                 max_shards: 5,
                 raw_baseline: false,
                 inject_contracts: true,
+                math_lift: false,
             },
         )
         .unwrap();
@@ -2796,6 +2828,7 @@ mod tests {
                 max_shards: 5,
                 raw_baseline: true,
                 inject_contracts: true,
+                math_lift: false,
             },
         )
         .unwrap();

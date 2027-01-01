@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `deepbug` v3.0 — Zero-unsafe, zero-dependency autonomous neuro-symbolic OSS bug hunter.
+//! `deepbug` v5.0 — Zero-unsafe, zero-dependency autonomous neuro-symbolic OSS bug hunter.
 
 use deepbug::autopilot;
 use deepbug::bayesian::{self, CorrelationMatrix, DetectorSignal, EvoiPolicy, FormalStatus};
@@ -36,10 +36,13 @@ fn print_usage() {
          USAGE:\n\
          \x20 deepbug doctor [<repo_dir>]\n\
          \x20 deepbug prove <repo_dir> [--json]\n\
+         \x20 deepbug lean-verify <dir|source|spec.json> [--json] [--emit file.lean] [--timeout-ms N]\n\
+         \x20 deepbug solve [repo|source] [--file REL] [--task TEXT] [--candidates K] [--max-rounds N] [--dry-run] [--json]\n\
+         \x20     See deepbug solve --help for providers, pinned commands, property cases and the Lean gate.\n\
          \x20 deepbug entropy <repo_dir> [--top N] [--json]\n\
          \x20 deepbug calibrate --signals <lane:0|1[:conf],...> [--formal proven|discharged|neutral]\n\
          \x20 deepbug policy-gate <repo_dir> [<repo_dir2> ...] [--slug <owner/repo>]\n\
-         \x20 deepbug slice <repo_dir> --slug <owner/repo> --out <tasks.jsonl> [--max-shards N] [--raw] [--no-contracts]\n\
+         \x20 deepbug slice <repo_dir> --slug <owner/repo> --out <tasks.jsonl> [--max-shards N] [--raw] [--no-contracts] [--math-lift]\n\
          \x20 deepbug hunt <repo_dir> --slug <owner/repo> --out-dir <dir> [OPTIONS]\n\
          \x20     [--provider ollama|vllm|sglang|deepseek|glm|openrouter|together|fireworks|groq|openai|custom|ds-fast]\n\
          \x20     [--base-url <url>] [--model <id>] [--model-b <id2>] [--api-key-env <ENV>]\n\
@@ -86,6 +89,26 @@ fn main() -> ExitCode {
             println!("{}", autopilot::run_doctor(repo.as_deref()));
             ExitCode::SUCCESS
         }
+        "solve" => match deepbug::solve::cli(&args[2..]) {
+            Ok((out, ok)) => {
+                println!("{out}");
+                ExitCode::from(u8::from(!ok))
+            }
+            Err(e) => {
+                eprintln!("solve: {e}");
+                ExitCode::from(2)
+            }
+        },
+        "lean-verify" => match deepbug::lean_bridge::cli(&args[2..]) {
+            Ok((out, ok)) => {
+                println!("{out}");
+                ExitCode::from(u8::from(!ok))
+            }
+            Err(e) => {
+                eprintln!("lean-verify: {e}");
+                ExitCode::from(2)
+            }
+        },
         "prove" => {
             if args.len() < 3 {
                 print_usage();
@@ -331,6 +354,7 @@ fn main() -> ExitCode {
             let mut max_shards: usize = 30;
             let mut raw_baseline = false;
             let mut inject_contracts = true;
+            let mut math_lift = false;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -348,6 +372,10 @@ fn main() -> ExitCode {
                     }
                     "--raw" => {
                         raw_baseline = true;
+                        i += 1;
+                    }
+                    "--math-lift" => {
+                        math_lift = true;
                         i += 1;
                     }
                     "--no-contracts" => {
@@ -368,6 +396,7 @@ fn main() -> ExitCode {
                     max_shards,
                     raw_baseline,
                     inject_contracts,
+                    math_lift,
                 },
             ) {
                 Ok(st) => {
