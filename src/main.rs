@@ -198,6 +198,8 @@ fn main() -> ExitCode {
                         && let Some((lane, flag_tok)) = rest.rsplit_once(':')
                         && let Some(flag) = parse_flag(flag_tok)
                         && !lane.trim().is_empty()
+                        && !lane.trim().starts_with(':')
+                        && !lane.trim().ends_with(':')
                     {
                         Some((lane.trim(), flag, conf))
                     } else {
@@ -208,6 +210,7 @@ fn main() -> ExitCode {
                     } else if let Some(flag) = parse_flag(last)
                         && !rest.trim().is_empty()
                         && !rest.trim().starts_with(':')
+                        && !rest.trim().ends_with(':')
                     {
                         Some((rest.trim(), flag, 9u32))
                     } else {

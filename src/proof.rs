@@ -321,15 +321,7 @@ pub fn has_unparenthesized_anchored_alternation(pattern: &str) -> bool {
     }
     let starts: Vec<bool> = branches
         .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let eff = if i == 0 {
-                strip_leading_inline_regex_flags(b)
-            } else {
-                b.as_str()
-            };
-            eff.starts_with('^')
-        })
+        .map(|b| strip_leading_inline_regex_flags(b).starts_with('^'))
         .collect();
     let any_start = starts.iter().any(|&v| v);
     let all_start = starts.iter().all(|&v| v);
@@ -339,16 +331,43 @@ pub fn has_unparenthesized_anchored_alternation(pattern: &str) -> bool {
 }
 
 /// Determine length of a Rust character literal starting at `chars[i] == '\''`:
-/// checks 4-char escaped literal (`'\''`, `'\\'`, `'\n'`) BEFORE 3-char literal (`'a'`),
-/// preventing `'\''` from being truncated to `'\'` and corrupting subsequent quote parsing.
+/// handles `'\u{...}'`, `'\xHH'`, 4-char escapes (`'\''`, `'\\'`, `'\n'`), and 3-char `'a'`,
+/// preventing `'\''`/`'\x27'`/`'\u{0027}'` from corrupting subsequent quote/brace/comment scans.
 fn rust_char_literal_len(chars: &[char], i: usize) -> Option<usize> {
     if i >= chars.len() || chars[i] != '\'' {
         return None;
     }
-    if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
-        return Some(4);
+    if i + 1 < chars.len() && chars[i + 1] == '\\' {
+        // Unicode escape `'\u{...}'`
+        if i + 5 < chars.len() && chars[i + 2] == 'u' && chars[i + 3] == '{' {
+            let mut j = i + 4;
+            let mut hex_digits = 0usize;
+            while j < chars.len() && (chars[j].is_ascii_hexdigit() || chars[j] == '_') {
+                if chars[j].is_ascii_hexdigit() {
+                    hex_digits += 1;
+                }
+                j += 1;
+            }
+            if hex_digits > 0 && j + 1 < chars.len() && chars[j] == '}' && chars[j + 1] == '\'' {
+                return Some(j + 2 - i);
+            }
+        }
+        // Hex escape `'\xHH'`
+        if i + 5 < chars.len()
+            && chars[i + 2] == 'x'
+            && chars[i + 3].is_ascii_hexdigit()
+            && chars[i + 4].is_ascii_hexdigit()
+            && chars[i + 5] == '\''
+        {
+            return Some(6);
+        }
+        // Simple escape `'\''`, `'\\'`, `'\n'`, `'\0'`, etc.
+        if i + 3 < chars.len() && chars[i + 3] == '\'' {
+            return Some(4);
+        }
+        return None;
     }
-    if i + 2 < chars.len() && chars[i + 1] != '\\' && chars[i + 2] == '\'' {
+    if i + 2 < chars.len() && chars[i + 2] == '\'' {
         return Some(3);
     }
     None
@@ -600,6 +619,7 @@ fn find_brace_body_open(
             .char_indices()
             .map(|(off, c)| (scan_byte + off, c))
             .collect();
+        let plain_chars: Vec<char> = iter_chars.iter().map(|&(_, ch)| ch).collect();
         let mut idx = 0usize;
         while idx < iter_chars.len() {
             let (bpos, c) = iter_chars[idx];
@@ -618,20 +638,9 @@ fn find_brace_body_open(
             }
             if matches!(c, '"' | '\'' | '`') {
                 if c == '\'' && lang == "rust" {
-                    if idx + 3 < iter_chars.len()
-                        && iter_chars[idx + 1].1 == '\\'
-                        && iter_chars[idx + 3].1 == '\''
-                    {
+                    if let Some(clen) = rust_char_literal_len(&plain_chars, idx) {
                         prev_ch = '\'';
-                        idx += 4;
-                        continue;
-                    }
-                    if idx + 2 < iter_chars.len()
-                        && iter_chars[idx + 1].1 != '\\'
-                        && iter_chars[idx + 2].1 == '\''
-                    {
-                        prev_ch = '\'';
-                        idx += 3;
+                        idx += clen;
                         continue;
                     }
                     prev_ch = c;
@@ -652,7 +661,7 @@ fn find_brace_body_open(
                     idx += 1;
                     continue;
                 }
-                if c == '>' && angle_depth > 0 && prev_ch != '-' {
+                if c == '>' && angle_depth > 0 && prev_ch != '-' && prev_ch != '=' {
                     angle_depth -= 1;
                     prev_ch = c;
                     idx += 1;
@@ -683,7 +692,9 @@ fn find_brace_body_open(
                 && bracket_depth == 0
                 && matches!(lang, "typescript" | "javascript")
             {
-                // Single-arg arrow function without parens (`const f = x => {`)
+                // Single-arg arrow function without parens (`const f = x => {`):
+                // mark `seen_param_open = true` too so `<` in `x => x < 10;` is never mistaken for generics!
+                seen_param_open = true;
                 param_closed = true;
             } else if c == '{' && param_closed && paren_depth == 0 && bracket_depth == 0 {
                 return Some((j, bpos, full_header));
@@ -4505,5 +4516,66 @@ mod tests {
             !stripped.contains("is_char_boundary"),
             "escaped quote literal must not hide inline comment: {stripped}"
         );
+
+        // Neon Pass-3 P1/P2 regressions:
+        // 8. TS generic constraint with `=>` returning `{ a: number; b: string }` must not drop fn
+        let ts_gen = vec![SourceFile {
+            rel_path: "gen.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "export function run<F extends (x: string) => { a: number; b: string }>(base: string, target: string) {".into(),
+                "  const resolved = path.resolve(base, target);".into(),
+                "  return resolved.startsWith(base);".into(),
+                "}".into(),
+            ],
+        }];
+        assert_eq!(
+            analyze_files(&ts_gen).proven_count,
+            1,
+            "TS generic constraint with => must not drop fn"
+        );
+
+        // 9. Single-arg arrow `x => x < 10;` must not swallow following `checkPath`
+        let ts_bare_arrow = vec![SourceFile {
+            rel_path: "bare.ts".into(),
+            lang: "typescript",
+            lines: vec![
+                "export const isSmall = x => x < 10;".into(),
+                "export function checkPath(base: string, target: string) {".into(),
+                "  if (target.length > 0) {".into(),
+                "    const resolved = path.resolve(base, target);".into(),
+                "    return resolved.startsWith(base);".into(),
+                "  }".into(),
+                "  return false;".into(),
+                "}".into(),
+            ],
+        }];
+        let rep_ba = analyze_files(&ts_bare_arrow);
+        assert_eq!(
+            rep_ba.proven_count, 1,
+            "bare arrow must not swallow checkPath"
+        );
+        assert_eq!(rep_ba.certificates[0].symbol, "checkPath");
+
+        // 10. Per-branch inline regex flags on 2nd+ branches
+        assert!(!has_unparenthesized_anchored_alternation(
+            "(?i)^foo$|(?i)^bar$"
+        ));
+        assert!(!has_unparenthesized_anchored_alternation("^foo$|(?i)^bar$"));
+        assert!(has_unparenthesized_anchored_alternation("foo|(?i)^bar"));
+
+        // 11. Rust `\x27` and `\u{0027}` char escapes in brace/comment parsing
+        assert_eq!(
+            count_brace_delta(
+                r#"fn f(c: char) -> bool { matches!(c, '\x27'|'"') }"#,
+                "rust"
+            ),
+            0
+        );
+        let stripped_u = strip_inline_comment(
+            r#"let q = ['\u{0027}','"']; // TODO: is_char_boundary"#,
+            "rust",
+        );
+        assert!(!stripped_u.contains("is_char_boundary"));
     }
 }
