@@ -1536,3 +1536,258 @@ fn neon_pass4_all_17_regressions() {
         "Pass4 P2-2 C-for reading k.length"
     );
 }
+
+#[test]
+fn neon_pass5_all_15_regressions() {
+    let py = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "python",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let ts = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "typescript",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let go = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "go",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+
+    // P0-1 & P1-1: f32 division, equality, is_normal, and `: f32` annotation taint conservatively (0 PROVEN, 0 DISCHARGED)
+    for (name, src) in [
+        (
+            "f32_div",
+            "pub fn safe(d: u32) -> f32 { 1.0f32 / (d as f32) }",
+        ),
+        (
+            "f32_eq_safe",
+            "pub fn safe(a: u32, d: u32) -> u32 { let x = 0.1f32; if x == 0.1 { return 0; } a / d }",
+        ),
+        (
+            "f32_ne_bug",
+            "pub fn bug(a: u32, d: u32) -> u32 { let x = 0.1f32; if x != 0.1 { return 0; } a / d }",
+        ),
+        (
+            "f32_subnormal",
+            "pub fn safe(a: u32, d: u32) -> u32 { let x = 1e-40f32; if !x.is_normal() { return 0; } a / d }",
+        ),
+        (
+            "f32_annot",
+            "pub fn safe(a: u32, d: u32) -> u32 { let x: f32 = 1e38; if (x * 10.0).is_infinite() { return 0; } a / d }",
+        ),
+    ] {
+        let r = proof::analyze_files(&[rust("p5_p0_1.rs", src)]);
+        assert_eq!(
+            r.proven_count, 0,
+            "Pass5 P0-1 {name} no false PROVEN: {r:?}"
+        );
+        assert_eq!(
+            r.discharged_count, 0,
+            "Pass5 P0-1 {name} no false DISCHARGED: {r:?}"
+        );
+    }
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p5_p0_1.go",
+            "package p\nfunc Safe(d int) float32 { return float32(1) / float32(d) }\n"
+        )])
+        .proven_count,
+        0,
+        "Pass5 P0-1 Go float32 div"
+    );
+
+    // P0-2: Replay::exits must NOT skip Rust `match` arms `=> { return 0; }`
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p5_p0_2.rs",
+            "pub fn safe(a: u32, d: u32, opt: Option<i32>) -> u32 { if is_zero(d) { match opt { Some(_) => { return 0; } None => { return 0; } } } a / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass5 P0-2 Rust match inside opaque if"
+    );
+
+    // P0-3: chain_inner Tri::Free exact 2-branch evaluation (no false DISCHARGED!)
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p5_p0_3a.rs",
+            "pub fn bug(x: u32, mut d: u32, tag: i32) -> u32 { if tag == 0 { d = 1; } else {} x / d }",
+        )])
+        .proven_count,
+        1,
+        "Pass5 P0-3a Tri::Free else empty preserves witness"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p5_p0_3b.rs",
+            "pub fn bug(x: u32, mut d: u32, tag: i32, flag: bool) -> u32 { if tag == 0 { if flag { return 0; } } else { d = 1; } x / d }",
+        )])
+        .proven_count,
+        1,
+        "Pass5 P0-3b Tri::Free conditional exit in then"
+    );
+
+    // P0-4: chain_inner Tri::Unknown never lets mutating else emit False PROVEN or False DISCHARGED
+    let r_p0_4a = proof::analyze_files(&[rust(
+        "p5_p0_4a.rs",
+        "pub fn safe(a: u32, d: u32) -> u32 { let mut denom = 1u32; if is_zero(d) { denom = 1; } else { denom = d; } a / denom }",
+    )]);
+    assert_eq!(
+        r_p0_4a.proven_count, 0,
+        "Pass5 P0-4a Tri::Unknown else write no false PROVEN"
+    );
+    let r_p0_4b = proof::analyze_files(&[go(
+        "p5_p0_4b.go",
+        "package p\nfunc Bug(a, d int) int { if opaque(d) {} else { d = 1 }; return a / d }\n",
+    )]);
+    assert_eq!(
+        r_p0_4b.discharged_count, 0,
+        "Pass5 P0-4b Tri::Unknown else write no false DISCHARGED"
+    );
+
+    // P0-5: switch break+return in Tri::True & non-exiting Tri::Unknown arm in Rust match (no false DISCHARGED)
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p5_p0_5a.go",
+            "package p\nfunc Bug(x, d int, flag bool) int { switch 0 { case 0: if flag { break }; return 0 }; return x / d }\n",
+        )])
+        .discharged_count,
+        0,
+        "Pass5 P0-5a Go switch break+return"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p5_p0_5b.rs",
+            "pub fn bug(x: u32, d: u32, opt: Option<u32>) -> u32 { match opt { Some(_) if opaque(d) => {} Some(_) => return 0, None => return 0 } x / d }",
+        )])
+        .discharged_count,
+        0,
+        "Pass5 P0-5b Rust match unknown arm"
+    );
+
+    // P0-6: all 5 utf8_slice bypasses must NOT emit False DISCHARGED
+    for (name, src) in [
+        (
+            "inclusive_range",
+            "pub fn bug(s: &str, n: usize) -> &str { let idx = s.ceil_char_boundary(n); &s[..=idx] }",
+        ),
+        (
+            "shr_1",
+            "pub fn bug(s: &str, n: usize) -> &str { let idx = s.ceil_char_boundary(n) >> 1; &s[..idx] }",
+        ),
+        (
+            "add_assign",
+            "pub fn bug(s: &str, n: usize) -> &str { let mut idx = s.ceil_char_boundary(n); idx += 1; &s[..idx] }",
+        ),
+        (
+            "field_alias",
+            "pub fn bug(s: &str, other: &Holder, n: usize) -> &str { let idx = other.s.ceil_char_boundary(n); &s[..idx] }",
+        ),
+        (
+            "cond_fallback",
+            "pub fn bug(s: &str, n: usize, flag: bool) -> &str { let idx = if flag { s.ceil_char_boundary(n) } else { 1 }; &s[..idx] }",
+        ),
+    ] {
+        let r = proof::analyze_files(&[rust("p5_p0_6.rs", src)]);
+        assert_eq!(r.discharged_count, 0, "Pass5 P0-6 utf8_slice {name}: {r:?}");
+    }
+
+    // P0-7: closure mutating outer p, Python annotated reassign `p: str = ...`, walrus `:=`
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p5_p0_7a.ts",
+            "export function ok(hs: string[], s: string) { let p = hs.join('|'); const wrap = () => { p = `(?:${p})`; }; wrap(); return new RegExp(`^${p}$`).test(s); }",
+        )])
+        .proven_count,
+        0,
+        "Pass5 P0-7a JS closure mutating outer p"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p5_p0_7b.py",
+            "import re\ndef ok(hs: list[str], s: str):\n    p = '|'.join(hs)\n    p: str = f'(?:{p})'\n    return re.search(f'^{p}$', s)\n",
+        )])
+        .proven_count,
+        0,
+        "Pass5 P0-7b Python annotated reassign"
+    );
+
+    // P0-8: braced closure `assert!(xs.iter().all(|x| { x.is_finite() }))` & inverted `.filter(|x| x.is_nan())`
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p5_p0_8a.rs",
+            "pub fn safe(xs: &mut [f64]) { assert!(xs.iter().all(|x| { x.is_finite() })); xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }",
+        )])
+        .proven_count,
+        0,
+        "Pass5 P0-8a braced closure is_finite"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p5_p0_8b.rs",
+            "pub fn bug(xs: &[f64]) -> Vec<f64> { let mut ys: Vec<f64> = xs.iter().copied().filter(|x| x.is_nan()).collect(); ys.sort_by(|a, b| a.partial_cmp(b).unwrap()); ys }",
+        )])
+        .discharged_count,
+        0,
+        "Pass5 P0-8b inverted filter is_nan no false DISCHARGED"
+    );
+
+    // P0-9 & P1-3: s.split(""), [items.length], function*(opts = {}), lookup before opts = {}
+    for (name, src) in [
+        (
+            "split_empty",
+            "export function safe(s: string) { const m: Record<string, number> = {}; for (const k of s.split('')) { m[k] = (m[k] || 0) + 1; } return m; }",
+        ),
+        (
+            "array_len",
+            "export function safe(items: string[]) { const src = [items.length]; const m: Record<string, number> = {}; for (const k of src) { m[k] = (m[k] || 0) + 1; } return m; }",
+        ),
+        (
+            "gen_fn",
+            "export function safe(k: string) { const opts = Object.create(null); [1].map(function*(opts = {}) { yield opts; }); return opts[k]; }",
+        ),
+        (
+            "lookup_before_assign",
+            "export function safe(k: string) { let opts: Record<string, number> = Object.create(null); const v = opts[k]; opts = {}; return v; }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[ts("p5_p0_9.ts", src)]).proven_count,
+            0,
+            "Pass5 P0-9/P1-3 prototype {name}"
+        );
+    }
+
+    // P1-2: assert!(tag != tag) taints conservatively
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p5_p1_2.rs",
+            "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { assert!(tag != tag); x / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass5 P1-2 assert!(tag != tag)"
+    );
+
+    // P2-1: `x as Score < y, k: string` AND `new Ns.Map<string, number>(), k: string`
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p5_p2_1a.ts",
+            "export function bug(a = x as Score < y, k: string) { const m: Record<string, number> = {}; return m[k]; }",
+        )])
+        .proven_count,
+        1,
+        "Pass5 P2-1a x as Score < y"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p5_p2_1b.ts",
+            "export function bug(a = new Ns.Map<string, number>(), k: string) { const m: Record<string, number> = {}; return m[k]; }",
+        )])
+        .proven_count,
+        1,
+        "Pass5 P2-1b new Ns.Map<string, number>()"
+    );
+}

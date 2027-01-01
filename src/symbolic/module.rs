@@ -105,12 +105,38 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
             "<" if allow_angles
                 && depth == 0
                 && (in_type
-                    || (in_default_type
-                        && i > lo
-                        && toks[i - 1].kind == Kind::Ident
-                        && toks[i - 1]
-                            .text
-                            .starts_with(|c: char| c.is_ascii_uppercase()))) =>
+                    || (in_default_type && {
+                        // Only treat `<` as a generic opener inside a default value if a balanced `>`
+                        // actually closes it before the parameter list ends (avoids `x as Score < y`).
+                        let mut d = 0i32;
+                        let mut ad = 0i32;
+                        let mut matched = false;
+                        for t2 in &toks[i..hi] {
+                            if t2.kind != Kind::Punct {
+                                continue;
+                            }
+                            match t2.text {
+                                "(" | "[" | "{" => d += 1,
+                                ")" | "]" | "}" => {
+                                    if d == 0 {
+                                        break;
+                                    }
+                                    d -= 1;
+                                }
+                                "<" if d == 0 => ad += 1,
+                                ">" if d == 0 => {
+                                    ad -= 1;
+                                    if ad == 0 {
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                                "=" | ";" if d == 0 => break,
+                                _ => {}
+                            }
+                        }
+                        matched
+                    })) =>
             {
                 angle_depth += 1;
             }
@@ -127,6 +153,7 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
                 in_default = false;
                 in_default_type = false;
             }
+            "." if depth == 0 && angle_depth == 0 && in_default_type => {}
             _ if depth == 0 && angle_depth == 0 && in_default_type => {
                 in_default_type = false;
             }

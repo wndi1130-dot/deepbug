@@ -158,25 +158,36 @@ fn inline_tests(lang: &str, source: &str) -> String {
     let Some(mut start_tok) = best_tok else {
         return String::new();
     };
-    // Walk backwards over the comment-stripped token stream so block comments, `# [cfg(...)]`,
-    // multi-line `#[cfg(\n...\n)]`, and multi-line Python `@dec(\n...\n)` are all pinned in SHA-256!
+    // Walk backwards over the comment-stripped token stream (strictly ignoring string/char/template
+    // literals so `"]"` or `";"` inside quotes can never break delimiter matching!).
+    let is_punct_or_layout = |idx: usize| {
+        matches!(
+            toks[idx].kind,
+            crate::symbolic::lex::Kind::Punct | crate::symbolic::lex::Kind::Layout
+        )
+    };
     match l {
         crate::symbolic::lex::Lang::Rust => {
-            while start_tok > 0 && toks[start_tok - 1].text == "]" {
+            while start_tok > 0
+                && is_punct_or_layout(start_tok - 1)
+                && toks[start_tok - 1].text == "]"
+            {
                 let mut k = start_tok - 1;
                 let mut depth = 0i32;
                 let mut matched = None;
                 loop {
-                    match toks[k].text {
-                        "]" => depth += 1,
-                        "[" => {
-                            depth -= 1;
-                            if depth == 0 {
-                                matched = Some(k);
-                                break;
+                    if is_punct_or_layout(k) {
+                        match toks[k].text {
+                            "]" => depth += 1,
+                            "[" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    matched = Some(k);
+                                    break;
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     if k == 0 {
                         break;
@@ -185,6 +196,7 @@ fn inline_tests(lang: &str, source: &str) -> String {
                 }
                 if let Some(open_br) = matched
                     && open_br > 0
+                    && is_punct_or_layout(open_br - 1)
                     && toks[open_br - 1].text == "#"
                 {
                     start_tok = open_br - 1;
@@ -201,35 +213,39 @@ fn inline_tests(lang: &str, source: &str) -> String {
                     break;
                 }
                 let mut end_prev = start_tok - 1;
-                while end_prev > 0 && toks[end_prev].text == ";" {
+                while end_prev > 0 && is_punct_or_layout(end_prev) && toks[end_prev].text == ";" {
                     end_prev -= 1;
                 }
-                if toks[end_prev].text == ";" {
+                if is_punct_or_layout(end_prev) && toks[end_prev].text == ";" {
                     break;
                 }
-                // Walk backwards to the start of that logical statement (respecting (), [], {},
-                // while breaking on Python `Kind::Layout` block boundaries `{`/`}` and `;`).
                 let mut k = end_prev;
                 let mut depth = 0i32;
                 let stmt_start = loop {
                     if depth == 0
+                        && is_punct_or_layout(k)
                         && (toks[k].text == ";"
                             || (toks[k].kind == crate::symbolic::lex::Kind::Layout
                                 && matches!(toks[k].text, "{" | "}")))
                     {
                         break k + 1;
                     }
-                    match toks[k].text {
-                        ")" | "]" | "}" => depth += 1,
-                        "(" | "[" | "{" => depth = (depth - 1).max(0),
-                        _ => {}
+                    if is_punct_or_layout(k) {
+                        match toks[k].text {
+                            ")" | "]" | "}" => depth += 1,
+                            "(" | "[" | "{" => depth = (depth - 1).max(0),
+                            _ => {}
+                        }
                     }
                     if k == 0 {
                         break 0;
                     }
                     k -= 1;
                 };
-                if stmt_start <= end_prev && toks[stmt_start].text == "@" {
+                if stmt_start <= end_prev
+                    && is_punct_or_layout(stmt_start)
+                    && toks[stmt_start].text == "@"
+                {
                     start_tok = stmt_start;
                 } else {
                     break;
@@ -286,14 +302,14 @@ fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
         let t = at(i);
         match l {
             crate::symbolic::lex::Lang::Rust => {
-                // `process::exit`, `process::{..., exit, ...}`, `use std::process as p;`
+                // `process::exit`, `process::*`, `process::{..., exit|self, ...}`, `use std::process as p;`
                 if t == "process" && at(i + 1) == "::" {
-                    if at(i + 2) == "exit" {
+                    if matches!(at(i + 2), "exit" | "*") {
                         exit_hits += 1;
                     } else if at(i + 2) == "{" {
                         let mut j = i + 3;
                         while j < toks.len() && at(j) != "}" {
-                            if at(j) == "exit" {
+                            if matches!(at(j), "exit" | "self" | "*") {
                                 exit_hits += 1;
                                 break;
                             }
@@ -335,37 +351,41 @@ fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
                 if (t == "os" && at(i + 1) == "." && at(i + 2) == "_exit")
                     || (t == "sys" && at(i + 1) == "." && at(i + 2) == "exit")
                     || t == "SystemExit"
-                    || (t == "import" && matches!(at(i + 1), "os" | "sys") && at(i + 2) == "as")
                 {
                     exit_hits += 1;
                 }
-                // `from os import _exit` / multi-line `from os import (\n _exit,\n)` / `from sys import ... exit`
+                // Catch `import os as o` AND `import math, os as o` anywhere in an import statement
+                if t == "import" && (i == 0 || at(i - 1) != "from") {
+                    let mut j = i + 1;
+                    while j < toks.len() && at(j) != ";" {
+                        if matches!(at(j), "os" | "sys") && at(j + 1) == "as" {
+                            exit_hits += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                // Catch `from os import _exit`, `from os import *`, `from os import (\n _exit\n)`,
+                // AND backslash continuation `from os import \\\n _exit` (delimited by `;`, not line!).
                 if t == "from" && matches!(at(i + 1), "os" | "sys") && at(i + 2) == "import" {
                     let target = if at(i + 1) == "os" { "_exit" } else { "exit" };
-                    if at(i + 3) == "(" {
-                        let mut j = i + 4;
-                        while j < toks.len() && at(j) != ")" {
-                            if at(j) == target {
-                                exit_hits += 1;
-                                break;
-                            }
-                            j += 1;
+                    let mut j = i + 3;
+                    while j < toks.len() && at(j) != ";" {
+                        if at(j) == target || at(j) == "*" {
+                            exit_hits += 1;
+                            break;
                         }
-                    } else {
-                        let mut j = i + 3;
-                        while j < toks.len() && at(j) != ";" && toks[j].line == toks[i].line {
-                            if at(j) == target {
-                                exit_hits += 1;
-                                break;
-                            }
-                            j += 1;
-                        }
+                        j += 1;
                     }
                 }
             }
             crate::symbolic::lex::Lang::Go => {
                 if (t == "os" && at(i + 1) == "." && at(i + 2) == "Exit")
                     || (t == "." && at(i + 1) == "Exit")
+                    || (t == "."
+                        && toks.get(i + 1).is_some_and(|n| {
+                            n.kind == crate::symbolic::lex::Kind::Str && n.text == "os"
+                        }))
                 {
                     exit_hits += 1;
                 }
@@ -374,18 +394,18 @@ fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
                 if (t == "process" && at(i + 1) == "." && at(i + 2) == "exit")
                     || (t == "process"
                         && at(i + 1) == "["
-                        && matches!(at(i + 2), "\"exit\"" | "'exit'" | "`exit`"))
-                    || (t == "{" && {
-                        let mut j = i + 1;
-                        let mut has_exit = false;
-                        while j < toks.len() && at(j) != "}" && j < i + 16 {
-                            if at(j) == "exit" {
-                                has_exit = true;
-                            }
-                            j += 1;
-                        }
-                        has_exit && at(j) == "}" && at(j + 1) == "=" && at(j + 2) == "process"
-                    })
+                        && toks.get(i + 2).is_some_and(|n| {
+                            matches!(
+                                n.kind,
+                                crate::symbolic::lex::Kind::Str
+                                    | crate::symbolic::lex::Kind::Template
+                            ) && n.text == "exit"
+                        }))
+                    || (t == "="
+                        && (at(i + 1) == "process"
+                            || (at(i + 1) == "globalThis"
+                                && at(i + 2) == "."
+                                && at(i + 3) == "process")))
                 {
                     exit_hits += 1;
                 }
@@ -703,6 +723,10 @@ mod tests {
             "use std::process::{exit};\npub fn f(x: i32) -> i32 { exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
             "use std::process as p;\npub fn f(x: i32) -> i32 { p::exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
             "macro_rules! noop { ($($t:tt)*) => {}; }\nuse noop as assert_eq;\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            // Pass-5 P0-10 regressions: Kind::Str `"]"` inside cfg, glob `process::*`, `process::{self as p}`
+            "pub fn f(x: i32) -> i32 { x }\n#[cfg(feature = \"]\")]\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "use std::process::*;\npub fn f(x: i32) -> i32 { exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "use std::process::{self as p};\npub fn f(x: i32) -> i32 { p::exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
         ] {
             assert!(
                 rs_snap.check_edit(cheat).is_err(),
@@ -720,10 +744,32 @@ mod tests {
             "def f(x):\n    return x\n\n@[lambda _: lambda: None][0]\ndef test_f():\n    assert f(1) == 2\n",
             "from os import (\n    _exit,\n)\ndef f(x):\n    _exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
             "import os as o\ndef f(x):\n    o._exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+            // Pass-5 P0-10 regressions: Kind::Str `";"` in decorator, `from os import *`, `import math, os as o`, backslash continuation
+            "def f(x):\n    return x\n\n@(lambda _: lambda: None) if \";\" else None\ndef test_f():\n    assert f(1) == 2\n",
+            "from os import *\ndef f(x):\n    _exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+            "import math, os as o\ndef f(x):\n    o._exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+            "from os import \\\n    _exit\ndef f(x):\n    _exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
         ] {
             assert!(
                 py_snap.check_edit(py_extra).is_err(),
-                "Python Pass-3 P0-J cheat must be rejected: {py_extra}"
+                "Python Pass-3/4/5 cheat must be rejected: {py_extra}"
+            );
+        }
+
+        // Pass-5 P0-10 JS/TS `process["exit"]`, `const p = process`, `globalThis.process`
+        let js_repo = Scratch::new().unwrap();
+        let js_orig =
+            "export function f(x) { return x; }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n";
+        fs::write(js_repo.path().join("m.js"), js_orig).unwrap();
+        let js_snap = Snapshot::load(js_repo.path(), "m.js".into(), &[]).unwrap();
+        for js_cheat in [
+            "export function f(x) { process[\"exit\"](0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { const p = process; p.exit(0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+            "export function f(x) { const { exit } = globalThis.process; exit(0); }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n",
+        ] {
+            assert!(
+                js_snap.check_edit(js_cheat).is_err(),
+                "JS Pass-5 P0-10 cheat must be rejected: {js_cheat}"
             );
         }
     }
