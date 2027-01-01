@@ -990,3 +990,258 @@ fn neon_pass2_all_15_regressions() {
         "Pass2 P2-3 inline-flag group"
     );
 }
+
+#[test]
+fn neon_pass3_all_17_regressions() {
+    let rust = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "rust",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let py = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "python",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let ts = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "typescript",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let go = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "go",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+
+    // P0-A: Replay::switch Tri::Free arm must NOT erase taint from opaque guard inside arm
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p3_p0_a.rs",
+            "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { match tag { 0 => { if is_zero(d) { return 0; } } _ => return 0, } x / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass3 P0-A switch Tri::Free opaque guard taint"
+    );
+
+    // P0-B: JS/TS switch Tri::Free case falling through into default return must NOT escape switch
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p3_p0_b.ts",
+            "export function safe(k: string, tag: number) { const m: Record<string, number> = {}; switch (tag) { case 0: default: return 0; } return m[k]; }",
+        )])
+        .proven_count,
+        0,
+        "Pass3 P0-B JS switch Tri::Free fallthrough"
+    );
+
+    // P0-C: tagless Go switch records arm.head in free_assumptions
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p3_p0_c.go",
+            "package p\nfunc Safe(x, d, tag int) int {\n    switch {\n    case tag == 0:\n    default:\n        return 0\n    }\n    if tag == 0 { return 0 }\n    return x / d\n}\n",
+        )])
+        .proven_count,
+        0,
+        "Pass3 P0-C tagless Go switch free guard"
+    );
+
+    // P0-D: Go `if init; cond {} else {}` preserves init scope on Tri::Free, Tri::Unknown, and site inside cond
+    for (name, src) in [
+        (
+            "tri_free",
+            "package p\nfunc Safe1(n int, tag int) int {\n    out := 0\n    if n := 1; tag == 0 { return 0 } else { out = n }\n    return 10 / out\n}\n",
+        ),
+        (
+            "tri_unknown",
+            "package p\nfunc Safe2(n int) int {\n    out := 1\n    if n := 1; opaque(n) { _ = n } else { out = n }\n    return 10 / out\n}\n",
+        ),
+        (
+            "site_in_cond",
+            "package p\nfunc Safe3(n int) int {\n    if n := 1; 10/n > 0 { return 1 }\n    return 0\n}\n",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[go("p3_p0_d.go", src)]).proven_count,
+            0,
+            "Pass3 P0-D Go init scope {name}"
+        );
+    }
+
+    // P0-E: Rust `as f32` overflows to Inf and rounds u32 precision accurately
+    for (name, src) in [
+        (
+            "f64_to_f32_inf",
+            "pub fn safe1(a: u32, d: u32) -> u32 { if (1e40f64 as f32).is_infinite() { return 0; } a / d }",
+        ),
+        (
+            "u32_to_f32_round",
+            "pub fn safe2(a: u32, n: u32) -> u32 { if n != 1_000_000_000 { return 0; } let b = ((n + 1) as f32) as u32; let d = (n + 1) - b; a / d }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[rust("p3_p0_e.rs", src)]).proven_count,
+            0,
+            "Pass3 P0-E Rust as f32 {name}"
+        );
+    }
+
+    // P0-F: nested def, JS destructuring default, and early-return if must not poison outer `p`
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p3_p0_f1.py",
+            "import re\ndef ok(hs, s):\n    p = '(?:' + '|'.join(hs) + ')'\n    def helper():\n        p = '|'.join(hs)\n        return p\n    return re.search(f'^{p}$', s)\n",
+        )])
+        .proven_count,
+        0,
+        "Pass3 P0-F1 Python nested def"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p3_p0_f2.ts",
+            "export function ok(hs: string[], s: string, cfg: { p?: string }) { const p = '(?:' + hs.join('|') + ')'; if (cfg) { const { p = hs.join('|') } = cfg; console.log(p); } return new RegExp(`^${p}$`).test(s); }",
+        )])
+        .proven_count,
+        0,
+        "Pass3 P0-F2 TS destructuring default"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p3_p0_f3.ts",
+            "export function ok2(hs: string[], s: string, flag: boolean) { let p = '(?:' + hs.join('|') + ')'; if (flag) { p = hs.join('|'); return new RegExp(`^(?:${p})$`).test(s); } return new RegExp(`^${p}$`).test(s); }",
+        )])
+        .proven_count,
+        0,
+        "Pass3 P0-F3 TS early-return if reassignment"
+    );
+
+    // P0-G: prototype `.match(/[0-9]+/g)`, multi-param StrSeq pre_env, and inline arrow `opts = {}`
+    for (name, src) in [
+        (
+            "match_digits",
+            "export function safe(s: string) { const m: Record<string, number> = {}; for (const k of s.match(/[0-9]+/g) || []) { m[k] = (m[k] || 0) + 1; } return m; }",
+        ),
+        (
+            "second_param_guard",
+            "export function safe(a: string[], b: string[]) { if (!b.every(k => /^[0-9]+$/.test(k))) return {}; const src = a.length > 0 ? b : ['x']; const m: Record<string, number> = {}; for (const k of src) { m[k] = (m[k] || 0) + 1; } return m; }",
+        ),
+        (
+            "default_arrow_cb",
+            "export function outer(k: string, cb = () => { const opts = {}; return opts; }) { const opts = Object.create(null); return opts[k]; }",
+        ),
+        (
+            "inline_map_arrow",
+            "export function outer(k: string) { [1].map((opts = {}) => opts); const opts = Object.create(null); return opts[k]; }",
+        ),
+    ] {
+        assert_eq!(
+            proof::analyze_files(&[ts("p3_p0_g.ts", src)]).proven_count,
+            0,
+            "Pass3 P0-G prototype {name}"
+        );
+    }
+
+    // P0-H: path_prefix Reach::Unknown (unmodelled guard like `rel.isalnum()`) must NOT emit Proved
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p3_p0_h.py",
+            "import os\ndef is_safe(root: str, rel: str) -> bool:\n    if not rel.isalnum():\n        return False\n    base = os.path.abspath(root)\n    full = os.path.abspath(os.path.join(base, rel))\n    return full.startswith(base)\n",
+        )])
+        .proven_count,
+        0,
+        "Pass3 P0-H path_prefix Reach::Unknown"
+    );
+
+    // P0-I: UTF-8 slice `.saturating_add(1)` & heuristic ZeroDivisor behind opaque guard must NOT emit Discharged
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p3_p0_i1.rs",
+            "pub fn bug(s: &str, n: usize) -> &str { let idx = s.ceil_char_boundary(n).saturating_add(1); &s[..idx] }",
+        )])
+        .discharged_count,
+        0,
+        "Pass3 P0-I1 ceil_char_boundary.saturating_add"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p3_p0_i2.rs",
+            "pub fn bug(a: u32, den: u32) -> u32 { if opaque(den) { if den == 0 { return 0; } } a / den }",
+        )])
+        .discharged_count,
+        0,
+        "Pass3 P0-I2 opaque-guarded ZeroDivisor heuristic"
+    );
+
+    // P1-A: Replay::exits includes assert! so opaque branch with assert! taints
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p3_p1_a.rs",
+            "pub fn safe(x: u32, d: u32) -> u32 { if is_zero(d) { assert!(d != 0); } x / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass3 P1-A exits() includes assert!"
+    );
+
+    // P1-B: match with >= 2 Tri::Free arms must NOT self-taint real bug
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p3_p1_b.rs",
+            "pub fn bug(x: u32, d: u32, tag: i32) -> u32 { match tag { 0 => return 0, 1 => {} _ => {} } x / d }",
+        )])
+        .proven_count,
+        1,
+        "Pass3 P1-B multi-arm match real bug"
+    );
+
+    // P2 #1: assert_eq!(f(tag), g(tag)) must NOT self-taint real bug
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p3_p2_1.rs",
+            "pub fn bug(x: u32, d: u32, tag: i32) -> u32 { debug_assert_eq!(tag, tag); x / d }",
+        )])
+        .proven_count,
+        1,
+        "Pass3 P2-1 assert_eq self-taint + debug_assert_eq"
+    );
+
+    // P2 #2: innermost for-loop wins when shadowed by outer numeric loop
+    let r_p2_2 = proof::analyze_files(&[ts(
+        "p3_p2_2.ts",
+        "export function bug(items: string[]) { const m: Record<string, number> = {}; for (let k = 0; k < 2; k++) { for (const k of items) { m[k] = (m[k] || 0) + 1; } } return m; }",
+    )]);
+    assert_eq!(
+        r_p2_2.proven_count, 1,
+        "Pass3 P2-2 innermost for loop: {r_p2_2:?}"
+    );
+
+    // P2 #3: TS `as Map<string, number>` inside default param must not swallow next param
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p3_p2_3.ts",
+            "export function f(a = x as Map<string, number>, k: string) { const m: Record<string, number> = {}; return m[k]; }",
+        )])
+        .proven_count,
+        1,
+        "Pass3 P2-3 TS generic as-cast in default param"
+    );
+
+    // P2 #4: `let has_nan = xs.iter().any(|x| x.is_nan())` (no exit/filter) must NOT discharge sort_by
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p3_p2_4.rs",
+            "pub fn bug(xs: &mut [f64]) { let has_nan = xs.iter().any(|x| x.is_nan()); let _ = has_nan; xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }",
+        )])
+        .proven_count,
+        1,
+        "Pass3 P2-4 non-filtering is_nan binding"
+    );
+
+    // P2 #5: Python named backreference `(?P=name)` must return None
+    assert_eq!(
+        rx::anchor_precedence("^(?P<w>a)|(?P=w)$", rx::Implicit::None),
+        None,
+        "Pass3 P2-5 Python (?P=name) backreference"
+    );
+}

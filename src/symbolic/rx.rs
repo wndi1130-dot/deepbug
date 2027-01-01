@@ -607,9 +607,10 @@ fn has_inline_flag_group(pattern: &str) -> bool {
             b']' => in_class = false,
             b'(' if !in_class
                 && bytes.get(i + 1) == Some(&b'?')
-                && bytes
-                    .get(i + 2)
-                    .is_some_and(|b| b.is_ascii_alphabetic() && *b != b'P' || *b == b'-') =>
+                && bytes.get(i + 2).is_some_and(|b| {
+                    (b.is_ascii_alphabetic() && (*b != b'P' || bytes.get(i + 3) != Some(&b'<')))
+                        || *b == b'-'
+                }) =>
             {
                 return true;
             }

@@ -2750,7 +2750,12 @@ fn merge_symbolic(certs: &mut Vec<ProofCertificate>, report: crate::symbolic::Re
         if o.status == Status::Open {
             if matches!(
                 o.law,
-                Law::Utf8Slice | Law::PathPrefix | Law::NanOrder | Law::PrototypeKey
+                Law::Utf8Slice
+                    | Law::PathPrefix
+                    | Law::NanOrder
+                    | Law::PrototypeKey
+                    | Law::ZeroDivisor
+                    | Law::UnsignedUnderflow
             ) {
                 certs.retain(|c| !(same(c) && !c.rme_verification.contains("INTERPROCEDURAL")));
             }

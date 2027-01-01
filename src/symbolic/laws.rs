@@ -698,10 +698,10 @@ impl<'a> Laws<'_, 'a> {
                 Status::Open,
                 "a follow-up path/separator expression is applied after the prefix check".into(),
             )
-        } else if matches!(guard_replay, Some(Reach::No(_))) {
+        } else if matches!(guard_replay, Some(Reach::No(_) | Reach::Unknown)) {
             (
                 Status::Open,
-                "an enclosing path guard blocks the default witness; full containment not decided"
+                "an enclosing path guard blocks or obscures the default witness; full containment not decided"
                     .into(),
             )
         } else if base_end_guard {
@@ -876,7 +876,16 @@ impl<'a> Laws<'_, 'a> {
             for k in f.body.0..=open {
                 if k == open || matches!(m.text(k), ";" | "{" | "}") {
                     let seg: Vec<usize> = (stmt_start..k).collect();
-                    if uses(m, &seg, p.name) && uses_any(m, &seg, NAN_FILTERS) {
+                    let has_nan_check = uses(m, &seg, p.name) && uses_any(m, &seg, NAN_FILTERS);
+                    let mutates_or_guards = uses_any(m, &seg, &["retain"])
+                        || ((uses_any(m, &seg, &["any", "iter"]) && !uses_any(m, &seg, &["all"]))
+                            && seg.iter().any(|&j| {
+                                matches!(
+                                    m.text(j),
+                                    "if" | "assert" | "debug_assert" | "ensure" | "return"
+                                )
+                            }));
+                    if has_nan_check && mutates_or_guards {
                         filtered = true;
                         break;
                     }
@@ -1255,12 +1264,42 @@ impl<'a> Laws<'_, 'a> {
                 }
             }
         }
-        let has_offset_arith = index_flow
-            .iter()
-            .any(|&k| matches!(m.text(k), "+" | "-" | "*" | "/" | "%"));
+        let has_offset_arith = index_flow.iter().any(|&k| {
+            matches!(m.text(k), "+" | "-" | "*" | "/" | "%")
+                || (m.text(k.wrapping_sub(1)) == "."
+                    && matches!(
+                        m.text(k),
+                        "saturating_add"
+                            | "saturating_sub"
+                            | "wrapping_add"
+                            | "wrapping_sub"
+                            | "checked_add"
+                            | "checked_sub"
+                            | "overflowing_add"
+                            | "overflowing_sub"
+                            | "strict_add"
+                            | "strict_sub"
+                            | "add"
+                            | "sub"
+                            | "mul"
+                            | "div"
+                            | "rem"
+                    ))
+        });
+        let recv_name = (receiver.1 == receiver.0 + 1)
+            .then(|| m.ident(receiver.0))
+            .flatten();
+        let same_recv_boundary_api = index_flow.iter().any(|&k| {
+            let api = m.text(k);
+            api != "is_char_boundary"
+                && BOUNDARY_APIS.contains(&api)
+                && (recv_name.is_none()
+                    || (m.text(k.wrapping_sub(1)) == "."
+                        && m.ident(k.wrapping_sub(2)) == recv_name))
+        });
         if let Some(outcome @ (Status::Open, _)) = &mut best
             && !has_offset_arith
-            && uses_any(m, &index_flow, BOUNDARY_APIS)
+            && same_recv_boundary_api
         {
             *outcome = (
                 Status::Discharged,
@@ -1435,15 +1474,87 @@ impl<'a> Laws<'_, 'a> {
         };
         let string_keyed = (at..eq).any(|i| matches!(m.text(i), "Record" | "key"))
             && (at..eq).any(|i| m.text(i) == "string");
+        // Exclude `= {}` nested inside an anonymous arrow/callback parameter list or body
+        // so `cb = () => { const opts = {}; }` or `[1].map((opts = {}) => opts)` never aliases outer `opts`.
         let param_owner = m
             .funcs
             .iter()
             .filter(|f| f.sig < eq && eq < f.body.0)
             .min_by_key(|f| f.body.0 - f.sig)
+            .filter(|f| {
+                // Ensure `eq` is at top-level parameter depth (depth == 1 inside outer `(...)`)
+                let Some(open_p) = (f.sig..f.body.0).find(|&j| m.text(j) == "(") else {
+                    return false;
+                };
+                if eq <= open_p {
+                    return false;
+                }
+                let mut depth = 0i32;
+                for j in open_p..eq {
+                    match m.text(j) {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => depth -= 1,
+                        _ => {}
+                    }
+                }
+                depth == 1
+            })
             .map(|f| f.body);
-        let scope = param_owner
-            .or_else(|| self.p.func_at(mi, eq).map(|f| m.funcs[f].body))
-            .unwrap_or((0, m.toks.len()));
+        // Check if `eq` sits inside an inline anonymous arrow/function body or parameter list
+        // within an enclosing named function; if so, bound its scope to that anonymous body (or skip).
+        let anon_scope: Option<Option<Range>> = if param_owner.is_none() {
+            if let Some(fi) = self.p.func_at(mi, eq) {
+                let fb = m.funcs[fi].body;
+                let mut found: Option<Option<Range>> = None;
+                for j in fb.0..eq {
+                    if m.text(j) == "=>" {
+                        if m.text(j + 1) == "{" {
+                            if let Some(cl) = close_of(&m.toks, j + 1)
+                                && eq > j + 1
+                                && eq < cl
+                            {
+                                found = Some(Some((j + 2, cl - 1)));
+                            }
+                        } else if j > fb.0 && m.text(j - 1) == ")" {
+                            // Expression arrow or param list right before `=>`
+                        }
+                    } else if m.text(j) == "("
+                        && let Some(cl) = close_of(&m.toks, j)
+                        && eq > j
+                        && eq < cl
+                        && (m.text(cl) == "=>"
+                            || (m.text(cl) == ":"
+                                && (cl..fb.1).take(12).any(|t| m.text(t) == "=>")))
+                    {
+                        // Default param `(opts = {}) => ...` inside an inline arrow callback!
+                        let arrow = (cl..fb.1).take(15).find(|&t| m.text(t) == "=>");
+                        if let Some(ar) = arrow
+                            && m.text(ar + 1) == "{"
+                            && let Some(bcl) = close_of(&m.toks, ar + 1)
+                        {
+                            found = Some(Some((ar + 2, bcl - 1)));
+                        } else {
+                            found = Some(None);
+                        }
+                    }
+                }
+                found
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let scope = if let Some(inner) = anon_scope {
+            let Some(r) = inner else {
+                return;
+            };
+            r
+        } else {
+            param_owner
+                .or_else(|| self.p.func_at(mi, eq).map(|f| m.funcs[f].body))
+                .unwrap_or((0, m.toks.len()))
+        };
         let module_scoped = scope == (0, m.toks.len());
         let mention = |i: usize| m.ident(i) == Some(name);
         let owned = (scope.0..scope.1).any(|i| {
@@ -1472,9 +1583,15 @@ impl<'a> Laws<'_, 'a> {
                 continue;
             };
             let f = &m.funcs[fi];
-            if module_scoped
-                && (f.params.iter().any(|p| p.name == name)
-                    || (f.body.0..i).any(|j| {
+            // Skip lookups shadowed by a later local `const|let|var <name>` redeclaration (e.g. `const opts = Object.create(null)`).
+            let redecl_lo = if module_scoped {
+                f.body.0
+            } else {
+                (eq + 3).max(f.body.0)
+            };
+            if (module_scoped && f.params.iter().any(|p| p.name == name))
+                || (redecl_lo < i
+                    && (redecl_lo..i).any(|j| {
                         m.ident(j) == Some(name)
                             && matches!(m.text(j.wrapping_sub(1)), "const" | "let" | "var")
                     }))
@@ -1496,8 +1613,11 @@ impl<'a> Laws<'_, 'a> {
                         "the dictionary accepts any string; the key's origin is not modelled"
                             .into(),
                     )),
-                    KeyOrigin::Element(src_param, loop_at, loop_body) => {
-                        let pre_env = Env::from([(src_param, Val::Tainted)]);
+                    KeyOrigin::Element(src_params, loop_at, loop_body) => {
+                        let mut pre_env = Env::new();
+                        for sp in src_params {
+                            pre_env.insert(sp, Val::Tainted);
+                        }
                         let arrival_loop = replay(m, f.body, loop_at, pre_env);
                         match arrival_loop.reach {
                             Reach::No(line) => Some((
@@ -2025,7 +2145,27 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
     let mut scope_bindings: Vec<Option<(usize, usize)>> = vec![None];
     let mut k = start;
     while k < end {
-        match m.text(k) {
+        let txt = m.text(k);
+        // Skip nested function / closure bodies completely so inner `def helper(): p = ...` or
+        // `function f(p) { p = ... }` NEVER mutates outer `p`.
+        if matches!(txt, "def" | "fn" | "function")
+            && k > start
+            && let Some(open_b) = (k + 1..end).find(|&j| m.text(j) == "{")
+            && let Some(cl) = close_of(&m.toks, open_b)
+            && cl <= end
+        {
+            k = cl;
+            continue;
+        }
+        if txt == "=>"
+            && m.text(k + 1) == "{"
+            && let Some(cl) = close_of(&m.toks, k + 1)
+            && cl <= end
+        {
+            k = cl;
+            continue;
+        }
+        match txt {
             "(" | "[" => {
                 paren_depth += 1;
                 k += 1;
@@ -2037,6 +2177,16 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                 continue;
             }
             "{" => {
+                // Skip JS/TS object destructuring (`const { p = ... } = cfg`) and object literals.
+                if matches!(
+                    m.text(k.wrapping_sub(1)),
+                    "const" | "let" | "var" | "=" | "(" | "," | ":" | "return"
+                ) && let Some(cl) = close_of(&m.toks, k)
+                    && cl <= end
+                {
+                    k = cl;
+                    continue;
+                }
                 scope_bindings.push(None);
                 k += 1;
                 continue;
@@ -2099,12 +2249,14 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                     *slot = Some(rhs);
                 }
             } else {
-                let target_slot = scope_bindings.iter_mut().rev().find(|s| s.is_some());
-                if let Some(slot) = target_slot {
-                    *slot = Some(rhs);
-                } else if let Some(slot) = scope_bindings.last_mut() {
-                    *slot = Some(rhs);
+                // Reassigning an outer binding inside a conditional/nested block makes its
+                // post-block value path-dependent (e.g. early-return `if`), so clear outer slots
+                // instead of promoting the conditional RHS to outer scope!
+                let n = scope_bindings.len();
+                for outer in &mut scope_bindings[..n - 1] {
+                    *outer = None;
                 }
+                scope_bindings[n - 1] = Some(rhs);
             }
         }
         k += 1;
@@ -2312,8 +2464,8 @@ enum KeyOrigin<'a> {
     /// Literal, numeric, own key or a declared finite type.
     Closed,
     Parameter(&'a str),
-    /// Element of a caller-supplied collection of strings: `(src_param, for_tok, loop_body_range)`.
-    Element(&'a str, usize, Range),
+    /// Element of a caller-supplied collection of strings: `(src_params, for_tok, loop_body_range)`.
+    Element(Vec<&'a str>, usize, Range),
     Unknown,
 }
 
@@ -2330,6 +2482,8 @@ fn key_origin<'a>(
             _ => KeyOrigin::Closed,
         };
     }
+    // Pick the INNERMOST enclosing `for` loop that binds `key` (avoiding shadowed outer loops).
+    let mut best_loop: Option<(usize, usize, Range)> = None;
     for i in f.body.0..f.body.1 {
         if m.text(i) != "for" || m.text(i + 1) != "(" {
             continue;
@@ -2351,38 +2505,57 @@ fn key_origin<'a>(
         if !(loop_body.0 <= site && site < loop_body.1) {
             continue;
         }
-        let Some(of) = (i + 2..close).find(|&k| matches!(m.text(k), "of" | "in")) else {
-            if m.mentions((i + 2, close), &[key]) {
-                return KeyOrigin::Closed;
-            }
-            continue;
+        let binds_key = match (i + 2..close).find(|&k| matches!(m.text(k), "of" | "in")) {
+            Some(of) => m.mentions((i + 2, of), &[key]),
+            None => m.mentions((i + 2, close), &[key]),
         };
-        if !m.mentions((i + 2, of), &[key]) {
+        if !binds_key {
             continue;
         }
-        if m.text(of) == "in" || m.mentions((of + 1, close), &[dict]) {
-            return KeyOrigin::Closed;
+        if best_loop.is_none_or(|(_, _, b)| loop_body.1 - loop_body.0 < b.1 - b.0) {
+            best_loop = Some((i, close, loop_body));
         }
-        let source = flow(m, f.body, (of + 1, close - 1));
-        if uses_any(
-            m,
-            &source,
-            &["filter", "map", "flatMap", "replace", "replaceAll"],
-        ) {
-            return KeyOrigin::Unknown;
-        }
-        let direct = close - 1 - (of + 1) == 1;
-        let from = f.params.iter().find(|p| uses(m, &source, p.name));
-        return match from {
-            Some(p) if p.class == Ty::StrSeq => KeyOrigin::Element(p.name, i, loop_body),
-            Some(p) if p.class == Ty::Str && uses_any(m, &source, &["split", "match"]) => {
-                KeyOrigin::Element(p.name, i, loop_body)
-            }
-            Some(p) if p.class == Ty::Untyped && direct => KeyOrigin::Element(p.name, i, loop_body),
-            _ => KeyOrigin::Unknown,
-        };
     }
-    KeyOrigin::Unknown
+    let Some((i, close, loop_body)) = best_loop else {
+        return KeyOrigin::Unknown;
+    };
+    let Some(of) = (i + 2..close).find(|&k| matches!(m.text(k), "of" | "in")) else {
+        return KeyOrigin::Closed;
+    };
+    if m.text(of) == "in" || m.mentions((of + 1, close), &[dict]) {
+        return KeyOrigin::Closed;
+    }
+    let source = flow(m, f.body, (of + 1, close - 1));
+    // Any function/method call other than a bare `.split(...)` may filter/sanitize keys (e.g.
+    // `.filter`, `.map`, `.reduce`, `.match(/[0-9]+/g)`, or a sanitizing helper call).
+    let has_non_split_call = source.iter().any(|&k| {
+        m.text(k) == "(" && !(k >= 2 && m.text(k - 1) == "split" && m.text(k - 2) == ".")
+    });
+    if has_non_split_call {
+        return KeyOrigin::Unknown;
+    }
+    let direct = close - 1 - (of + 1) == 1;
+    let src_params: Vec<&'a str> = f
+        .params
+        .iter()
+        .filter(|p| uses(m, &source, p.name))
+        .map(|p| p.name)
+        .collect();
+    if src_params.is_empty() {
+        return KeyOrigin::Unknown;
+    }
+    let has_split = uses_any(m, &source, &["split"]);
+    let valid_origin = f.params.iter().any(|p| {
+        uses(m, &source, p.name)
+            && (p.class == Ty::StrSeq
+                || (p.class == Ty::Str && has_split)
+                || (p.class == Ty::Untyped && direct))
+    });
+    if valid_origin {
+        KeyOrigin::Element(src_params, i, loop_body)
+    } else {
+        KeyOrigin::Unknown
+    }
 }
 
 #[derive(Clone, Debug)]

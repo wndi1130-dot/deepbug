@@ -78,6 +78,12 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
     let mut in_default = false;
     let mut start = lo;
     for (i, t) in toks.iter().enumerate().take(hi).skip(lo) {
+        if t.kind == Kind::Ident {
+            if allow_angles && in_default && depth == 0 && angle_depth == 0 && t.text == "as" {
+                in_type = true;
+            }
+            continue;
+        }
         if t.kind != Kind::Punct {
             continue;
         }

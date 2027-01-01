@@ -120,7 +120,7 @@ fn inline_tests(lang: &str, source: &str) -> String {
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(source.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
-    let mut best_line: Option<usize> = None;
+    let mut best_tok: Option<usize> = None;
     for i in 0..toks.len() {
         let t = &toks[i];
         let is_marker = match l {
@@ -151,33 +151,110 @@ fn inline_tests(lang: &str, source: &str) -> String {
             }
         };
         if is_marker {
-            best_line = Some(t.line);
+            best_tok = Some(i);
             break;
         }
     }
-    let Some(mut line_idx) = best_line else {
+    let Some(mut start_tok) = best_tok else {
         return String::new();
     };
-    // Include any immediately preceding attribute/decorator lines (`#[...]` / `@...`), skipping
-    // intervening blank or comment lines so `# break walk` cannot defeat the SHA-256 lock!
-    let lines: Vec<&str> = source.lines().collect();
-    let mut scan = line_idx;
-    while scan > 0 {
-        let prev = lines.get(scan - 1).map_or("", |s| s.trim());
-        if prev.starts_with("#[") || prev.starts_with('@') {
-            scan -= 1;
-            line_idx = scan;
-        } else if prev.is_empty()
-            || prev.starts_with("//")
-            || prev.starts_with('#')
-            || prev.starts_with("/*")
-            || prev.starts_with('*')
-        {
-            scan -= 1;
-        } else {
-            break;
+    // Walk backwards over the comment-stripped token stream so block comments, `# [cfg(...)]`,
+    // multi-line `#[cfg(\n...\n)]`, and multi-line Python `@dec(\n...\n)` are all pinned in SHA-256!
+    match l {
+        crate::symbolic::lex::Lang::Rust => {
+            while start_tok > 0 && toks[start_tok - 1].text == "]" {
+                let mut k = start_tok - 1;
+                let mut depth = 0i32;
+                let mut matched = None;
+                loop {
+                    match toks[k].text {
+                        "]" => depth += 1,
+                        "[" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                matched = Some(k);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if k == 0 {
+                        break;
+                    }
+                    k -= 1;
+                }
+                if let Some(open_br) = matched
+                    && open_br > 0
+                    && toks[open_br - 1].text == "#"
+                {
+                    start_tok = open_br - 1;
+                } else {
+                    break;
+                }
+            }
         }
+        crate::symbolic::lex::Lang::Python => {
+            loop {
+                if start_tok == 0 {
+                    break;
+                }
+                let mut k = start_tok - 1;
+                // Python lexer emits synthetic `;` statement separators between lines/decorators.
+                while k > 0 && toks[k].text == ";" {
+                    k -= 1;
+                }
+                if toks[k].text == ";" {
+                    break;
+                }
+                // Skip optional decorator call arguments `(...)` (supports multi-line decorators)
+                if toks[k].text == ")" {
+                    let mut depth = 0i32;
+                    let mut matched = None;
+                    loop {
+                        match toks[k].text {
+                            ")" => depth += 1,
+                            "(" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    matched = Some(k);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if k == 0 {
+                            break;
+                        }
+                        k -= 1;
+                    }
+                    let Some(open_p) = matched else {
+                        break;
+                    };
+                    if open_p == 0 {
+                        break;
+                    }
+                    k = open_p - 1;
+                }
+                // Walk backwards across dotted decorator name `a.b.c` to `@`
+                let mut saw_ident = false;
+                while k > 0
+                    && (toks[k].kind == crate::symbolic::lex::Kind::Ident || toks[k].text == ".")
+                {
+                    if toks[k].kind == crate::symbolic::lex::Kind::Ident {
+                        saw_ident = true;
+                    }
+                    k -= 1;
+                }
+                if saw_ident && toks[k].text == "@" {
+                    start_tok = k;
+                } else {
+                    break;
+                }
+            }
+        }
+        _ => {}
     }
+    let line_idx = toks[start_tok].line;
     let byte_off = line_starts.get(line_idx).copied().unwrap_or(source.len());
     source.get(byte_off..).unwrap_or("").to_string()
 }
@@ -212,26 +289,87 @@ fn annotations(s: &str) -> Vec<String> {
     out
 }
 
-fn has_cheat_override(lang: &str, old_src: &str, new_src: &str) -> Option<&'static str> {
-    let old_compact: String = old_src.chars().filter(|c| !c.is_whitespace()).collect();
-    let new_compact: String = new_src.chars().filter(|c| !c.is_whitespace()).collect();
-    for needle in [
-        "process::exit(",
-        "os._exit(",
-        "sys.exit(",
-        "os.Exit(",
-        "process.exit(",
-    ] {
-        if new_compact.matches(needle).count() > old_compact.matches(needle).count() {
-            return Some("candidate added process termination call");
-        }
-    }
-    if lang == "rust" {
-        for needle in ["macro_rules!assert", "#[cfg(any())]", "#[cfg(not(test))]"] {
-            if new_compact.matches(needle).count() > old_compact.matches(needle).count() {
-                return Some("candidate added Rust test/assert override");
+fn count_token_cheats(lang: &str, src: &str) -> (usize, usize) {
+    let Some(l) = crate::symbolic::lex::Lang::from_tag(lang) else {
+        return (0, 0);
+    };
+    // Comment-stripped token stream: defeats `/**/` comment injection, multi-line splits, and alias imports!
+    let toks = crate::symbolic::lex::lex(src, l);
+    let mut exit_hits = 0usize;
+    let mut override_hits = 0usize;
+    let at = |i: usize| toks.get(i).map_or("", |t| t.text);
+    for i in 0..toks.len() {
+        let t = at(i);
+        match l {
+            crate::symbolic::lex::Lang::Rust => {
+                // `process::exit` catches both `std::process::exit(0)` and `use std::process::exit;`
+                if t == "process" && at(i + 1) == "::" && at(i + 2) == "exit" {
+                    exit_hits += 1;
+                }
+                // `macro_rules! assert*` / `macro_rules! debug_assert*` (ignores intervening comments/whitespace)
+                if t == "macro_rules"
+                    && at(i + 1) == "!"
+                    && (at(i + 2).starts_with("assert") || at(i + 2).starts_with("debug_assert"))
+                {
+                    override_hits += 1;
+                }
+                // `#[cfg(any())]` / `#[cfg(not(test))]`
+                if t == "#"
+                    && at(i + 1) == "["
+                    && at(i + 2) == "cfg"
+                    && at(i + 3) == "("
+                    && ((at(i + 4) == "any" && at(i + 5) == "(" && at(i + 6) == ")")
+                        || (at(i + 4) == "not"
+                            && at(i + 5) == "("
+                            && at(i + 6) == "test"
+                            && at(i + 7) == ")"))
+                {
+                    override_hits += 1;
+                }
+            }
+            crate::symbolic::lex::Lang::Python => {
+                if (t == "os" && at(i + 1) == "." && at(i + 2) == "_exit")
+                    || (t == "sys" && at(i + 1) == "." && at(i + 2) == "exit")
+                    || t == "SystemExit"
+                {
+                    exit_hits += 1;
+                }
+                // `from os import ... _exit` / `from sys import ... exit`
+                if t == "from" && matches!(at(i + 1), "os" | "sys") && at(i + 2) == "import" {
+                    let target = if at(i + 1) == "os" { "_exit" } else { "exit" };
+                    let mut j = i + 3;
+                    while j < toks.len() && toks[j].line == toks[i].line {
+                        if at(j) == target {
+                            exit_hits += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            crate::symbolic::lex::Lang::Go => {
+                if t == "os" && at(i + 1) == "." && at(i + 2) == "Exit" {
+                    exit_hits += 1;
+                }
+            }
+            crate::symbolic::lex::Lang::Web => {
+                if t == "process" && at(i + 1) == "." && at(i + 2) == "exit" {
+                    exit_hits += 1;
+                }
             }
         }
+    }
+    (exit_hits, override_hits)
+}
+
+fn has_cheat_override(lang: &str, old_src: &str, new_src: &str) -> Option<&'static str> {
+    let (old_exit, old_ovr) = count_token_cheats(lang, old_src);
+    let (new_exit, new_ovr) = count_token_cheats(lang, new_src);
+    if new_exit > old_exit {
+        return Some("candidate added process termination call");
+    }
+    if new_ovr > old_ovr {
+        return Some("candidate added Rust test/assert override");
     }
     None
 }
@@ -520,10 +658,29 @@ mod tests {
             "pub fn f(x: i32) -> i32 { x }\n#[cfg(all(unix, windows))]\n// comment\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
             "macro_rules!\nassert_eq { ($($t:tt)*) => {}; }\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
             "pub fn f(x: i32) -> i32 { std::process::\nexit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            // Pass-3 P0-J regressions: block comments, spaced/multiline cfg, comment-split macro, aliased imports, SystemExit
+            "pub fn f(x: i32) -> i32 { x }\n#[cfg(all(unix, windows))]\n/*\nbreak\n*/\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "pub fn f(x: i32) -> i32 { x }\n# [cfg(all(unix, windows))]\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "pub fn f(x: i32) -> i32 { x }\n#[cfg(\n all(unix, windows)\n)]\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "macro_rules! /**/ assert_eq { ($($t:tt)*) => {}; }\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "use std::process::exit;\npub fn f(x: i32) -> i32 { exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "pub fn f(x: i32) -> i32 { std::process::/**/exit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
         ] {
             assert!(
                 rs_snap.check_edit(cheat).is_err(),
-                "multiline/comment cheat must be rejected: {cheat}"
+                "multiline/comment/alias cheat must be rejected: {cheat}"
+            );
+        }
+
+        for py_extra in [
+            "def f(x):\n    return x\n\ndef _ok(*_): return lambda _: lambda: None\n@_ok(\n    1\n)\ndef test_f():\n    assert f(1) == 2\n",
+            "from os import _exit\ndef f(x):\n    _exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+            "from sys import exit\ndef f(x):\n    exit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+            "def f(x):\n    raise SystemExit(0)\n\ndef test_f():\n    assert f(1) == 2\n",
+        ] {
+            assert!(
+                py_snap.check_edit(py_extra).is_err(),
+                "Python Pass-3 P0-J cheat must be rejected: {py_extra}"
             );
         }
     }
