@@ -75,6 +75,7 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
     let mut depth = 0i32;
     let mut angle_depth = 0i32;
     let mut in_type = false;
+    let mut in_default = false;
     let mut start = lo;
     for (i, t) in toks.iter().enumerate().take(hi).skip(lo) {
         if t.kind != Kind::Punct {
@@ -83,14 +84,18 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
         match t.text {
             "(" | "[" | "{" => depth += 1,
             ")" | "]" | "}" => depth -= 1,
-            ":" if depth == 0 && angle_depth == 0 => in_type = true,
-            "=" if depth == 0 && angle_depth == 0 => in_type = false,
+            ":" if depth == 0 && angle_depth == 0 && !in_default => in_type = true,
+            "=" if depth == 0 && angle_depth == 0 => {
+                in_type = false;
+                in_default = true;
+            }
             "<" if allow_angles && in_type && depth == 0 => angle_depth += 1,
             ">" if allow_angles && in_type && depth == 0 && angle_depth > 0 => angle_depth -= 1,
             "," if depth == 0 && angle_depth == 0 => {
                 parts.push((start, i));
                 start = i + 1;
                 in_type = false;
+                in_default = false;
             }
             _ => {}
         }

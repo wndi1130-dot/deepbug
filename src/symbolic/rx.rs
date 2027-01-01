@@ -590,12 +590,38 @@ pub fn distinguishes(pattern: &str, grouped: &str, text: &str, implicit: Implici
         && checked_match(&fixed, text, implicit) == Some(false)
 }
 
+fn has_inline_flag_group(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' => escaped = true,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'(' if !in_class
+                && bytes.get(i + 1) == Some(&b'?')
+                && bytes
+                    .get(i + 2)
+                    .is_some_and(|b| b.is_ascii_alphabetic() && *b != b'P' || *b == b'-') =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn anchor_precedence(pattern: &str, implicit: Implicit) -> Option<Precedence> {
-    if pattern.contains("\\p")
-        || pattern.contains("\\P")
-        || pattern.contains("(?i")
-        || pattern.contains("(?m")
-    {
+    if pattern.contains("\\p") || pattern.contains("\\P") || has_inline_flag_group(pattern) {
         return None;
     }
     let mut root = parse(pattern)?;

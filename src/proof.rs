@@ -2752,7 +2752,7 @@ fn merge_symbolic(certs: &mut Vec<ProofCertificate>, report: crate::symbolic::Re
                 o.law,
                 Law::Utf8Slice | Law::PathPrefix | Law::NanOrder | Law::PrototypeKey
             ) {
-                certs.retain(|c| !(same(c) && c.status == FormalStatus::Proven));
+                certs.retain(|c| !(same(c) && !c.rme_verification.contains("INTERPROCEDURAL")));
             }
             continue;
         }

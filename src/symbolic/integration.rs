@@ -701,3 +701,292 @@ fn neon_review2_p1_and_p2_regressions() {
         "P2-5 empty math_lift"
     );
 }
+
+#[test]
+fn neon_pass2_all_15_regressions() {
+    let py = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "python",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let ts = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "typescript",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+    let go = |path: &str, src: &str| SourceFile {
+        rel_path: path.into(),
+        lang: "go",
+        lines: src.lines().map(str::to_owned).collect(),
+    };
+
+    // Pass-2 P0-1: `1isize` / `10usize` must NOT be classified as Num::Real via `'e'`
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p0_1a.rs",
+            "pub fn safe(a: usize, x: isize) -> usize { if x != 0 { return 0; } let d = (x - 1isize) as usize; a / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-1a 1isize"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p0_1b.rs",
+            "pub fn bug(d: usize) -> usize { 10usize / d }",
+        )])
+        .proven_count,
+        1,
+        "Pass2 P0-1b 10usize / d"
+    );
+
+    // Pass-2 P0-2: Rust narrowing `as u8` wraps integers and clamps floats
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p0_2a.rs",
+            "pub fn safe(n: u32) -> u32 { let b = n as u8; 256u32 - (b as u32) }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-2a n as u8 <= 255"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p0_2b.rs",
+            "pub fn safe(n: u32) -> u32 { let b = (n as f64) as u8; 256u32 - (b as u32) }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-2b float as u8 <= 255"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p0_2c.rs",
+            "pub fn bug(a: u32, n: u32) -> u32 { if n < 256 { return 0; } let b = n as u8; a / (b as u32) }",
+        )])
+        .proven_count,
+        1,
+        "Pass2 P0-2c 1e9 as u8 == 0"
+    );
+
+    // Pass-2 P0-3: Go `if n := 1; n < 0 { ... } else { ... }` keeps init binding in else
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p2_p0_3a.go",
+            "package p\nfunc Safe(n int) int {\n    if n := 1; n < 0 {\n        return 0\n    } else {\n        return 10 / n\n    }\n}\n",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-3a Go if-init else scope"
+    );
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p2_p0_3b.go",
+            "package p\nfunc Safe2(n int) int {\n    var out int\n    if n := 1; n < 0 {\n        return 0\n    } else {\n        out = n\n    }\n    return 10 / out\n}\n",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-3b Go if-init else assign"
+    );
+
+    // Pass-2 P0-4: Replay::switch must respect Tri::Free arms before wildcard
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p0_4a.rs",
+            "pub fn bug(x: u32, d: u32, tag: i32) -> u32 { match tag { 0 => {} _ => return 0 } x / d }",
+        )])
+        .proven_count,
+        1,
+        "Pass2 P0-4a Tri::Free pass arm before wildcard"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p0_4b.rs",
+            "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { match tag { 0 => return 0, 1 => { if d == 0 { return 0; } } _ => {} } if tag != 0 && tag != 1 { return 0; } x / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-4b switch records free_assumptions on subject"
+    );
+
+    // Pass-2 P0-5: Python `.format(p='safe')`, kwargs, and closure-shadowed `p`
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p2_p0_5a.py",
+            "import re\ndef ok(hs, s):\n    p = '|'.join(hs)\n    return re.search('^{p}$'.format(p='safe'), s)\n",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-5a Python .format(p='safe')"
+    );
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p2_p0_5b.py",
+            "import re\ndef ok(hs, s):\n    p = '(?:' + '|'.join(hs) + ')'\n    helper(p='|'.join(hs))\n    return re.search(f'^{p}$', s)\n",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-5b Python kwarg"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p2_p0_5c.ts",
+            "export function ok(hs: string[], s: string) { const p = '(?:' + hs.join('|') + ')'; const unused = () => { const p = hs.join('|'); return p; }; return new RegExp(`^${p}$`).test(s); }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-5c closure shadow"
+    );
+
+    // Pass-2 P0-6: prototype pre-loop guard, .filter, two loops, nested default param
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p2_p0_6a.ts",
+            "export function safe(items: string[]) { if (!items.every(k => /^[0-9]+$/.test(k))) return {}; const m: Record<string, number> = {}; for (const k of items) { m[k] = (m[k] || 0) + 1; } return m; }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-6a pre-loop guard"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p2_p0_6b.ts",
+            "export function safe(items: string[]) { const m: Record<string, number> = {}; for (const k of items.filter(x => /^[0-9]+$/.test(x))) { m[k] = (m[k] || 0) + 1; } return m; }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-6b items.filter"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p2_p0_6c.ts",
+            "export function bug(items: string[]) { for (const k of items) { if (k === 'constructor' || k === '__proto__' || k === 'toString' || k === 'valueOf' || k === 'hasOwnProperty') continue; console.log(k); } const m: Record<string, number> = {}; for (const k of items) { m[k] = (m[k] || 0) + 1; } return m; }",
+        )])
+        .proven_count,
+        1,
+        "Pass2 P0-6c second unguarded loop must be PROVED"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p2_p0_6d.ts",
+            "export function outer(k: string) { function inner(opts = {}) { return opts; } const opts = Object.create(null); return opts[k]; }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P0-6d nested default-param scope"
+    );
+
+    // Pass-2 P0-7 + P1-4: path_prefix must not unsoundly DISCHARGE on 1-witness guard or broad followup
+    assert_eq!(
+        proof::analyze_files(&[py(
+            "p2_p0_7a.py",
+            "import os\ndef is_safe(root: str, rel: str) -> bool:\n    if rel.startswith('/'):\n        return False\n    base = os.path.abspath(root)\n    full = os.path.abspath(os.path.join(base, rel))\n    return full.startswith(base)\n",
+        )])
+        .discharged_count,
+        0,
+        "Pass2 P0-7a 1-witness guard_replay must not discharge"
+    );
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p2_p0_7b.ts",
+            "import * as path from 'path';\nexport function isSafe(root: string, target: string): boolean { const base = path.resolve(root); const res = path.resolve(target); return res.startsWith(base) && !res.includes('/../'); }",
+        )])
+        .discharged_count,
+        0,
+        "Pass2 P0-7b broad boundary_followup must not discharge"
+    );
+    assert_eq!(
+        proof::analyze_files(&[
+            ts(
+                "p2_p1_4a.ts",
+                "import * as path from 'path';\nfunction check(root: string, target: string) { const b = path.resolve(root); const t = path.resolve(target); return t.startsWith(b); }\nexport function api(r: string, t: string) { return check(r + '/', t); }",
+            ),
+            ts(
+                "p2_p1_4b.ts",
+                "import * as path from 'path';\nfunction check(root: string, target: string) { const b = path.resolve(root); const t = path.resolve(target); return t.startsWith(b); }\nexport function api2(r: string, t: string) { return check(r + '/', t); }",
+            ),
+        ])
+        .proven_count,
+        0,
+        "Pass2 P1-4 private helper path_prefix must stay Open"
+    );
+
+    // Pass-2 P1-1: prior-line arithmetic, inverted is_ascii, ceil_char_boundary + 1 must NOT discharge
+    for (name, src) in [
+        (
+            "prior_line_arith",
+            "pub fn bug(s: &str) -> &str { if let Some((i, _)) = s.char_indices().next() { let j = i + 1; return &s[..j]; } s }",
+        ),
+        (
+            "inverted_is_ascii",
+            "pub fn bug(s: &str) -> &str { if s.is_ascii() { return s; } if let Some(pos) = s.find(|c: char| !c.is_ascii()) { return &s[pos + 1..]; } s }",
+        ),
+        (
+            "ceil_plus_1",
+            "pub fn bug(s: &str, n: usize) -> &str { let idx = s.ceil_char_boundary(n) + 1; &s[..idx] }",
+        ),
+    ] {
+        let r = proof::analyze_files(&[rust("p2_p1_1.rs", src)]);
+        assert_eq!(r.discharged_count, 0, "Pass2 P1-1 {name}: {r:?}");
+    }
+
+    // Pass-2 P1-2: Go block-scoped `var n = 1`
+    assert_eq!(
+        proof::analyze_files(&[go(
+            "p2_p1_2.go",
+            "package p\nfunc Bug(n int) int {\n    if n == 0 {\n        var n = 1\n        _ = n\n    }\n    return 10 / n\n}\n",
+        )])
+        .proven_count,
+        1,
+        "Pass2 P1-2 Go var shadow"
+    );
+
+    // Pass-2 P1-3: assert! in contains_exit and assert_eq! records free vars
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p1_3a.rs",
+            "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { if tag == 0 { assert!(d != 0); } if tag != 0 { return 0; } x / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P1-3a assert! in contains_exit"
+    );
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p1_3b.rs",
+            "pub fn safe(x: u32, d: u32, tag: i32) -> u32 { assert_eq!(tag, 0); if tag == 0 { if d == 0 { return 0; } } x / d }",
+        )])
+        .proven_count,
+        0,
+        "Pass2 P1-3b assert_eq! free guard"
+    );
+
+    // Pass-2 P2-1: ternary `:` inside default value must not swallow next param
+    assert_eq!(
+        proof::analyze_files(&[ts(
+            "p2_p2_1.ts",
+            "export function f(a = flag ? 1 : x < y, k: string) { const m: Record<string, number> = {}; return m[k]; }",
+        )])
+        .proven_count,
+        1,
+        "Pass2 P2-1 ternary default param"
+    );
+
+    // Pass-2 P2-2: post-sort is_nan must not discharge sort_by
+    assert_eq!(
+        proof::analyze_files(&[rust(
+            "p2_p2_2.rs",
+            "pub fn bug(xs: &mut [f64]) { xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); if xs.iter().any(|x| x.is_nan()) { return; } }",
+        )])
+        .proven_count,
+        1,
+        "Pass2 P2-2 post-sort is_nan"
+    );
+
+    // Pass-2 P2-3: inline-flag group `(?s:^foo|bar)` must return None (never malformed grouped)
+    assert_eq!(
+        rx::anchor_precedence("(?s:^foo|bar)", rx::Implicit::None),
+        None,
+        "Pass2 P2-3 inline-flag group"
+    );
+}

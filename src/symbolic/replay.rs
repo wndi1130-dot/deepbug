@@ -423,19 +423,32 @@ impl<'m, 'a> Eval<'m, 'a> {
         *pos += 1;
         match t.kind {
             Kind::Num => {
-                let base_prefix = t.text.starts_with("0x")
-                    || t.text.starts_with("0X")
-                    || t.text.starts_with("0b")
-                    || t.text.starts_with("0B")
-                    || t.text.starts_with("0o")
-                    || t.text.starts_with("0O");
-                let real = !base_prefix
-                    && (t.text.contains('.')
-                        || t.text.ends_with("f64")
-                        || t.text.ends_with("f32")
-                        || t.text.contains('e')
-                        || t.text.contains('E'));
-                let kind = if real { Num::Real } else { Num::Int };
+                let clean = t.text.replace('_', "");
+                let base_prefix = clean.starts_with("0x")
+                    || clean.starts_with("0X")
+                    || clean.starts_with("0b")
+                    || clean.starts_with("0B")
+                    || clean.starts_with("0o")
+                    || clean.starts_with("0O");
+                let kind = if !base_prefix && (clean.ends_with("f64") || clean.ends_with("f32")) {
+                    Num::Real
+                } else if ["usize", "u128", "u64", "u32", "u16", "u8"]
+                    .iter()
+                    .any(|s| clean.ends_with(s))
+                {
+                    Num::Uint
+                } else if ["isize", "i128", "i64", "i32", "i16", "i8", "n"]
+                    .iter()
+                    .any(|s| clean.ends_with(s))
+                {
+                    Num::Int
+                } else if !base_prefix
+                    && (clean.contains('.') || clean.contains('e') || clean.contains('E'))
+                {
+                    Num::Real
+                } else {
+                    Num::Int
+                };
                 parse_num(t.text).map_or(Val::Free, |n| Val::Num(n, kind))
             }
             Kind::Str | Kind::Char => Val::Str(unescape(&t)),
@@ -716,21 +729,101 @@ impl<'m, 'a> Eval<'m, 'a> {
                     let ty = self.m.ident(*pos + 1).unwrap_or("");
                     *pos += 2;
                     if let Val::Num(n, k) = v {
-                        v = match ty {
-                            "f64" | "f32" => Val::Num(n, Num::Real),
-                            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => {
-                                if k == Num::Real {
-                                    Val::Num(n.max(0.0).trunc(), Num::Uint)
-                                } else if n < 0.0 {
-                                    Val::Tainted
-                                } else {
-                                    Val::Num(n.trunc(), Num::Uint)
+                        const EXACT_MAX: f64 = (1u64 << 53) as f64;
+                        v = if k == Num::Real {
+                            match ty {
+                                "f64" | "f32" => Val::Num(n, Num::Real),
+                                "u8" => Val::Num(
+                                    if n.is_nan() {
+                                        0.0
+                                    } else {
+                                        n.clamp(0.0, u8::MAX as f64).trunc()
+                                    },
+                                    Num::Uint,
+                                ),
+                                "u16" => Val::Num(
+                                    if n.is_nan() {
+                                        0.0
+                                    } else {
+                                        n.clamp(0.0, u16::MAX as f64).trunc()
+                                    },
+                                    Num::Uint,
+                                ),
+                                "u32" => Val::Num(
+                                    if n.is_nan() {
+                                        0.0
+                                    } else {
+                                        n.clamp(0.0, u32::MAX as f64).trunc()
+                                    },
+                                    Num::Uint,
+                                ),
+                                "u64" | "u128" | "usize" => {
+                                    if n.is_nan() || n <= 0.0 {
+                                        Val::Num(0.0, Num::Uint)
+                                    } else if n <= EXACT_MAX {
+                                        Val::Num(n.trunc(), Num::Uint)
+                                    } else {
+                                        Val::Tainted
+                                    }
                                 }
+                                "i8" => Val::Num(
+                                    if n.is_nan() {
+                                        0.0
+                                    } else {
+                                        n.clamp(i8::MIN as f64, i8::MAX as f64).trunc()
+                                    },
+                                    Num::Int,
+                                ),
+                                "i16" => Val::Num(
+                                    if n.is_nan() {
+                                        0.0
+                                    } else {
+                                        n.clamp(i16::MIN as f64, i16::MAX as f64).trunc()
+                                    },
+                                    Num::Int,
+                                ),
+                                "i32" => Val::Num(
+                                    if n.is_nan() {
+                                        0.0
+                                    } else {
+                                        n.clamp(i32::MIN as f64, i32::MAX as f64).trunc()
+                                    },
+                                    Num::Int,
+                                ),
+                                "i64" | "i128" | "isize" => {
+                                    if n.is_nan() {
+                                        Val::Num(0.0, Num::Int)
+                                    } else if n.abs() <= EXACT_MAX {
+                                        Val::Num(n.trunc(), Num::Int)
+                                    } else {
+                                        Val::Tainted
+                                    }
+                                }
+                                _ => Val::Tainted,
                             }
-                            "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => {
-                                Val::Num(n.trunc(), Num::Int)
+                        } else if ty == "f64" || ty == "f32" {
+                            Val::Num(n, Num::Real)
+                        } else if !n.is_finite() || n.abs() > EXACT_MAX {
+                            Val::Tainted
+                        } else {
+                            let iv = n.trunc() as i128;
+                            match ty {
+                                "u8" => Val::Num((iv as u8) as f64, Num::Uint),
+                                "u16" => Val::Num((iv as u16) as f64, Num::Uint),
+                                "u32" => Val::Num((iv as u32) as f64, Num::Uint),
+                                "u64" | "u128" | "usize" => {
+                                    if iv < 0 {
+                                        Val::Tainted
+                                    } else {
+                                        Val::Num(iv as f64, Num::Uint)
+                                    }
+                                }
+                                "i8" => Val::Num((iv as i8) as f64, Num::Int),
+                                "i16" => Val::Num((iv as i16) as f64, Num::Int),
+                                "i32" => Val::Num((iv as i32) as f64, Num::Int),
+                                "i64" | "i128" | "isize" => Val::Num(iv as f64, Num::Int),
+                                _ => Val::Tainted,
                             }
-                            _ => Val::Tainted,
                         };
                     }
                 }
@@ -1169,7 +1262,21 @@ impl<'a> Replay<'_, 'a> {
     }
 
     fn contains_exit(&self, r: Range) -> bool {
-        (r.0..r.1).any(|i| self.m.ident(i).is_some_and(|t| EXITS.contains(&t)))
+        (r.0..r.1).any(|i| {
+            self.m.ident(i).is_some_and(|t| {
+                EXITS.contains(&t)
+                    || matches!(
+                        t,
+                        "assert"
+                            | "debug_assert"
+                            | "assert_eq"
+                            | "assert_ne"
+                            | "debug_assert_ne"
+                            | "ensure"
+                            | "invariant"
+                    )
+            })
+        })
     }
 
     /// Track free variables constrained by skipped/required `Tri::Free` guards.
@@ -1610,6 +1717,13 @@ impl<'a> Replay<'_, 'a> {
                     return step;
                 }
                 if !take {
+                    if self.m.lang == Lang::Go {
+                        let step = self.chain(chain, k + 1);
+                        if step != Step::Arrived {
+                            self.pop_scope();
+                        }
+                        return step;
+                    }
                     self.pop_scope();
                     return self.chain(chain, k + 1);
                 }
@@ -1638,6 +1752,13 @@ impl<'a> Replay<'_, 'a> {
                 }
             }
             Tri::False => {
+                if self.m.lang == Lang::Go {
+                    let step = self.chain(chain, k + 1);
+                    if step != Step::Arrived {
+                        self.pop_scope();
+                    }
+                    return step;
+                }
                 self.pop_scope();
                 self.env = saved;
                 self.chain(chain, k + 1)
@@ -1704,6 +1825,7 @@ impl<'a> Replay<'_, 'a> {
         let inside = self.has((open, close));
         let mut falling = false;
         let mut maybe_fall = false;
+        let mut free_passed = false;
         for arm in &arms {
             if self.has(arm.head) || arm.guard.is_some_and(|g| self.has(g)) {
                 self.tainted = true;
@@ -1723,6 +1845,14 @@ impl<'a> Replay<'_, 'a> {
                     (h, Tri::True) => h,
                     _ => Tri::Unknown,
                 };
+            }
+            if hit == Tri::Free {
+                if subject.0 < subject.1 {
+                    self.record_free_guard(subject);
+                }
+                if let Some(g) = arm.guard {
+                    self.record_free_guard(g);
+                }
             }
             if inside {
                 if self.has(arm.body) {
@@ -1768,7 +1898,23 @@ impl<'a> Replay<'_, 'a> {
                 }
                 // A JS `break` only leaves the switch.
                 let left = !rust && matches!(step, Step::Blocked(_)) && !self.returns(arm.body);
-                return Some((if left { Step::Passed } else { step }, close));
+                if left {
+                    return Some((Step::Passed, close));
+                }
+                if matches!(step, Step::Blocked(_)) && free_passed {
+                    self.env = saved;
+                    self.taint_writes((open + 1, close - 1));
+                    return Some((Step::Passed, close));
+                }
+                return Some((step, close));
+            } else if hit == Tri::Free {
+                let was_tainted = self.tainted;
+                let step = self.walk(arm.body.0, arm.body.1);
+                let left = !rust && matches!(step, Step::Blocked(_)) && !self.returns(arm.body);
+                if step == Step::Passed || left {
+                    free_passed = true;
+                }
+                self.tainted = was_tainted;
             } else if hit == Tri::Unknown && self.exits(arm.body) {
                 self.tainted = true;
             }
@@ -1968,6 +2114,10 @@ impl<'a> Replay<'_, 'a> {
                 );
                 let t = truth(&same, Lang::Rust);
                 let ok = if head == "assert_eq" { t } else { not(t) };
+                if ok == Tri::Free {
+                    self.record_free_guard(a);
+                    self.record_free_guard(b);
+                }
                 self.tainted |= ok == Tri::Unknown;
                 return (ok == Tri::False).then(|| Step::Blocked(self.line(lo)));
             }
@@ -1980,7 +2130,9 @@ impl<'a> Replay<'_, 'a> {
         let mut start = lo;
         let mut block_decl = false;
         while start < hi && matches!(self.m.text(start), "let" | "mut" | "const" | "var" | "ref") {
-            if matches!(self.m.text(start), "let" | "const") {
+            if matches!(self.m.text(start), "let" | "const")
+                || (self.m.lang == Lang::Go && self.m.text(start) == "var")
+            {
                 block_decl = true;
             }
             start += 1;

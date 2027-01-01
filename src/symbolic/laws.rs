@@ -651,7 +651,9 @@ impl<'a> Laws<'_, 'a> {
                 matches!(
                     m.text(k),
                     "[" | "charAt" | "at" | "slice" | "as_bytes" | "bytes"
-                ) || (m.ident(k) == target_ident && matches!(m.text(k + 1), "[" | "."))
+                ) || (target_ident.is_some()
+                    && m.ident(k) == target_ident
+                    && matches!(m.text(k + 1), "[" | "."))
             });
         let base_end_guard = base_ident.is_some_and(|bn| {
             (body.0..i).any(|k| {
@@ -680,23 +682,27 @@ impl<'a> Laws<'_, 'a> {
             }
             Some(replay(m, f.body, i, env).reach)
         });
-        let non_public_with_callers = self.p.func_at(mi, i).is_some_and(|fi| {
-            !m.funcs[fi].public && self.p.callers(mi, fi).is_some_and(|c| !c.is_empty())
-        });
+        let non_public = self.p.func_at(mi, i).is_some_and(|fi| !m.funcs[fi].public);
         let outcome = if separated {
             (
                 Status::Discharged,
                 "the prefix ends with a separator".into(),
             )
-        } else if component_check || boundary_followup {
+        } else if component_check {
             (
                 Status::Discharged,
-                "a component-wise or boundary-separator check is applied as well".into(),
+                "a component-wise check is applied as well".into(),
+            )
+        } else if boundary_followup {
+            (
+                Status::Open,
+                "a follow-up path/separator expression is applied after the prefix check".into(),
             )
         } else if matches!(guard_replay, Some(Reach::No(_))) {
             (
-                Status::Discharged,
-                "excluded by an enclosing path guard on replay".into(),
+                Status::Open,
+                "an enclosing path guard blocks the default witness; full containment not decided"
+                    .into(),
             )
         } else if base_end_guard {
             (
@@ -708,10 +714,10 @@ impl<'a> Laws<'_, 'a> {
                 Status::Open,
                 "the prefix comes from outside this module and may end with a separator".into(),
             )
-        } else if non_public_with_callers {
+        } else if non_public {
             (
                 Status::Open,
-                "private helper with callers; caller-side normalization is not modelled".into(),
+                "private helper; caller-side normalization is not modelled".into(),
             )
         } else if escapes {
             (
@@ -867,8 +873,8 @@ impl<'a> Laws<'_, 'a> {
         let filtered_on_param = uses_any(m, &source, NAN_FILTERS) || {
             let mut filtered = false;
             let mut stmt_start = f.body.0;
-            for k in f.body.0..=f.body.1 {
-                if k == f.body.1 || matches!(m.text(k), ";" | "{" | "}") {
+            for k in f.body.0..=open {
+                if k == open || matches!(m.text(k), ";" | "{" | "}") {
                     let seg: Vec<usize> = (stmt_start..k).collect();
                     if uses(m, &seg, p.name) && uses_any(m, &seg, NAN_FILTERS) {
                         filtered = true;
@@ -1249,20 +1255,12 @@ impl<'a> Laws<'_, 'a> {
                 }
             }
         }
-        let explicit_boundary = uses_any(
-            m,
-            &index_flow,
-            &[
-                "is_char_boundary",
-                "floor_char_boundary",
-                "ceil_char_boundary",
-            ],
-        );
         let has_offset_arith = index_flow
             .iter()
             .any(|&k| matches!(m.text(k), "+" | "-" | "*" | "/" | "%"));
         if let Some(outcome @ (Status::Open, _)) = &mut best
-            && (explicit_boundary || (!has_offset_arith && uses_any(m, &index_flow, BOUNDARY_APIS)))
+            && !has_offset_arith
+            && uses_any(m, &index_flow, BOUNDARY_APIS)
         {
             *outcome = (
                 Status::Discharged,
@@ -1440,13 +1438,11 @@ impl<'a> Laws<'_, 'a> {
         let param_owner = m
             .funcs
             .iter()
-            .find(|f| f.sig < eq && eq < f.body.0)
+            .filter(|f| f.sig < eq && eq < f.body.0)
+            .min_by_key(|f| f.body.0 - f.sig)
             .map(|f| f.body);
-        let scope = self
-            .p
-            .func_at(mi, eq)
-            .map(|f| m.funcs[f].body)
-            .or(param_owner)
+        let scope = param_owner
+            .or_else(|| self.p.func_at(mi, eq).map(|f| m.funcs[f].body))
             .unwrap_or((0, m.toks.len()));
         let module_scoped = scope == (0, m.toks.len());
         let mention = |i: usize| m.ident(i) == Some(name);
@@ -1485,7 +1481,7 @@ impl<'a> Laws<'_, 'a> {
             {
                 continue;
             }
-            let origin = key_origin(m, f, word, name);
+            let origin = key_origin(m, f, i, word, name);
             let outcome = if owned || typed_check {
                 Some((
                     Status::Discharged,
@@ -1500,57 +1496,71 @@ impl<'a> Laws<'_, 'a> {
                         "the dictionary accepts any string; the key's origin is not modelled"
                             .into(),
                     )),
-                    KeyOrigin::Element(loop_at, loop_body) => {
-                        let reach_loop = replay(m, f.body, loop_at, Env::new()).reach;
-                        if reach_loop != Reach::Yes {
-                            None
-                        } else {
-                            let mut any_hit = false;
-                            let mut any_open = false;
-                            for &proto in PROTOTYPE_KEYS {
-                                let env = Env::from([(word, Val::Str(proto.into()))]);
-                                let arrival = replay(m, loop_body, i, env);
-                                match arrival.reach {
-                                    Reach::No(_) => {}
-                                    Reach::Unknown => any_open = true,
-                                    Reach::Yes => {
-                                        match Eval::new(m, &arrival.env).range(key.0, key.1) {
-                                            Val::Str(s) if PROTOTYPE_KEYS.contains(&s.as_str()) => {
-                                                any_hit = true;
-                                                break;
+                    KeyOrigin::Element(src_param, loop_at, loop_body) => {
+                        let pre_env = Env::from([(src_param, Val::Tainted)]);
+                        let arrival_loop = replay(m, f.body, loop_at, pre_env);
+                        match arrival_loop.reach {
+                            Reach::No(line) => Some((
+                                Status::Discharged,
+                                format!("loop excluded at {}:L{}", m.rel, line + 1),
+                            )),
+                            Reach::Unknown => Some((
+                                Status::Open,
+                                "a pre-loop guard on the input collection is outside the model"
+                                    .into(),
+                            )),
+                            Reach::Yes => {
+                                let mut any_hit = false;
+                                let mut any_open = false;
+                                for &proto in PROTOTYPE_KEYS {
+                                    let mut env = arrival_loop.env.clone();
+                                    env.insert(word, Val::Str(proto.into()));
+                                    let arrival = replay(m, loop_body, i, env);
+                                    match arrival.reach {
+                                        Reach::No(_) => {}
+                                        Reach::Unknown => any_open = true,
+                                        Reach::Yes => {
+                                            match Eval::new(m, &arrival.env).range(key.0, key.1) {
+                                                Val::Str(s)
+                                                    if PROTOTYPE_KEYS.contains(&s.as_str()) =>
+                                                {
+                                                    any_hit = true;
+                                                    break;
+                                                }
+                                                Val::Str(_) | Val::Num(..) => {}
+                                                _ => any_open = true,
                                             }
-                                            Val::Str(_) | Val::Num(..) => {}
-                                            _ => any_open = true,
                                         }
                                     }
                                 }
-                            }
-                            if any_hit {
-                                let callers = self.p.callers(mi, fi);
-                                let entry = f.public && callers.as_ref().is_none_or(Vec::is_empty);
-                                Some(if entry {
-                                    (
-                                        Status::Proved,
-                                        format!("`{word}` ranges over caller-supplied strings"),
-                                    )
-                                } else {
-                                    (
+                                if any_hit {
+                                    let callers = self.p.callers(mi, fi);
+                                    let entry =
+                                        f.public && callers.as_ref().is_none_or(Vec::is_empty);
+                                    Some(if entry {
+                                        (
+                                            Status::Proved,
+                                            format!("`{word}` ranges over caller-supplied strings"),
+                                        )
+                                    } else {
+                                        (
+                                            Status::Open,
+                                            format!(
+                                                "`{word}` ranges over input strings; caller constraints not settled"
+                                            ),
+                                        )
+                                    })
+                                } else if any_open {
+                                    Some((
                                         Status::Open,
-                                        format!(
-                                            "`{word}` ranges over input strings; caller constraints not settled"
-                                        ),
-                                    )
-                                })
-                            } else if any_open {
-                                Some((
-                                    Status::Open,
-                                    "loop-body guard on key is outside the model".into(),
-                                ))
-                            } else {
-                                Some((
-                                    Status::Discharged,
-                                    "all prototype keys are excluded inside the loop".into(),
-                                ))
+                                        "loop-body guard on key is outside the model".into(),
+                                    ))
+                                } else {
+                                    Some((
+                                        Status::Discharged,
+                                        "all prototype keys are excluded inside the loop".into(),
+                                    ))
+                                }
                             }
                         }
                     }
@@ -1912,6 +1922,17 @@ fn materialize_joined_alt(
     let (start, end) = fi.map_or((0, tok_idx), |f| {
         (m.funcs[f].body.0, tok_idx.min(m.funcs[f].body.1))
     });
+    let format_args: Option<Vec<(usize, usize)>> = if m.lang == Lang::Python
+        && m.toks[tok_idx].kind == Kind::Str
+        && m.text(tok_idx + 1) == "."
+        && m.text(tok_idx + 2) == "format"
+        && m.text(tok_idx + 3) == "("
+    {
+        close_of(&m.toks, tok_idx + 3)
+            .map(|close| split_commas(&m.toks, tok_idx + 4, close - 1, false))
+    } else {
+        None
+    };
     let mut out = raw.to_string();
     let mut replaced = false;
     let bytes = raw.as_bytes();
@@ -1928,10 +1949,23 @@ fn materialize_joined_alt(
             };
         if let Some(rel_close) = raw[name_start..].find('}') {
             let ident = raw[name_start..name_start + rel_close].trim();
-            if !ident.is_empty()
-                && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && is_pipe_joined_binding(m, start, end, ident)
-            {
+            let matches_pipe = if let Some(fargs) = &format_args {
+                !ident.is_empty()
+                    && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && fargs.iter().any(|&(a, b)| {
+                        m.ident(a) == Some(ident)
+                            && m.text(a + 1) == "="
+                            && (is_pipe_joined_expr(m, a + 2, b)
+                                || (b == a + 3
+                                    && m.ident(a + 2)
+                                        .is_some_and(|v| is_pipe_joined_binding(m, start, end, v))))
+                    })
+            } else {
+                !ident.is_empty()
+                    && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && is_pipe_joined_binding(m, start, end, ident)
+            };
+            if matches_pipe {
                 let placeholder = &raw[marker_start..name_start + rel_close + 1];
                 out = out.replace(placeholder, "alpha|beta|gamma");
                 replaced = true;
@@ -1944,15 +1978,86 @@ fn materialize_joined_alt(
     replaced.then_some(out)
 }
 
+fn is_pipe_joined_expr(m: &Module<'_>, mut lo: usize, mut hi: usize) -> bool {
+    while lo < hi && m.text(lo) == "(" && close_of(&m.toks, lo) == Some(hi) {
+        lo += 1;
+        hi -= 1;
+    }
+    if lo >= hi {
+        return false;
+    }
+    if hi >= lo + 5
+        && m.toks[lo].kind == Kind::Str
+        && unescape(&m.toks[lo]) == "|"
+        && m.text(lo + 1) == "."
+        && m.text(lo + 2) == "join"
+        && m.text(lo + 3) == "("
+        && close_of(&m.toks, lo + 3) == Some(hi)
+    {
+        return true;
+    }
+    if hi >= lo + 5
+        && m.text(hi - 5) == "."
+        && m.text(hi - 4) == "join"
+        && m.text(hi - 3) == "("
+        && m.toks[hi - 2].kind == Kind::Str
+        && unescape(&m.toks[hi - 2]) == "|"
+        && m.text(hi - 1) == ")"
+    {
+        let mut depth = 0i32;
+        for t in lo..hi - 5 {
+            match m.text(t) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                "+" | "-" | "*" | "/" | "?" | ":" | "||" | "&&" | "??" if depth == 0 => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        return depth == 0;
+    }
+    false
+}
+
 fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) -> bool {
-    let mut last_rhs: Option<(usize, usize)> = None;
+    let mut paren_depth = 0i32;
+    let mut scope_bindings: Vec<Option<(usize, usize)>> = vec![None];
     let mut k = start;
-    while k + 2 < end {
-        if m.ident(k) == Some(name)
+    while k < end {
+        match m.text(k) {
+            "(" | "[" => {
+                paren_depth += 1;
+                k += 1;
+                continue;
+            }
+            ")" | "]" => {
+                paren_depth = (paren_depth - 1).max(0);
+                k += 1;
+                continue;
+            }
+            "{" => {
+                scope_bindings.push(None);
+                k += 1;
+                continue;
+            }
+            "}" => {
+                if scope_bindings.len() > 1 {
+                    scope_bindings.pop();
+                }
+                k += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if paren_depth == 0
+            && k + 2 < end
+            && m.ident(k) == Some(name)
             && m.text(k.wrapping_sub(1)) != "."
             && matches!(m.text(k + 1), "=" | "+=")
         {
             let is_plain_assign = m.text(k + 1) == "=";
+            let is_block_decl = matches!(m.text(k.wrapping_sub(1)), "const" | "let" | "var");
             let mut j = k + 2;
             let mut depth = 0i32;
             let mut stmt_end = end;
@@ -1984,59 +2089,30 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                 }
                 j += 1;
             }
-            last_rhs = if is_plain_assign {
-                Some((k + 2, stmt_end))
+            let rhs = if is_plain_assign {
+                (k + 2, stmt_end)
             } else {
-                // Compound update (`p += ...`) invalidates bare pipe-join provenance.
-                Some((stmt_end, stmt_end))
+                (stmt_end, stmt_end)
             };
+            if is_block_decl || scope_bindings.len() == 1 {
+                if let Some(slot) = scope_bindings.last_mut() {
+                    *slot = Some(rhs);
+                }
+            } else {
+                let target_slot = scope_bindings.iter_mut().rev().find(|s| s.is_some());
+                if let Some(slot) = target_slot {
+                    *slot = Some(rhs);
+                } else if let Some(slot) = scope_bindings.last_mut() {
+                    *slot = Some(rhs);
+                }
+            }
         }
         k += 1;
     }
-    let Some((mut lo, mut hi)) = last_rhs else {
+    let Some((lo, hi)) = scope_bindings.into_iter().rev().flatten().next() else {
         return false;
     };
-    while lo < hi && m.text(lo) == "(" && close_of(&m.toks, lo) == Some(hi) {
-        lo += 1;
-        hi -= 1;
-    }
-    if lo >= hi {
-        return false;
-    }
-    // Python: `"|".join(<expr>)` as the entire RHS.
-    if hi >= lo + 5
-        && m.toks[lo].kind == Kind::Str
-        && unescape(&m.toks[lo]) == "|"
-        && m.text(lo + 1) == "."
-        && m.text(lo + 2) == "join"
-        && m.text(lo + 3) == "("
-        && close_of(&m.toks, lo + 3) == Some(hi)
-    {
-        return true;
-    }
-    // JS/TS: `<postfix-chain>.join("|")` as the entire RHS, with no top-level binary operators.
-    if hi >= lo + 5
-        && m.text(hi - 5) == "."
-        && m.text(hi - 4) == "join"
-        && m.text(hi - 3) == "("
-        && m.toks[hi - 2].kind == Kind::Str
-        && unescape(&m.toks[hi - 2]) == "|"
-        && m.text(hi - 1) == ")"
-    {
-        let mut depth = 0i32;
-        for t in lo..hi - 5 {
-            match m.text(t) {
-                "(" | "[" | "{" => depth += 1,
-                ")" | "]" | "}" => depth -= 1,
-                "+" | "-" | "*" | "/" | "?" | ":" | "||" | "&&" | "??" if depth == 0 => {
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        return depth == 0;
-    }
-    false
+    is_pipe_joined_expr(m, lo, hi)
 }
 
 /// How the regex literal at `i` is used, or `None` when it is an ordinary string.
@@ -2236,12 +2312,18 @@ enum KeyOrigin<'a> {
     /// Literal, numeric, own key or a declared finite type.
     Closed,
     Parameter(&'a str),
-    /// Element of a caller-supplied collection of strings: `(for_tok, loop_body_range)`.
-    Element(usize, Range),
+    /// Element of a caller-supplied collection of strings: `(src_param, for_tok, loop_body_range)`.
+    Element(&'a str, usize, Range),
     Unknown,
 }
 
-fn key_origin<'a>(m: &Module<'a>, f: &Func<'a>, key: &str, dict: &str) -> KeyOrigin<'a> {
+fn key_origin<'a>(
+    m: &Module<'a>,
+    f: &Func<'a>,
+    site: usize,
+    key: &str,
+    dict: &str,
+) -> KeyOrigin<'a> {
     if let Some(p) = f.params.iter().find(|p| p.name == key) {
         return match p.class {
             Ty::Str | Ty::Untyped => KeyOrigin::Parameter(p.name),
@@ -2255,6 +2337,20 @@ fn key_origin<'a>(m: &Module<'a>, f: &Func<'a>, key: &str, dict: &str) -> KeyOri
         let Some(close) = close_of(&m.toks, i + 1) else {
             continue;
         };
+        let loop_body = if m.text(close) == "{" {
+            match close_of(&m.toks, close) {
+                Some(end) => (close + 1, end - 1),
+                None => (close, f.body.1),
+            }
+        } else {
+            let end = (close..f.body.1)
+                .find(|&k| m.text(k) == ";")
+                .unwrap_or(f.body.1);
+            (close, end)
+        };
+        if !(loop_body.0 <= site && site < loop_body.1) {
+            continue;
+        }
         let Some(of) = (i + 2..close).find(|&k| matches!(m.text(k), "of" | "in")) else {
             if m.mentions((i + 2, close), &[key]) {
                 return KeyOrigin::Closed;
@@ -2267,26 +2363,22 @@ fn key_origin<'a>(m: &Module<'a>, f: &Func<'a>, key: &str, dict: &str) -> KeyOri
         if m.text(of) == "in" || m.mentions((of + 1, close), &[dict]) {
             return KeyOrigin::Closed;
         }
-        let loop_body = if m.text(close) == "{" {
-            match close_of(&m.toks, close) {
-                Some(end) => (close + 1, end - 1),
-                None => (close, f.body.1),
-            }
-        } else {
-            let end = (close..f.body.1)
-                .find(|&k| m.text(k) == ";")
-                .unwrap_or(f.body.1);
-            (close, end)
-        };
         let source = flow(m, f.body, (of + 1, close - 1));
+        if uses_any(
+            m,
+            &source,
+            &["filter", "map", "flatMap", "replace", "replaceAll"],
+        ) {
+            return KeyOrigin::Unknown;
+        }
         let direct = close - 1 - (of + 1) == 1;
         let from = f.params.iter().find(|p| uses(m, &source, p.name));
-        return match from.map(|p| p.class) {
-            Some(Ty::StrSeq) => KeyOrigin::Element(i, loop_body),
-            Some(Ty::Str) if uses_any(m, &source, &["split", "match"]) => {
-                KeyOrigin::Element(i, loop_body)
+        return match from {
+            Some(p) if p.class == Ty::StrSeq => KeyOrigin::Element(p.name, i, loop_body),
+            Some(p) if p.class == Ty::Str && uses_any(m, &source, &["split", "match"]) => {
+                KeyOrigin::Element(p.name, i, loop_body)
             }
-            Some(Ty::Untyped) if direct => KeyOrigin::Element(i, loop_body),
+            Some(p) if p.class == Ty::Untyped && direct => KeyOrigin::Element(p.name, i, loop_body),
             _ => KeyOrigin::Unknown,
         };
     }

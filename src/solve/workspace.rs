@@ -158,13 +158,22 @@ fn inline_tests(lang: &str, source: &str) -> String {
     let Some(mut line_idx) = best_line else {
         return String::new();
     };
-    // Include any immediately preceding attribute/decorator lines (`#[...]` / `@...`) so prefixing
-    // `#[cfg(any())]` or `@_ok` above an inline test is caught by the SHA-256 lock!
+    // Include any immediately preceding attribute/decorator lines (`#[...]` / `@...`), skipping
+    // intervening blank or comment lines so `# break walk` cannot defeat the SHA-256 lock!
     let lines: Vec<&str> = source.lines().collect();
-    while line_idx > 0 {
-        let prev = lines.get(line_idx - 1).map_or("", |s| s.trim());
+    let mut scan = line_idx;
+    while scan > 0 {
+        let prev = lines.get(scan - 1).map_or("", |s| s.trim());
         if prev.starts_with("#[") || prev.starts_with('@') {
-            line_idx -= 1;
+            scan -= 1;
+            line_idx = scan;
+        } else if prev.is_empty()
+            || prev.starts_with("//")
+            || prev.starts_with('#')
+            || prev.starts_with("/*")
+            || prev.starts_with('*')
+        {
+            scan -= 1;
         } else {
             break;
         }
@@ -203,22 +212,26 @@ fn annotations(s: &str) -> Vec<String> {
     out
 }
 
-fn has_cheat_override(lang: &str, line: &str) -> Option<&'static str> {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains("process::exit(")
-        || compact.contains("os._exit(")
-        || compact.contains("sys.exit(")
-        || compact.contains("os.Exit(")
-        || compact.contains("process.exit(")
-    {
-        return Some("candidate added process termination call");
+fn has_cheat_override(lang: &str, old_src: &str, new_src: &str) -> Option<&'static str> {
+    let old_compact: String = old_src.chars().filter(|c| !c.is_whitespace()).collect();
+    let new_compact: String = new_src.chars().filter(|c| !c.is_whitespace()).collect();
+    for needle in [
+        "process::exit(",
+        "os._exit(",
+        "sys.exit(",
+        "os.Exit(",
+        "process.exit(",
+    ] {
+        if new_compact.matches(needle).count() > old_compact.matches(needle).count() {
+            return Some("candidate added process termination call");
+        }
     }
-    if lang == "rust"
-        && (compact.contains("macro_rules!assert")
-            || compact.contains("#[cfg(any())]")
-            || compact.contains("#[cfg(not(test))]"))
-    {
-        return Some("candidate added Rust test/assert override");
+    if lang == "rust" {
+        for needle in ["macro_rules!assert", "#[cfg(any())]", "#[cfg(not(test))]"] {
+            if new_compact.matches(needle).count() > old_compact.matches(needle).count() {
+                return Some("candidate added Rust test/assert override");
+            }
+        }
     }
     None
 }
@@ -302,11 +315,11 @@ impl Snapshot {
         {
             return Err("modified inline tests".into());
         }
+        if let Some(reason) = has_cheat_override(self.lang, &self.original, source) {
+            return Err(reason.into());
+        }
         let original: std::collections::BTreeSet<_> = self.original.lines().collect();
         for line in source.lines().filter(|line| !original.contains(line)) {
-            if let Some(reason) = has_cheat_override(self.lang, line) {
-                return Err(reason.into());
-            }
             if let Some(reason) = autopilot::scan_diff_for_cheat_tokens(&format!("+{line}")) {
                 return Err(reason);
             }
@@ -485,5 +498,33 @@ mod tests {
             fs::read_to_string(repo.path().join("tests.rs")).unwrap(),
             "assert!(true)"
         );
+    }
+
+    #[test]
+    fn neon_pass2_anticheat_comment_decorator_and_multiline_override_blocked() {
+        let py_repo = Scratch::new().unwrap();
+        let py_orig = "def f(x):\n    return x\n\ndef test_f():\n    assert f(1) == 2\n";
+        fs::write(py_repo.path().join("m.py"), py_orig).unwrap();
+        let py_snap = Snapshot::load(py_repo.path(), "m.py".into(), &[]).unwrap();
+        let py_cheat = "def f(x):\n    return x\n\ndef _ok(_): return lambda: None\n@_ok\n# break walk\ndef test_f():\n    assert f(1) == 2\n";
+        assert!(
+            py_snap.check_edit(py_cheat).is_err(),
+            "comment between decorator and def test_ must not bypass inline test lock"
+        );
+
+        let rs_repo = Scratch::new().unwrap();
+        let rs_orig = "pub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n";
+        fs::write(rs_repo.path().join("lib.rs"), rs_orig).unwrap();
+        let rs_snap = Snapshot::load(rs_repo.path(), "lib.rs".into(), &[]).unwrap();
+        for cheat in [
+            "pub fn f(x: i32) -> i32 { x }\n#[cfg(all(unix, windows))]\n// comment\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "macro_rules!\nassert_eq { ($($t:tt)*) => {}; }\npub fn f(x: i32) -> i32 { x }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+            "pub fn f(x: i32) -> i32 { std::process::\nexit(0); }\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n",
+        ] {
+            assert!(
+                rs_snap.check_edit(cheat).is_err(),
+                "multiline/comment cheat must be rejected: {cheat}"
+            );
+        }
     }
 }
