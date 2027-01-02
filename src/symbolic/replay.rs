@@ -1,15 +1,14 @@
 //! Witness replay: run a concrete counterexample along the path conditions to one token.
 //!
 //! Every defect law asks the same question: "does this input reach that expression, and which
-//! operands does it see there?". Answering it once replaces a per-law list of guard patterns.
-//! Values are concrete when they follow from the witness, `Free` when they are independent of it
-//! (a solver may pick them), and `Tainted` when they depend on it through code we do not model.
-//! A `Tainted` path condition makes the answer `Unknown`; it is never rounded up to a proof.
+//! operands does it see there?". Free choices originate only in declared
+//! inputs. Unmodelled values, syntax and conversions are tainted. A tainted
+//! path condition is unknown and cannot establish either kind of proof.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::symbolic::lex::{Kind, Lang, close_of, unescape};
-use crate::symbolic::module::{ConstVal, Module, is_exact_f64_int, parse_num, split_commas};
+use crate::symbolic::module::{ConstVal, Module, Param, is_exact_f64_int, parse_num, split_commas};
 
 const MAX_REC: usize = 64;
 
@@ -95,10 +94,45 @@ fn from_tri(t: Tri) -> Val {
     }
 }
 
+/// Control effects are independent of the expression value. In particular
+/// arithmetic, a discarded result or an enclosing call cannot swallow `?`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TryFlow {
+    #[default]
+    Continue,
+    Return,
+    Unknown,
+}
+
+impl TryFlow {
+    fn then(self, next: Self) -> Self {
+        match self {
+            Self::Continue => next,
+            other => other,
+        }
+    }
+}
+
+const EXACT_LIMIT: f64 = (1u64 << 53) as f64;
+
+fn exact_int(n: f64) -> bool {
+    n.abs() < EXACT_LIMIT && n.fract() == 0.0
+}
+
+fn exact_number(n: f64, kind: Num) -> Val {
+    if kind == Num::Real || exact_int(n) {
+        Val::Num(n, kind)
+    } else {
+        Val::Tainted
+    }
+}
+
 /// Expression evaluator over a token range.
 pub struct Eval<'m, 'a> {
     m: &'m Module<'a>,
     env: &'m Env<'a>,
+    params: &'m [Param<'a>],
+    pub(super) try_flow: TryFlow,
     /// Operator token whose operand values should be captured.
     probe: Option<usize>,
     pub operands: Option<(Val, Val)>,
@@ -106,85 +140,66 @@ pub struct Eval<'m, 'a> {
 }
 
 impl<'m, 'a> Eval<'m, 'a> {
-    pub fn new(m: &'m Module<'a>, env: &'m Env<'a>) -> Self {
+    pub fn new(m: &'m Module<'a>, env: &'m Env<'a>, params: &'m [Param<'a>]) -> Self {
         Self {
             m,
             env,
+            params,
             probe: None,
             operands: None,
             depth: 0,
+            try_flow: TryFlow::Continue,
         }
     }
 
     pub fn probing(m: &'m Module<'a>, env: &'m Env<'a>, probe: usize) -> Self {
+        let params = m
+            .func_at(probe)
+            .map_or(&[][..], |i| m.funcs[i].params.as_slice());
         Self {
             probe: Some(probe),
-            ..Self::new(m, env)
+            ..Self::new(m, env, params)
         }
     }
 
-    fn nested(&self) -> Self {
-        Self {
-            m: self.m,
-            env: self.env,
-            probe: None,
-            operands: None,
+    fn subrange(&mut self, lo: usize, hi: usize) -> Val {
+        let mut child = Self {
             depth: self.depth + 1,
-        }
-    }
-
-    /// `Tainted` when the range uses a witness-dependent name, module constant/global, or `f32` literal; `Free` otherwise.
-    fn mix(&self, lo: usize, hi: usize) -> Val {
-        let uses = |i: usize| {
-            let t = &self.m.toks[i];
-            match t.kind {
-                Kind::Ident => {
-                    !matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
-                        && (self.env.contains_key(t.text) || self.m.consts.contains_key(t.text))
-                }
-                Kind::Num => {
-                    let clean = t.text.replace('_', "");
-                    let base = clean.starts_with("0x")
-                        || clean.starts_with("0X")
-                        || clean.starts_with("0b")
-                        || clean.starts_with("0B")
-                        || clean.starts_with("0o")
-                        || clean.starts_with("0O");
-                    !base && clean.ends_with("f32")
-                }
-                Kind::Template | Kind::Str => t
-                    .text
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .any(|w| t.text.contains('{') && self.env.contains_key(w)),
-                _ => false,
-            }
+            ..Self::new(self.m, self.env, self.params)
         };
-        if (lo..hi.min(self.m.toks.len())).any(uses) {
-            Val::Tainted
-        } else {
-            Val::Free
-        }
+        let v = child.range(lo, hi);
+        self.try_flow = self.try_flow.then(child.try_flow);
+        v
     }
 
-    fn fallback(&self, vals: &[&Val], lo: usize, hi: usize) -> Val {
-        if vals.iter().any(|v| matches!(v, Val::Tainted)) {
-            Val::Tainted
-        } else {
-            self.mix(lo, hi)
+    /// Locals (including Free shadows) take precedence over parameters,
+    /// parameters over module constants. Absence is never permission to
+    /// manufacture an independent input.
+    fn binding(&self, name: &str) -> Option<Val> {
+        if let Some(v) = self.env.get(name) {
+            return Some(v.clone());
         }
+        if self.params.iter().any(|p| p.name == name) {
+            return Some(Val::Free);
+        }
+        self.m.consts.get(name).map(|c| match c {
+            ConstVal::Int(n) => Val::Num(*n, Num::Int),
+            ConstVal::Real(n) => Val::Num(*n, Num::Real),
+            ConstVal::Opaque => Val::Tainted,
+        })
     }
 
-    /// Value of a complete range; anything the grammar does not cover degrades to `fallback`.
     pub fn range(&mut self, lo: usize, hi: usize) -> Val {
-        if lo >= hi {
-            return Val::Free;
+        if lo >= hi || hi > self.m.toks.len() {
+            return Val::Tainted;
         }
         let mut pos = lo;
         let v = self.expr(&mut pos, hi, 0);
-        if pos >= hi {
+        debug_assert!(pos <= hi);
+        if pos == hi && self.try_flow == TryFlow::Continue {
             v
         } else {
-            self.fallback(&[&v], lo, hi)
+            self.opaque(pos, hi)
         }
     }
 
@@ -208,8 +223,7 @@ impl<'m, 'a> Eval<'m, 'a> {
 
     fn expr(&mut self, pos: &mut usize, hi: usize, min: u8) -> Val {
         if self.depth >= MAX_REC {
-            *pos = hi;
-            return Val::Tainted;
+            return self.give_up(*pos, pos, hi);
         }
         self.depth += 1;
         let result = self.expr_inner(pos, hi, min);
@@ -225,56 +239,42 @@ impl<'m, 'a> Eval<'m, 'a> {
             if min == 0 && self.m.lang == Lang::Python && self.m.text(*pos) == "if" {
                 *pos += 1;
                 let c = self.expr(pos, hi, 1);
-                if self.m.text(*pos) != "else" {
-                    return self.fallback(&[&left, &c], start, hi);
+                if *pos >= hi || self.m.text(*pos) != "else" {
+                    return Val::Tainted;
                 }
                 *pos += 1;
                 let other = self.expr(pos, hi, 0);
                 left = match truth(&c, self.m.lang) {
                     Tri::True => left,
                     Tri::False => other,
-                    Tri::Unknown => Val::Tainted,
-                    Tri::Free => {
-                        if matches!((&left, &other), (Val::Free, Val::Free)) {
-                            self.fallback(&[&left, &c, &other], start, *pos)
-                        } else {
-                            // Constrained choice (e.g. `1 if flag else 2`) is NOT unconstrained Free!
-                            Val::Tainted
-                        }
-                    }
+                    Tri::Unknown | Tri::Free => Val::Tainted,
                 };
                 continue;
             }
             if min == 0 && self.m.lang == Lang::Web && self.m.text(*pos) == "?" {
                 *pos += 1;
                 let yes = self.expr(pos, hi, 0);
-                if self.m.text(*pos) != ":" {
-                    return self.fallback(&[&left, &yes], start, hi);
+                if *pos >= hi || self.m.text(*pos) != ":" {
+                    return Val::Tainted;
                 }
                 *pos += 1;
                 let no = self.expr(pos, hi, 0);
                 left = match truth(&left, self.m.lang) {
                     Tri::True => yes,
                     Tri::False => no,
-                    Tri::Unknown => Val::Tainted,
-                    Tri::Free => {
-                        if matches!((&yes, &no), (Val::Free, Val::Free)) {
-                            self.fallback(&[&left, &yes, &no], start, *pos)
-                        } else {
-                            Val::Tainted
-                        }
-                    }
+                    Tri::Unknown | Tri::Free => Val::Tainted,
                 };
                 continue;
             }
             // Handle 2-token `>>` (and JS `>>>`) right-shift without breaking nested generics `Vec<Option<T>>`!
-            let (power, mut op) = if self.m.text(*pos) == ">" && self.m.text(*pos + 1) == ">" {
-                (7, ">>")
-            } else if let Some(pair) = self.power(*pos) {
-                pair
-            } else {
-                break;
-            };
+            let (power, mut op) =
+                if *pos + 1 < hi && self.m.text(*pos) == ">" && self.m.text(*pos + 1) == ">" {
+                    (7, ">>")
+                } else if let Some(pair) = self.power(*pos) {
+                    pair
+                } else {
+                    break;
+                };
             if power < min.max(1) {
                 break;
             }
@@ -282,20 +282,33 @@ impl<'m, 'a> Eval<'m, 'a> {
             *pos += 1;
             if op == ">>" {
                 *pos += 1;
-                if self.m.lang == Lang::Web && self.m.text(*pos) == ">" {
+                if *pos < hi && self.m.lang == Lang::Web && self.m.text(*pos) == ">" {
                     *pos += 1;
                 }
-            } else if op == "is" && self.m.text(*pos) == "not" {
+            } else if op == "is" && *pos < hi && self.m.text(*pos) == "not" {
                 op = "is not";
                 *pos += 1;
             } else if op == "not" {
-                if self.m.text(*pos) != "in" {
-                    return self.fallback(&[&left], start, hi);
+                if *pos >= hi || self.m.text(*pos) != "in" {
+                    return Val::Tainted;
                 }
                 op = "not in";
                 *pos += 1;
             }
+            // Parse both operands for precedence, but only propagate `?`
+            // from the right operand when it actually executes.
+            let prior = std::mem::take(&mut self.try_flow);
             let right = self.expr(pos, hi, power + 1);
+            if self.m.lang == Lang::Rust && matches!(op, "&&" | "||") {
+                let stop = if op == "&&" { Tri::False } else { Tri::True };
+                let t = truth(&left, self.m.lang);
+                if t == stop {
+                    self.try_flow = TryFlow::Continue;
+                } else if t != not(stop) && self.try_flow != TryFlow::Continue {
+                    self.try_flow = TryFlow::Unknown;
+                }
+            }
+            self.try_flow = prior.then(self.try_flow);
             if self.probe == Some(at) {
                 self.operands = Some((left.clone(), right.clone()));
             }
@@ -307,29 +320,23 @@ impl<'m, 'a> Eval<'m, 'a> {
     fn binary(&self, op: &str, a: Val, b: Val, lo: usize, hi: usize) -> Val {
         let lang = self.m.lang;
         match op {
-            "&&" | "and" | "||" | "or" => {
-                let or = matches!(op, "||" | "or");
-                let stop = if or { Tri::True } else { Tri::False };
-                let (ta, tb) = (truth(&a, lang), truth(&b, lang));
-                if ta == stop {
-                    a
-                } else if ta == not(stop) {
-                    b
-                } else if tb == stop {
-                    from_tri(stop)
+            // These operators constrain the possible result. A known,
+            // missing or tainted alternative cannot become an input choice.
+            "&&" | "and" | "||" | "or" | "??" => {
+                if a == Val::Free && b == Val::Free {
+                    Val::Free
                 } else {
-                    self.fallback(&[&a, &b], lo, hi)
+                    Val::Tainted
                 }
             }
-            "??" => match a {
-                Val::Nil => b,
-                Val::Tainted => Val::Tainted,
-                Val::Free => self.fallback(&[&a, &b], lo, hi),
-                known => known,
-            },
+            "&" | "|" | "^" | "<<" | ">>" | ">>>" => Val::Tainted,
             "==" | "===" | "is" => self.equal(op, &a, &b, lo, hi),
             "!=" | "!==" | "is not" => {
-                let eq_op = if op == "is not" { "is" } else { "==" };
+                let eq_op = match op {
+                    "is not" => "is",
+                    "!==" => "===",
+                    _ => "==",
+                };
                 from_tri(not(truth(&self.equal(eq_op, &a, &b, lo, hi), lang)))
             }
             "in" | "not in" => {
@@ -342,14 +349,19 @@ impl<'m, 'a> Eval<'m, 'a> {
                             Tri::False
                         }
                     }
-                    _ => truth(&self.fallback(&[&a, &b], lo, hi), lang),
+                    _ => Tri::Unknown,
                 };
                 from_tri(if op == "in" { found } else { not(found) })
             }
             _ => match (&a, &b) {
                 (Val::Num(x, kx), Val::Num(y, ky)) => self.arithmetic(op, (*x, *kx), (*y, *ky)),
                 (Val::Str(x), Val::Str(y)) if op == "+" => Val::Str(format!("{x}{y}")),
-                _ => self.fallback(&[&a, &b], lo, hi),
+                (Val::Free, Val::Num(..) | Val::Free) | (Val::Num(..), Val::Free)
+                    if matches!(op, "<" | "<=" | ">" | ">=") =>
+                {
+                    Val::Free
+                }
+                _ => Val::Tainted,
             },
         }
     }
@@ -363,6 +375,9 @@ impl<'m, 'a> Eval<'m, 'a> {
             Num::Int
         };
         let integral = kind != Num::Real && self.m.lang != Lang::Web;
+        if integral && (!exact_int(x) || !exact_int(y)) {
+            return Val::Tainted;
+        }
         let value = match op {
             "<" => return Val::Bool(x < y),
             "<=" => return Val::Bool(x <= y),
@@ -372,21 +387,60 @@ impl<'m, 'a> Eval<'m, 'a> {
             "-" if kind == Num::Uint && x < y => return Val::Tainted,
             "-" => x - y,
             "*" => x * y,
-            "/" | "%" | "//" if y == 0.0 && integral => return Val::Tainted,
-            "/" if integral && self.m.lang != Lang::Python => (x / y).trunc(),
+            "/" | "%" | "//" if y == 0.0 && (integral || self.m.lang == Lang::Python) => {
+                return Val::Tainted;
+            }
+            "/" if integral && self.m.lang != Lang::Python => ((x as i128) / (y as i128)) as f64,
+            "/" if self.m.lang == Lang::Python => return Val::Num(x / y, Num::Real),
             "/" => x / y,
+            "//" if integral => {
+                let (a, b) = (x as i128, y as i128);
+                (a / b - i128::from(a % b != 0 && (a < 0) != (b < 0))) as f64
+            }
             "//" => (x / y).floor(),
+            "%" if self.m.lang == Lang::Python => {
+                let rem = x % y;
+                if rem != 0.0 && (rem < 0.0) != (y < 0.0) {
+                    rem + y
+                } else {
+                    rem
+                }
+            }
             "%" => x % y,
+            "**" if integral => {
+                let Some(n) = u32::try_from(y as i128)
+                    .ok()
+                    .and_then(|power| (x as i128).checked_pow(power))
+                else {
+                    return Val::Tainted;
+                };
+                n as f64
+            }
             "**" => x.powf(y),
             _ => return Val::Tainted,
         };
-        Val::Num(value, kind)
+        if self.m.lang == Lang::Web && value.is_finite() && value.fract() != 0.0 {
+            Val::Num(value, Num::Real)
+        } else {
+            exact_number(value, kind)
+        }
     }
 
     fn equal(&self, op: &str, a: &Val, b: &Val, lo: usize, hi: usize) -> Val {
         match (a, b) {
             (Val::Tainted, _) | (_, Val::Tainted) => Val::Tainted,
-            (Val::Free, _) | (_, Val::Free) => self.mix(lo, hi),
+            (Val::Free, _) | (_, Val::Free) => {
+                // A comparison involving a constrained local is not an
+                // independent choice of the other input.
+                if (lo..hi)
+                    .filter_map(|i| self.m.ident(i))
+                    .any(|n| self.env.get(n).is_some_and(|v| *v != Val::Free))
+                {
+                    Val::Tainted
+                } else {
+                    Val::Free
+                }
+            }
             (Val::Num(x, _), Val::Num(y, _)) => Val::Bool(x == y),
             (Val::Str(x), Val::Str(y)) => Val::Bool(x == y),
             (Val::Bool(x), Val::Bool(y)) => Val::Bool(x == y),
@@ -394,19 +448,19 @@ impl<'m, 'a> Eval<'m, 'a> {
             (Val::Empty | Val::EmptyMap, Val::Empty | Val::EmptyMap)
                 if op == "is" || self.m.lang == Lang::Web =>
             {
-                self.mix(lo, hi)
+                Val::Tainted
             }
             (Val::Empty, Val::Empty) | (Val::EmptyMap, Val::EmptyMap) => Val::Bool(true),
             (Val::Empty, Val::EmptyMap) | (Val::EmptyMap, Val::Empty) => Val::Bool(false),
             (Val::Nil, _) | (_, Val::Nil) => Val::Bool(false),
-            _ => self.mix(lo, hi),
+            _ if op == "===" && self.m.lang == Lang::Web => Val::Bool(false),
+            _ => Val::Tainted,
         }
     }
 
     fn unary(&mut self, pos: &mut usize, hi: usize) -> Val {
         if self.depth >= MAX_REC {
-            *pos = hi;
-            return Val::Tainted;
+            return self.give_up(*pos, pos, hi);
         }
         self.depth += 1;
         let result = self.unary_inner(pos, hi);
@@ -415,6 +469,9 @@ impl<'m, 'a> Eval<'m, 'a> {
     }
 
     fn unary_inner(&mut self, pos: &mut usize, hi: usize) -> Val {
+        if *pos >= hi {
+            return Val::Tainted;
+        }
         let start = *pos;
         let lang = self.m.lang;
         match self.m.text(start) {
@@ -437,7 +494,10 @@ impl<'m, 'a> Eval<'m, 'a> {
                     other => other,
                 }
             }
-            "&" | "*" | "&&" | "mut" | "+" | "await" | "move" => {
+            t if matches!(t, "+" | "&" | "*" | "&&")
+                || (lang == Lang::Rust && matches!(t, "mut" | "move" | "await"))
+                || (matches!(lang, Lang::Web | Lang::Python) && t == "await") =>
+            {
                 *pos += 1;
                 self.unary(pos, hi)
             }
@@ -448,31 +508,34 @@ impl<'m, 'a> Eval<'m, 'a> {
         }
     }
 
-    fn give_up(&self, _start: usize, pos: &mut usize, hi: usize) -> Val {
+    fn give_up(&mut self, start: usize, pos: &mut usize, hi: usize) -> Val {
         *pos = hi;
-        // Unmodeled syntax (`~0`, `size_of::<u32>()`, `match 1 { ... }`, `new Foo()`) is opaque
-        // (`Val::Tainted`), NEVER an unconstrained caller-chosen `Val::Free`!
+        self.opaque(start, hi)
+    }
+
+    /// Skipping syntax cannot prove that an embedded early return was
+    /// taken or skipped. Only executed subexpressions can decide that.
+    fn opaque(&mut self, lo: usize, hi: usize) -> Val {
+        if self.m.lang == Lang::Rust && (lo..hi).any(|i| self.m.text(i) == "?") {
+            self.try_flow = self.try_flow.then(TryFlow::Unknown);
+        }
         Val::Tainted
     }
 
     fn args(&mut self, open: usize, close: usize) -> Vec<Val> {
         split_commas(&self.m.toks, open + 1, close - 1, false)
             .into_iter()
-            .map(|(a, b)| {
-                let mut sub = self.nested();
-                sub.range(a, b)
-            })
+            .map(|(a, b)| self.subrange(a, b))
             .collect()
     }
 
     fn primary(&mut self, pos: &mut usize, hi: usize) -> Val {
         if self.depth >= MAX_REC {
-            *pos = hi;
-            return Val::Tainted;
+            return self.give_up(*pos, pos, hi);
         }
         let start = *pos;
         let Some(t) = self.m.toks.get(start).copied().filter(|_| start < hi) else {
-            return Val::Free;
+            return Val::Tainted;
         };
         *pos += 1;
         match t.kind {
@@ -511,11 +574,10 @@ impl<'m, 'a> Eval<'m, 'a> {
                 if kind != Num::Real && !is_exact_f64_int(t.text) {
                     return Val::Tainted;
                 }
-                parse_num(t.text).map_or(Val::Tainted, |n| Val::Num(n, kind))
+                parse_num(t.text, self.m.lang).map_or(Val::Tainted, |n| Val::Num(n, kind))
             }
             Kind::Str | Kind::Char => Val::Str(unescape(&t)),
-            Kind::Template if !t.text.contains('{') => Val::Str(unescape(&t)),
-            Kind::Template | Kind::Regex => self.mix(start, start + 1),
+            Kind::Template | Kind::Regex => Val::Tainted,
             Kind::Layout => self.give_up(start, pos, hi),
             Kind::Punct => match t.text {
                 "(" => {
@@ -527,12 +589,9 @@ impl<'m, 'a> Eval<'m, 'a> {
                     if let [(a, b)] = parts[..] {
                         let mut inner = a;
                         let v = self.expr(&mut inner, b, 0);
-                        if inner >= b {
-                            v
-                        } else {
-                            self.fallback(&[&v], a, b)
-                        }
+                        if inner == b { v } else { self.opaque(inner, b) }
                     } else {
+                        self.try_args(start, close);
                         Val::Tainted
                     }
                 }
@@ -548,6 +607,13 @@ impl<'m, 'a> Eval<'m, 'a> {
                             Val::Empty
                         }
                     } else {
+                        if t.text == "[" {
+                            self.try_args(start, close);
+                        } else if self.m.lang == Lang::Rust
+                            && (start + 1..close - 1).any(|k| self.m.text(k) == "?")
+                        {
+                            self.subrange(start + 1, close - 1);
+                        }
                         Val::Tainted
                     }
                 }
@@ -558,15 +624,25 @@ impl<'m, 'a> Eval<'m, 'a> {
     }
 
     fn name(&mut self, name: &'a str, start: usize, pos: &mut usize, hi: usize) -> Val {
-        match name {
-            "true" | "True" => return Val::Bool(true),
-            "false" | "False" => return Val::Bool(false),
-            "nil" | "null" | "None" | "undefined" => return Val::Nil,
-            "NaN" => return Val::Num(f64::NAN, Num::Real),
-            "if" | "match" | "lambda" | "function" | "async" | "unsafe" | "typeof" | "yield" => {
-                return self.conditional(start, pos, hi);
+        if let Some(binding) = self.binding(name) {
+            return binding;
+        }
+        match (self.m.lang, name) {
+            (Lang::Python, "True") | (Lang::Rust | Lang::Go | Lang::Web, "true") => {
+                return Val::Bool(true);
             }
-            "new" | "return" => return self.give_up(start, pos, hi),
+            (Lang::Python, "False") | (Lang::Rust | Lang::Go | Lang::Web, "false") => {
+                return Val::Bool(false);
+            }
+            (Lang::Go, "nil")
+            | (Lang::Python | Lang::Rust, "None")
+            | (Lang::Web, "null" | "undefined") => return Val::Nil,
+            (Lang::Web, "NaN") => return Val::Num(f64::NAN, Num::Real),
+            (Lang::Rust, "if") => return self.conditional(start, pos, hi),
+            (Lang::Rust, "match" | "unsafe")
+            | (Lang::Web, "new" | "function" | "typeof")
+            | (Lang::Python, "lambda")
+            | (_, "return") => return self.give_up(start, pos, hi),
             _ => {}
         }
         // Resolve `a::b::c` and the few namespaces whose functions are modelled.
@@ -581,16 +657,17 @@ impl<'m, 'a> Eval<'m, 'a> {
             *pos += 2;
         }
         let namespace = matches!(name, "Math" | "Number" | "math" | "np" | "numpy");
-        if namespace && self.m.text(*pos) == "." {
+        if *pos + 1 < hi && namespace && self.m.text(*pos) == "." {
             path = true;
             last = self.m.ident(*pos + 1).unwrap_or("");
             *pos += 2;
         }
-        if self.m.text(*pos) == "!"
+        if *pos + 1 < hi
+            && self.m.text(*pos) == "!"
             && self.m.lang == Lang::Rust
             && matches!(self.m.text(*pos + 1), "(" | "[" | "{")
         {
-            let Some(close) = close_of(&self.m.toks, *pos + 1) else {
+            let Some(close) = close_of(&self.m.toks, *pos + 1).filter(|c| *c <= hi) else {
                 return self.give_up(start, pos, hi);
             };
             let empty = last == "vec" && close == *pos + 3;
@@ -598,23 +675,26 @@ impl<'m, 'a> Eval<'m, 'a> {
             return if empty {
                 Val::Empty
             } else {
-                self.mix(start, close)
+                self.opaque(start, close)
             };
         }
-        if self.m.lang == Lang::Go && name == "map" && self.m.text(*pos) == "[" {
+        if *pos < hi && self.m.lang == Lang::Go && name == "map" && self.m.text(*pos) == "[" {
             // `map[K]V{}` is an allocated, empty map; a filled literal is allocated as well.
             let open = block_open(self.m, *pos).filter(|o| *o < hi);
-            let Some(close) = open.and_then(|o| close_of(&self.m.toks, o)) else {
+            let Some(close) = open
+                .and_then(|o| close_of(&self.m.toks, o))
+                .filter(|c| *c <= hi)
+            else {
                 return self.give_up(start, pos, hi);
             };
             *pos = close;
             return if open == Some(close - 2) {
                 Val::EmptyMap
             } else {
-                Val::Free
+                Val::Tainted
             };
         }
-        if self.m.text(*pos) == "(" {
+        if *pos < hi && self.m.text(*pos) == "(" {
             let open = *pos;
             let Some(close) = close_of(&self.m.toks, open).filter(|c| *c <= hi) else {
                 return self.give_up(start, pos, hi);
@@ -625,13 +705,7 @@ impl<'m, 'a> Eval<'m, 'a> {
             }
             let args = self.args(open, close);
             *pos = close;
-            return self.function(name, last, &args).unwrap_or_else(|| {
-                if args.iter().any(|a| matches!(a, Val::Tainted)) {
-                    Val::Tainted
-                } else {
-                    self.mix(start, close)
-                }
-            });
+            return self.function(name, last, &args).unwrap_or(Val::Tainted);
         }
         if path {
             return match (name, last) {
@@ -641,14 +715,7 @@ impl<'m, 'a> Eval<'m, 'a> {
                 _ => Val::Tainted,
             };
         }
-        if let Some(v) = self.env.get(name) {
-            return v.clone();
-        }
-        self.m.consts.get(name).map_or(Val::Free, |c| match c {
-            ConstVal::Int(n) => Val::Num(*n, Num::Int),
-            ConstVal::Real(n) => Val::Num(*n, Num::Real),
-            ConstVal::Opaque => Val::Tainted,
-        })
+        Val::Tainted
     }
 
     /// Rust `if`/`match` in expression position. Other keyword expressions are opaque.
@@ -659,24 +726,27 @@ impl<'m, 'a> Eval<'m, 'a> {
         let Some(chain) = if_chain(self.m, start) else {
             return self.give_up(start, pos, hi);
         };
-        *pos = chain.end.min(hi);
+        if chain.end > hi {
+            return self.give_up(start, pos, hi);
+        }
+        *pos = chain.end;
         for (cond, body) in &chain.branches {
             let taken = match cond {
                 None => Tri::True,
                 Some(c) if (c.0..c.1).any(|k| self.m.text(k) == "let") => Tri::Unknown,
-                Some(c) => truth(&self.nested().range(c.0, c.1), Lang::Rust),
+                Some(c) => truth(&self.subrange(c.0, c.1), Lang::Rust),
             };
             match taken {
                 Tri::True => {
                     let plain = !(body.0..body.1).any(|k| self.m.text(k) == ";");
                     return if plain {
-                        self.nested().range(body.0, body.1)
+                        self.subrange(body.0, body.1)
                     } else {
-                        Val::Tainted
+                        self.opaque(body.0, body.1)
                     };
                 }
                 Tri::False => {}
-                _ => return Val::Tainted,
+                _ => return self.opaque(start, *pos),
             }
         }
         Val::Tainted
@@ -689,14 +759,19 @@ impl<'m, 'a> Eval<'m, 'a> {
             _ => None,
         };
         match name {
-            "Some" | "Ok" | "Box" | "list" | "tuple" | "sorted" | "set" | "reversed" => {
-                if args.is_empty() && matches!(name, "list" | "tuple" | "set") {
-                    Some(Val::Empty)
-                } else {
-                    one.cloned()
+            "Some" | "Ok" if self.m.lang == Lang::Rust => match one? {
+                Val::Nil | Val::Free | Val::Tainted => Some(Val::Tainted),
+                v => Some(v.clone()),
+            },
+            "list" | "tuple" | "sorted" | "set" | "reversed" if self.m.lang == Lang::Python => {
+                match args {
+                    [] if matches!(name, "list" | "tuple" | "set") => Some(Val::Empty),
+                    [Val::Empty | Val::EmptyMap] => Some(Val::Empty),
+                    [Val::Str(s)] if s.is_empty() => Some(Val::Empty),
+                    _ => Some(Val::Tainted),
                 }
             }
-            "dict" if args.is_empty() => Some(Val::EmptyMap),
+            "dict" if args.is_empty() && self.m.lang == Lang::Python => Some(Val::EmptyMap),
             "String" | "str" | "string" => match one {
                 Some(Val::Str(_)) => one.cloned(),
                 None => Some(Val::Str(String::new())),
@@ -737,9 +812,27 @@ impl<'m, 'a> Eval<'m, 'a> {
             "isfinite" | "isFinite" => number(one).map(|(n, _)| Val::Bool(n.is_finite())),
             "float" | "float64" => number(one).map(|(n, _)| Val::Num(n, Num::Real)),
             "float32" => Some(Val::Tainted),
-            "int" | "int64" | "int32" | "uint" | "uint64" | "uint32" => {
-                number(one).map(|(n, _)| Val::Num(n.trunc(), Num::Int))
+            "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "byte" | "rune"
+                if self.m.lang == Lang::Go =>
+            {
+                let (n, k) = number(one)?;
+                if k == Num::Real || n.abs() >= EXACT_LIMIT {
+                    return Some(Val::Tainted);
+                }
+                let n = n as i128;
+                Some(match name {
+                    "int8" => Val::Num((n as i8) as f64, Num::Int),
+                    "int16" => Val::Num((n as i16) as f64, Num::Int),
+                    "int32" | "rune" => Val::Num((n as i32) as f64, Num::Int),
+                    "uint8" | "byte" => Val::Num((n as u8) as f64, Num::Uint),
+                    "uint16" => Val::Num((n as u16) as f64, Num::Uint),
+                    _ => Val::Num((n as u32) as f64, Num::Uint),
+                })
             }
+            "int" | "int64" => number(one).map(|(n, _)| exact_number(n.trunc(), Num::Int)),
+            "uint" | "uint64" => number(one)
+                .filter(|(n, _)| *n >= 0.0)
+                .map(|(n, _)| exact_number(n.trunc(), Num::Uint)),
             "new" if head == "String" => Some(Val::Str(String::new())),
             "new" if matches!(head, "HashMap" | "BTreeMap") => Some(Val::EmptyMap),
             "new" if matches!(head, "Vec" | "HashSet" | "VecDeque") => Some(Val::Empty),
@@ -747,6 +840,11 @@ impl<'m, 'a> Eval<'m, 'a> {
         }
     }
 
+    fn try_args(&mut self, open: usize, close: usize) {
+        if self.m.lang == Lang::Rust && (open + 1..close - 1).any(|k| self.m.text(k) == "?") {
+            self.args(open, close);
+        }
+    }
     fn postfix(&mut self, mut v: Val, start: usize, pos: &mut usize, hi: usize) -> Val {
         while *pos < hi {
             match self.m.text(*pos) {
@@ -767,15 +865,7 @@ impl<'m, 'a> Eval<'m, 'a> {
                         };
                         let args = self.args(open, close);
                         *pos = close;
-                        v = self.method(&v, name, &args).unwrap_or_else(|| {
-                            if matches!(v, Val::Tainted)
-                                || args.iter().any(|a| matches!(a, Val::Tainted))
-                            {
-                                Val::Tainted
-                            } else {
-                                self.mix(start, close)
-                            }
-                        });
+                        v = self.method(&v, name, &args).unwrap_or(Val::Tainted);
                     } else {
                         *pos += 2;
                         v = match (&v, name) {
@@ -785,40 +875,38 @@ impl<'m, 'a> Eval<'m, 'a> {
                             (Val::Empty | Val::EmptyMap, "length" | "size") => {
                                 Val::Num(0.0, Num::Int)
                             }
-                            (Val::Tainted, _) => Val::Tainted,
-                            _ => self.mix(start, *pos),
+                            _ => Val::Tainted,
                         };
                     }
                 }
-                "[" => {
+                "[" | "(" => {
                     let Some(close) = close_of(&self.m.toks, *pos).filter(|c| *c <= hi) else {
                         return self.give_up(start, pos, hi);
                     };
+                    self.try_args(*pos, close);
                     *pos = close;
-                    v = if matches!(v, Val::Tainted) {
-                        Val::Tainted
-                    } else {
-                        self.mix(start, close)
-                    };
+                    v = Val::Tainted;
                 }
-                "(" => {
-                    let Some(close) = close_of(&self.m.toks, *pos).filter(|c| *c <= hi) else {
-                        return self.give_up(start, pos, hi);
+                "?" if self.m.lang == Lang::Rust => {
+                    *pos += 1;
+                    let flow = match v {
+                        Val::Nil => TryFlow::Return,
+                        Val::Tainted | Val::Free => TryFlow::Unknown,
+                        _ => TryFlow::Continue,
                     };
-                    *pos = close;
-                    v = if matches!(v, Val::Tainted) {
-                        Val::Tainted
-                    } else {
-                        self.mix(start, close)
-                    };
+                    self.try_flow = self.try_flow.then(flow);
+                    if flow != TryFlow::Continue {
+                        v = Val::Tainted;
+                    }
                 }
-                "?" if self.m.lang == Lang::Rust => *pos += 1,
                 "!" if self.m.lang == Lang::Web => *pos += 1,
                 "as" if self.m.lang == Lang::Rust => {
+                    if *pos + 1 >= hi {
+                        return self.give_up(start, pos, hi);
+                    }
                     let ty = self.m.ident(*pos + 1).unwrap_or("");
                     *pos += 2;
                     if let Val::Num(n, k) = v {
-                        const EXACT_MAX: f64 = (1u64 << 53) as f64;
                         v = if k == Num::Real {
                             match ty {
                                 "f64" => Val::Num(n, Num::Real),
@@ -850,7 +938,7 @@ impl<'m, 'a> Eval<'m, 'a> {
                                 "u64" | "u128" | "usize" => {
                                     if n.is_nan() || n <= 0.0 {
                                         Val::Num(0.0, Num::Uint)
-                                    } else if n <= EXACT_MAX {
+                                    } else if n < EXACT_LIMIT {
                                         Val::Num(n.trunc(), Num::Uint)
                                     } else {
                                         Val::Tainted
@@ -883,7 +971,7 @@ impl<'m, 'a> Eval<'m, 'a> {
                                 "i64" | "i128" | "isize" => {
                                     if n.is_nan() {
                                         Val::Num(0.0, Num::Int)
-                                    } else if n.abs() <= EXACT_MAX {
+                                    } else if n.abs() < EXACT_LIMIT {
                                         Val::Num(n.trunc(), Num::Int)
                                     } else {
                                         Val::Tainted
@@ -893,7 +981,7 @@ impl<'m, 'a> Eval<'m, 'a> {
                             }
                         } else if ty == "f64" {
                             Val::Num(n, Num::Real)
-                        } else if ty == "f32" || !n.is_finite() || n.abs() > EXACT_MAX {
+                        } else if ty == "f32" || !n.is_finite() || n.abs() >= EXACT_LIMIT {
                             Val::Tainted
                         } else {
                             let iv = n.trunc() as i128;
@@ -915,10 +1003,15 @@ impl<'m, 'a> Eval<'m, 'a> {
                                 _ => Val::Tainted,
                             }
                         };
+                    } else {
+                        v = Val::Tainted;
                     }
                 }
-                "as" if self.m.lang == Lang::Web => {
-                    *pos += 2;
+                "as" | "satisfies" if self.m.lang == Lang::Web => {
+                    let Some(end) = web_type_end(self.m, *pos + 1, hi) else {
+                        return self.give_up(start, pos, hi);
+                    };
+                    *pos = end;
                 }
                 _ => break,
             }
@@ -933,10 +1026,19 @@ impl<'m, 'a> Eval<'m, 'a> {
             Num::Int
         };
         match name {
+            "to_string" | "toString" if args.is_empty() => {
+                return match v {
+                    Val::Str(_) => Some(v.clone()),
+                    Val::Num(n, _) if n.abs() < EXACT_LIMIT && n.fract() == 0.0 => {
+                        Some(Val::Str((*n as i64).to_string()))
+                    }
+                    _ => Some(Val::Tainted),
+                };
+            }
             "as_ref" | "into" if matches!(v, Val::Str(_)) => return None,
             "clone" | "to_owned" | "copied" | "cloned" | "as_ref" | "as_deref" | "as_mut"
             | "into" | "unwrap" | "expect" | "iter" | "into_iter" | "to_vec" | "as_slice"
-            | "collect" | "borrow" | "as_str" | "to_string" | "copy" | "toString"
+            | "collect" | "borrow" | "as_str" | "copy"
                 if !matches!(v, Val::Nil | Val::Free | Val::Tainted) =>
             {
                 return Some(v.clone());
@@ -978,6 +1080,49 @@ impl<'m, 'a> Eval<'m, 'a> {
     }
 }
 
+/// Consume a TypeScript assertion as a type, never as value-level bitwise
+/// operators. A malformed or unbalanced type invalidates the expression.
+fn web_type_end(m: &Module<'_>, mut pos: usize, hi: usize) -> Option<usize> {
+    let mut need_type = true;
+    while pos < hi {
+        match m.text(pos) {
+            "readonly" | "keyof" | "typeof" | "unique" if need_type => pos += 1,
+            "(" | "{" | "[" if need_type || m.text(pos) == "[" => {
+                pos = close_of(&m.toks, pos).filter(|c| *c <= hi)?;
+                need_type = false;
+            }
+            "<" if !need_type => {
+                let mut depth = 1;
+                pos += 1;
+                while pos < hi && depth > 0 {
+                    match m.text(pos) {
+                        "(" | "[" | "{" => {
+                            pos = close_of(&m.toks, pos).filter(|c| *c <= hi)?;
+                            continue;
+                        }
+                        "<" => depth += 1,
+                        ">" => depth -= 1,
+                        _ => {}
+                    }
+                    pos += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+            }
+            "." | "|" | "&" | "=>" if !need_type => {
+                need_type = true;
+                pos += 1;
+            }
+            _ if need_type && matches!(m.toks[pos].kind, Kind::Ident | Kind::Str | Kind::Num) => {
+                pos += 1;
+                need_type = false;
+            }
+            _ => break,
+        }
+    }
+    (!need_type).then_some(pos)
+}
 fn number_method(n: f64, k: Num, name: &str, args: &[Val]) -> Option<Val> {
     let arg = |i: usize| match args.get(i) {
         Some(Val::Num(a, _)) => Some(*a),
@@ -987,7 +1132,7 @@ fn number_method(n: f64, k: Num, name: &str, args: &[Val]) -> Option<Val> {
         if v < 0.0 && k == Num::Uint {
             Val::Nil
         } else {
-            Val::Num(v, k)
+            exact_number(v, k)
         }
     };
     Some(match name {
@@ -1009,7 +1154,7 @@ fn number_method(n: f64, k: Num, name: &str, args: &[Val]) -> Option<Val> {
             Val::Num(n, k)
         }
         "saturating_sub" if k == Num::Uint => Val::Num((n - arg(0)?).max(0.0), k),
-        "saturating_add" => Val::Num(n + arg(0)?, k),
+        "saturating_add" => exact_number(n + arg(0)?, k),
         "checked_sub" => checked(n - arg(0)?),
         "checked_div" | "checked_rem" if arg(0)? == 0.0 => Val::Nil,
         "partial_cmp" if n.is_nan() || arg(0)?.is_nan() => Val::Nil,
@@ -1069,12 +1214,22 @@ pub struct Chain {
 
 fn block_open(m: &Module<'_>, from: usize) -> Option<usize> {
     let mut i = from;
+    // Only genuine Go control headers can span a statement separator.
+    let mut separators = match (m.lang, m.text(from.wrapping_sub(1))) {
+        (Lang::Go, "for") => 2,
+        (Lang::Go, "if" | "switch") => 1,
+        _ => 0,
+    };
     while i < m.toks.len() {
         match m.text(i) {
             "{" if m.lang != Lang::Python || m.toks[i].kind == Kind::Layout => return Some(i),
             "(" | "[" | "{" => i = close_of(&m.toks, i)?,
             "}" | ")" | "]" => return None,
-            ";" if m.lang != Lang::Go => return None,
+            ";" if separators > 0 => {
+                separators -= 1;
+                i += 1;
+            }
+            ";" => return None,
             _ => i += 1,
         }
     }
@@ -1243,6 +1398,9 @@ enum Step {
 
 pub struct Replay<'m, 'a> {
     m: &'m Module<'a>,
+    params: &'m [Param<'a>],
+    /// A loop element supplied by the prototype law after validating the source.
+    element: Option<(usize, &'a str, Val)>,
     site: usize,
     env: Env<'a>,
     tainted: bool,
@@ -1254,152 +1412,282 @@ pub struct Replay<'m, 'a> {
     f32_vars: HashSet<&'a str>,
 }
 
-const EXITS: &[&str] = &[
-    "return",
-    "throw",
-    "raise",
-    "continue",
-    "break",
-    "panic",
-    "bail",
-    "unreachable",
-    "todo",
-    "exit",
-    "Exit",
-    "Fatal",
-    "Fatalf",
-    "abort",
-    "goto",
-];
+fn declaration_modifier(lang: Lang, word: &str) -> bool {
+    matches!(
+        (lang, word),
+        (Lang::Rust, "let" | "mut" | "ref" | "const")
+            | (Lang::Go, "var" | "const")
+            | (Lang::Web, "let" | "var" | "const")
+    )
+}
 
-/// Collect all variables typed or inferred as `f32`/`float32` (in function params or body
-/// declarations) without over-tainting return types (`-> f32`) or RHS casts (`denom as f32`).
+/// Return the operator and first RHS token. Shift assignments are combined
+/// only in expression position, never while consuming an annotation.
+fn assignment_at<'a>(m: &Module<'a>, i: usize, hi: usize) -> Option<(&'a str, usize)> {
+    if i >= hi {
+        return None;
+    }
+    let op = m.text(i);
+    match op {
+        "=" | ":=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | "&&="
+        | "||=" | "??=" | "**=" | "//=" | "&^=" => Some((op, i + 1)),
+        ">" if i + 2 < hi && m.text(i + 1) == ">" => match m.text(i + 2) {
+            "=" => Some((">>=", i + 3)),
+            ">" if m.lang == Lang::Web && i + 3 < hi && m.text(i + 3) == "=" => {
+                Some((">>>=", i + 4))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Names whose storage is written. Index expressions and member selectors
+/// are reads, while a renamed binding inside a pattern is a real target.
+fn target_names<'a>(m: &Module<'a>, (lo, hi): Range) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    let mut i = lo;
+    while i < hi {
+        let prev = m.text(i.wrapping_sub(1));
+        if m.text(i) == "[" && i > lo && (m.ident(i - 1).is_some() || prev == "]") {
+            i = close_of(&m.toks, i).unwrap_or(hi);
+            continue;
+        }
+        if let Some(n) = m.ident(i)
+            && !matches!(prev, "." | "?." | "::")
+            && n != "_"
+            && !declaration_modifier(m.lang, n)
+            && !(i + 1 < hi && matches!(m.text(i + 1), ":" | "{" | "(" | "::"))
+        {
+            names.push(n);
+        }
+        i += 1;
+    }
+    names
+}
+
+/// A write may end after sibling targets and nested patterns. Walk complete
+/// bracket groups so arbitrary index expressions cannot hide a later '='.
+pub(super) fn writes(m: &Module<'_>, i: usize, hi: usize) -> bool {
+    if i >= hi || matches!(m.text(i.wrapping_sub(1)), "." | "?.") {
+        return false;
+    }
+    let next = m.text(i + 1);
+    if matches!(next, "++" | "--") || matches!(m.text(i.wrapping_sub(1)), "++" | "--") {
+        return true;
+    }
+    if next == "."
+        && matches!(
+            m.text(i + 2),
+            "push"
+                | "append"
+                | "extend"
+                | "insert"
+                | "add"
+                | "push_str"
+                | "retain"
+                | "truncate"
+                | "clear"
+                | "pop"
+                | "update"
+                | "remove"
+                | "unshift"
+                | "set"
+        )
+    {
+        return true;
+    }
+    let mut k = i + 1;
+    while k < hi {
+        if assignment_at(m, k, hi).is_some() {
+            return true;
+        }
+        match m.text(k) {
+            "in" | "of" => {
+                return (0..i)
+                    .rev()
+                    .take_while(|&j| !matches!(m.text(j), ";" | "}" | "=" | "if" | "return"))
+                    .any(|j| m.text(j) == "for");
+            }
+            "[" => k = close_of(&m.toks, k).unwrap_or(hi),
+            "," | ")" | "]" | "}" | "." | "_" | "*" | "&" | ":" => k += 1,
+            "(" | "{" if k > i + 1 && matches!(m.text(k - 1), "," | ":") => {
+                k = close_of(&m.toks, k).unwrap_or(hi);
+            }
+            _ if m.ident(k).is_some()
+                && matches!(m.text(k - 1), "," | "." | ":" | "*" | "&" | "mut" | "ref") =>
+            {
+                k += 1
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Seed explicitly single-precision bindings and propagate constraints
+/// through the local dependency graph until no new name is discovered.
+/// Casts constrain their destination only. A bare copy unifies both ends.
 fn collect_f32_vars<'a>(m: &Module<'a>, body: Range) -> HashSet<&'a str> {
     let mut out = HashSet::new();
-    let push_binding_idents = |lo: usize, hi: usize, out: &mut HashSet<&'a str>| {
-        for j in lo..hi {
-            if let Some(name) = m.ident(j)
-                && !is_keyword(name)
-                && !matches!(
-                    name,
-                    "f32" | "float32" | "mut" | "ref" | "let" | "var" | "const"
-                )
-                && name.starts_with(|c: char| c.is_lowercase() || c == '_')
-                && name != "_"
-            {
-                out.insert(name);
-            }
-        }
-    };
-    // 1. Function parameters: check `f.params` directly AND Go shared-type params `func F(x, y float32)`.
-    if let Some(f) = m.funcs.iter().find(|f| f.body == body) {
+    if !matches!(m.lang, Lang::Go | Lang::Rust) {
+        return out;
+    }
+    let f = m.funcs.iter().find(|f| f.body == body);
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    let ty32 = |i| matches!(m.text(i), "f32" | "float32");
+    if let Some(f) = f {
         for p in &f.params {
-            if p.ty.contains("f32") || p.ty.contains("float32") {
+            if p.ty
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|s| matches!(s, "f32" | "float32"))
+            {
                 out.insert(p.name);
             }
         }
         if m.lang == Lang::Go
-            && let Some(open_p) = (f.sig..body.0).find(|&k| m.text(k) == "(")
-            && let Some(close_p) = close_of(&m.toks, open_p)
+            && let Some(open) = (f.sig..body.0).find(|&i| m.text(i) == "(")
+            && let Some(ret) = close_of(&m.toks, open)
+            && m.text(ret) == "("
+            && let Some(end) = close_of(&m.toks, ret)
         {
-            for (a, b) in split_commas(&m.toks, open_p + 1, close_p - 1, false) {
-                if (a..b).any(|k| m.text(k) == "float32") {
-                    push_binding_idents(a, b, &mut out);
+            let mut single = false;
+            for (a, b) in split_commas(&m.toks, ret + 1, end - 1, false)
+                .into_iter()
+                .rev()
+            {
+                if b > a + 1 {
+                    single = (a + 1..b).any(ty32);
                 }
-            }
-            // In Go `func F(x, y float32)`, `split_commas` separates `x` and `y float32`:
-            // propagate `float32` backwards across untyped comma-separated sibling params!
-            let parts = split_commas(&m.toks, open_p + 1, close_p - 1, false);
-            for idx in (0..parts.len()).rev() {
-                let (a, b) = parts[idx];
-                if (a..b).any(|k| m.text(k) == "float32") {
-                    let mut back = idx;
-                    while back > 0 {
-                        back -= 1;
-                        let (pa, pb) = parts[back];
-                        if pb - pa == 1 && m.ident(pa).is_some() {
-                            push_binding_idents(pa, pb, &mut out);
-                        } else {
-                            break;
-                        }
-                    }
+                if single && let Some(name) = m.ident(a) {
+                    out.insert(name);
                 }
             }
         }
     }
-    // 2. Body declarations: scan statement by statement (`;` / `{` / `}`), separating LHS vs RHS so
-    // `let y = denom as f32;` taints ONLY `y` (never `denom`), and `let Some(mut x): Option<f32> = ...`
-    // or `var x, y float32` taints ONLY LHS bindings!
+    let returning_f32 = m.lang == Lang::Rust && f.is_some_and(|f| f.ret == "f32");
+    let returns_single: HashSet<_> = m
+        .funcs
+        .iter()
+        .filter(|f| matches!(f.ret.as_str(), "f32" | "float32"))
+        .map(|f| f.name)
+        .collect();
     let hi = body.1.min(m.toks.len());
-    let mut i = body.0;
-    while i < hi {
-        let mut end = i;
-        let mut depth = 0i32;
-        while end < hi {
-            match m.text(end) {
-                "(" | "[" => depth += 1,
-                ")" | "]" => depth = (depth - 1).max(0),
-                "{" | "}" if depth == 0 => break,
-                ";" if depth == 0 => break,
-                _ => {}
+    for i in body.0..hi {
+        if returning_f32 && let Some(n) = m.ident(i) {
+            let (mut start, mut end) = (i, i + 1);
+            while start > body.0
+                && end < hi
+                && m.text(start - 1) == "("
+                && close_of(&m.toks, start - 1) == Some(end + 1)
+            {
+                start -= 1;
+                end += 1;
             }
-            end += 1;
-        }
-        if end > i {
-            let mut eq = i;
-            let mut d = 0i32;
-            while eq < end {
-                match m.text(eq) {
-                    "(" | "[" | "{" => d += 1,
-                    ")" | "]" | "}" => d = (d - 1).max(0),
-                    "=" | ":=" if d == 0 => break,
-                    _ => {}
-                }
-                eq += 1;
-            }
-            let lhs_lo = i;
-            let lhs_hi = eq.min(end);
-            let is_decl = matches!(m.text(lhs_lo), "let" | "var" | "const")
-                || (eq < end && m.text(eq) == ":=");
-            if is_decl {
-                let lhs_has_f32 = (lhs_lo..lhs_hi).any(|k| matches!(m.text(k), "f32" | "float32"));
-                let rhs_has_f32 = eq < end
-                    && (eq + 1..end).any(|k| {
-                        let t = &m.toks[k];
-                        (t.kind == Kind::Num && {
-                            let c = t.text.replace('_', "");
-                            !(c.starts_with("0x") || c.starts_with("0X")) && c.ends_with("f32")
-                        }) || (t.text == "as" && m.text(k + 1) == "f32")
-                            || (t.text == "float32" && m.text(k + 1) == "(")
-                    });
-                if lhs_has_f32 || rhs_has_f32 {
-                    let colon = {
-                        let mut cd = 0i32;
-                        (lhs_lo..lhs_hi).find(|&k| {
-                            match m.text(k) {
-                                "(" | "[" | "{" | "<" => cd += 1,
-                                ")" | "]" | "}" | ">" => cd = (cd - 1).max(0),
-                                ":" if cd == 0 => return true,
-                                _ => {}
-                            }
-                            false
-                        })
-                    };
-                    let bind_hi = colon.unwrap_or(lhs_hi);
-                    push_binding_idents(lhs_lo, bind_hi, &mut out);
-                }
+            let prev = m.text(start.wrapping_sub(1));
+            if (prev == "return" && matches!(m.text(end), ";" | "}"))
+                || (end == hi && matches!(prev, ";" | "{" | "}"))
+            {
+                out.insert(n);
             }
         }
-        i = end + 1;
+        let decl = matches!(
+            (m.lang, m.text(i)),
+            (Lang::Rust, "let" | "const") | (Lang::Go, "var" | "const")
+        );
+        // A declaration may be uninitialized. Later assignments constrain
+        // the same storage, so they participate in the same fixed point.
+        let write = m.ident(i).is_some()
+            && matches!(m.text(i + 1), "=" | ":=")
+            && (i == body.0 || matches!(m.text(i.wrapping_sub(1)), ";" | "{" | "}"));
+        if !decl && !write {
+            continue;
+        }
+        let lo = i + usize::from(decl);
+        let mut eq = lo;
+        let mut colon = None;
+        while eq < hi && !matches!(m.text(eq), "=" | ":=" | ";" | "}") {
+            match m.text(eq) {
+                "(" | "[" | "{" => eq = close_of(&m.toks, eq).unwrap_or(hi).min(hi),
+                ":" => {
+                    colon = Some(eq);
+                    eq += 1;
+                }
+                _ => eq += 1,
+            }
+        }
+        let binds = target_names(m, (lo, colon.unwrap_or(eq)));
+        if (lo..eq).any(ty32) {
+            out.extend(binds.iter().copied());
+        }
+        if eq >= hi || !matches!(m.text(eq), "=" | ":=") {
+            continue;
+        }
+        let rhs = eq + 1;
+        let end = statement_end(m, rhs, hi);
+        let single = (rhs..end).any(|k| {
+            let t = &m.toks[k];
+            (t.kind == Kind::Num
+                && !t.text.starts_with("0x")
+                && !t.text.starts_with("0X")
+                && t.text.ends_with("f32"))
+                || (m.text(k) == "as" && m.text(k + 1) == "f32")
+                || (m.text(k) == "f32" && m.text(k + 1) == "::")
+                || (m.text(k) == "float32" && m.text(k + 1) == "(")
+                || (m.text(k + 1) == "(" && returns_single.contains(m.text(k)))
+        });
+        if single {
+            out.extend(binds.iter().copied());
+        }
+        for j in rhs..end {
+            if let Some(source) = m.ident(j)
+                && m.text(j.wrapping_sub(1)) != "."
+            {
+                edges
+                    .entry(source)
+                    .or_default()
+                    .extend(binds.iter().copied());
+                if rhs + 1 == end
+                    && let [dest] = binds.as_slice()
+                {
+                    edges.entry(dest).or_default().push(source);
+                }
+            }
+        }
+    }
+    let mut work: Vec<_> = out.iter().copied().collect();
+    while let Some(source) = work.pop() {
+        if let Some(targets) = edges.remove(source) {
+            for dest in targets {
+                if out.insert(dest) {
+                    work.push(dest);
+                }
+            }
+        }
     }
     out
 }
 
 /// Replay `env` from the start of a function body to `site`.
 pub fn replay<'a>(m: &Module<'a>, body: Range, site: usize, env: Env<'a>) -> Arrival<'a> {
+    replay_with_element(m, body, site, env, None)
+}
+
+pub(super) fn replay_with_element<'a>(
+    m: &Module<'a>,
+    body: Range,
+    site: usize,
+    env: Env<'a>,
+    element: Option<(usize, &'a str, Val)>,
+) -> Arrival<'a> {
+    let params = m
+        .func_at(site)
+        .map_or(&[][..], |i| m.funcs[i].params.as_slice());
     let f32_vars = collect_f32_vars(m, body);
     let mut r = Replay {
         m,
+        params,
+        element,
         site,
         env,
         tainted: false,
@@ -1433,8 +1721,33 @@ impl<'a> Replay<'_, 'a> {
         self.m.toks.get(i).map_or(0, |t| t.line)
     }
 
+    fn evaluator(&self) -> Eval<'_, 'a> {
+        Eval::new(self.m, &self.env, self.params)
+    }
+
     fn eval(&self, r: Range) -> Val {
-        Eval::new(self.m, &self.env).range(r.0, r.1)
+        self.evaluator().range(r.0, r.1)
+    }
+
+    /// Evaluate an executed expression, keeping a possible early return
+    /// distinct from a known one even when the result is discarded.
+    fn eval_effect(&mut self, r: Range) -> Result<Val, Step> {
+        let mut eval = self.evaluator();
+        let v = eval.range(r.0, r.1);
+        match eval.try_flow {
+            TryFlow::Return => return Err(Step::Blocked(self.line(r.0))),
+            TryFlow::Unknown => self.tainted = true,
+            TryFlow::Continue => {}
+        }
+        Ok(v)
+    }
+
+    fn check_try(&mut self, r: Range) -> Option<Step> {
+        if self.m.lang == Lang::Rust && (r.0..r.1).any(|i| self.m.text(i) == "?") {
+            self.eval_effect(r).err()
+        } else {
+            None
+        }
     }
 
     fn set(&mut self, name: &'a str, v: Val) {
@@ -1443,11 +1756,7 @@ impl<'a> Replay<'_, 'a> {
         } else {
             v
         };
-        if v == Val::Free {
-            self.env.remove(name);
-        } else {
-            self.env.insert(name, v);
-        }
+        self.env.insert(name, v);
     }
 
     /// Block-scoped declaration: remember any outer binding so exiting the block restores it.
@@ -1488,19 +1797,66 @@ impl<'a> Replay<'_, 'a> {
         step
     }
 
-    fn is_exit_ident(t: &str) -> bool {
-        EXITS.contains(&t)
-            || matches!(
-                t,
-                "assert"
-                    | "debug_assert"
-                    | "assert_eq"
-                    | "debug_assert_eq"
-                    | "assert_ne"
-                    | "debug_assert_ne"
-                    | "ensure"
-                    | "invariant"
-            )
+    /// Only syntax and known terminating calls of this language can block
+    /// replay. An identically spelled variable is not an exit.
+    fn exits_at(&self, i: usize) -> bool {
+        let word = self.m.text(i);
+        let next = self.m.text(i + 1);
+        if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.") {
+            return false;
+        }
+        if matches!(word, "return" | "continue" | "break") {
+            return true;
+        }
+        let member = self.m.text(i + 2);
+        match self.m.lang {
+            Lang::Rust => {
+                (next == "!" && matches!(word, "panic" | "bail" | "unreachable" | "todo"))
+                    || (next == "(" && matches!(word, "exit" | "abort"))
+                    || (next == "::" && word == "process" && matches!(member, "exit" | "abort"))
+                    || (word == "std"
+                        && next == "::"
+                        && member == "process"
+                        && self.m.text(i + 3) == "::"
+                        && matches!(self.m.text(i + 4), "exit" | "abort"))
+            }
+            Lang::Go => {
+                word == "goto"
+                    || (word == "panic" && next == "(")
+                    || (next == "."
+                        && matches!((word, member), ("os", "Exit") | ("log", "Fatal" | "Fatalf")))
+            }
+            Lang::Web => word == "throw" || (word == "process" && next == "." && member == "exit"),
+            Lang::Python => {
+                word == "raise"
+                    || (word == "exit" && next == "(")
+                    || (word == "sys" && next == "." && member == "exit")
+            }
+        }
+    }
+
+    fn assertion_at(&self, i: usize) -> bool {
+        match self.m.lang {
+            Lang::Python => self.m.text(i) == "assert",
+            Lang::Rust => {
+                self.m.text(i + 1) == "!"
+                    && matches!(
+                        self.m.text(i),
+                        "assert"
+                            | "debug_assert"
+                            | "assert_eq"
+                            | "debug_assert_eq"
+                            | "assert_ne"
+                            | "debug_assert_ne"
+                            | "ensure"
+                            | "invariant"
+                    )
+            }
+            Lang::Web => {
+                self.m.text(i + 1) == "(" && matches!(self.m.text(i), "assert" | "invariant")
+            }
+            Lang::Go => false,
+        }
     }
 
     /// Track free variables constrained by skipped/required `Tri::Free` guards.
@@ -1512,32 +1868,14 @@ impl<'a> Replay<'_, 'a> {
     /// Deduplicate all free variable names across a single guard/switch/assertion before checking
     /// against prior `free_assumptions`, avoiding false self-taint across arms or operands.
     fn record_free_guard_many(&mut self, ranges: &[Range]) {
-        let mut names = Vec::new();
-        for &c in ranges {
-            for i in c.0..c.1.min(self.m.toks.len()) {
-                let Some(name) = self.m.ident(i) else {
-                    continue;
-                };
-                if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
-                    || self.env.contains_key(name)
-                    || is_keyword(name)
-                    || matches!(
-                        name,
-                        "true" | "false" | "True" | "False" | "None" | "nil" | "null" | "undefined"
-                    )
-                {
-                    continue;
-                }
-                if !names.contains(&name) {
-                    names.push(name);
-                }
+        for name in ranges
+            .iter()
+            .flat_map(|&r| self.free_idents_in(r))
+            .collect::<HashSet<_>>()
+        {
+            if !self.free_assumptions.insert(name) {
+                self.tainted = true;
             }
-        }
-        if names.iter().any(|n| self.free_assumptions.contains(n)) {
-            self.tainted = true;
-        }
-        for n in names {
-            self.free_assumptions.insert(n);
         }
     }
 
@@ -1585,19 +1923,31 @@ impl<'a> Replay<'_, 'a> {
     }
 
     fn free_idents_in(&self, sub: Range) -> Vec<&'a str> {
-        (sub.0..sub.1.min(self.m.toks.len()))
-            .filter_map(|i| {
-                let n = self.m.ident(i)?;
-                if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
-                    || self.env.contains_key(n)
-                    || self.m.consts.contains_key(n)
-                    || is_keyword(n)
-                {
-                    return None;
+        let mut free = Vec::new();
+        for i in sub.0..sub.1.min(self.m.toks.len()) {
+            let Some(n) = self.m.ident(i) else {
+                continue;
+            };
+            if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.") {
+                continue;
+            }
+            match self.env.get(n) {
+                Some(Val::Free) => {
+                    // A Free local is an alias, never a fresh independent input.
+                    // Its source can be any still-free parameter.
+                    free.push(n);
+                    free.extend(
+                        self.params
+                            .iter()
+                            .filter(|p| !self.env.contains_key(p.name))
+                            .map(|p| p.name),
+                    );
                 }
-                Some(n)
-            })
-            .collect()
+                None if self.params.iter().any(|p| p.name == n) => free.push(n),
+                _ => {}
+            }
+        }
+        free
     }
 
     /// Detect comparisons or correlated compound clauses with overlapping free variables
@@ -1617,6 +1967,35 @@ impl<'a> Replay<'_, 'a> {
         }
         if r.0 >= r.1 {
             return false;
+        }
+        // A middle term of a Python comparison chain participates twice.
+        // Branches of a ternary or bitwise boolean operation also share one
+        // assignment, even though neither side short-circuits.
+        let mut nesting = 0usize;
+        let mut comparisons = 0;
+        for i in r.0..r.1 {
+            match self.m.text(i) {
+                "(" | "[" | "{" => nesting += 1,
+                ")" | "]" | "}" => nesting = nesting.saturating_sub(1),
+                _ if nesting != 0 => {}
+                "?" | "if" | "|" | "&" | "^" => {
+                    let lhs = self.free_idents_in((r.0, i));
+                    let rhs = self.free_idents_in((i + 1, r.1));
+                    if lhs.iter().any(|n| rhs.contains(n)) {
+                        return true;
+                    }
+                }
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "is"
+                    if self.m.lang == Lang::Python =>
+                {
+                    comparisons += 1;
+                    if comparisons > 1 && !self.free_idents_in(r).is_empty() {
+                        return true;
+                    }
+                }
+                "and" | "or" => comparisons = 0,
+                _ => {}
+            }
         }
         // Scan low-precedence logical operators BEFORE stripping leading `!`/`not` so
         // `!flag() || tag == tag` parses as `(!flag()) || (tag == tag)`, NOT `!(flag() || tag == tag)`!
@@ -1694,6 +2073,9 @@ impl<'a> Replay<'_, 'a> {
     }
 
     fn require(&mut self, r: Range, want: bool) -> Option<Step> {
+        if let Some(step) = self.check_try(r) {
+            return Some(step);
+        }
         let t = self.condition(r);
         match (if want { t } else { not(t) }, r) {
             (Tri::False, r) => Some(Step::Blocked(self.line(r.0))),
@@ -1894,7 +2276,7 @@ impl<'a> Replay<'_, 'a> {
                     Lang::Rust => txt == "fn" && self.m.ident(i + 1).is_some(),
                     Lang::Python => matches!(txt, "def" | "class"),
                     Lang::Web => matches!(txt, "function" | "class"),
-                    Lang::Go => txt == "func",
+                    Lang::Go => txt == "func" && self.m.text(i + 1) == "(",
                 };
             if is_nested_fn
                 && let Some(open) = block_open(self.m, i + 1)
@@ -1914,7 +2296,8 @@ impl<'a> Replay<'_, 'a> {
                 i = close;
                 continue;
             }
-            if self.m.ident(i).is_some_and(Self::is_exit_ident) {
+            if self.exits_at(i) || self.assertion_at(i) || (self.m.lang == Lang::Rust && txt == "?")
+            {
                 return true;
             }
             i += 1;
@@ -1926,63 +2309,12 @@ impl<'a> Replay<'_, 'a> {
     fn taint_writes(&mut self, r: Range) {
         for i in r.0..r.1 {
             if let Some(name) = self.m.ident(i)
-                && self.env.contains_key(name)
-                && !matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
-                && self.writes(i)
+                && writes(self.m, i, r.1)
             {
                 self.env.insert(name, Val::Tainted);
             }
         }
     }
-
-    fn writes(&self, i: usize) -> bool {
-        match self.m.text(i + 1) {
-            "=" | ":=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>="
-            | ">>>=" | "&&=" | "||=" | "??=" | "**=" | "//=" | "&^=" | "++" | "--" => true,
-            "." => matches!(
-                self.m.text(i + 2),
-                "push"
-                    | "append"
-                    | "extend"
-                    | "insert"
-                    | "add"
-                    | "push_str"
-                    | "retain"
-                    | "truncate"
-                    | "clear"
-                    | "pop"
-                    | "update"
-                    | "remove"
-                    | "unshift"
-                    | "set"
-            ),
-            "[" => close_of(&self.m.toks, i + 1).is_some_and(|c| self.m.text(c) == "="),
-            _ => {
-                // Multi-target / destructuring assignment LHS: `d, _ = 1, 0`, `(d, (x, y)) = ...`,
-                // `d, s[0] = 1, 2`, `d, obj.x = 1, 2`
-                let mut k = i + 1;
-                let lim = (i + 24).min(self.m.toks.len());
-                while k < lim {
-                    let t = self.m.text(k);
-                    if matches!(t, "=" | ":=") {
-                        return true;
-                    }
-                    if matches!(
-                        t,
-                        "," | "(" | ")" | "[" | "]" | "{" | "}" | "." | "_" | "*" | "&" | ":"
-                    ) || self.m.ident(k).is_some()
-                        || self.m.toks[k].kind == Kind::Num
-                    {
-                        k += 1;
-                    } else {
-                        break;
-                    }
-                }
-                false
-            }
-        }
-    }
-
     fn walk(&mut self, lo: usize, hi: usize) -> Step {
         if self.depth >= MAX_REC {
             self.tainted = true;
@@ -2001,6 +2333,13 @@ impl<'a> Replay<'_, 'a> {
                 return Step::Arrived;
             }
             let head = self.m.text(i);
+            if matches!(self.m.lang, Lang::Go | Lang::Web)
+                && self.m.ident(i).is_some()
+                && self.m.text(i + 1) == ":"
+            {
+                i += 2;
+                continue;
+            }
             match head {
                 ";" | "," | "}" => {
                     i += 1;
@@ -2016,7 +2355,12 @@ impl<'a> Replay<'_, 'a> {
                         continue;
                     }
                 }
-                "match" | "switch" if self.m.lang != Lang::Python => {
+                "match" | "switch"
+                    if matches!(
+                        (self.m.lang, head),
+                        (Lang::Rust, "match") | (Lang::Web | Lang::Go, "switch")
+                    ) =>
+                {
                     if let Some((step, end)) = self.switch(i) {
                         if step != Step::Passed {
                             return step;
@@ -2025,7 +2369,11 @@ impl<'a> Replay<'_, 'a> {
                         continue;
                     }
                 }
-                "for" | "while" | "loop" => {
+                "for" | "while" | "loop"
+                    if head == "for"
+                        || (head == "while" && self.m.lang != Lang::Go)
+                        || (head == "loop" && self.m.lang == Lang::Rust) =>
+                {
                     if let Some((step, end)) = self.repeat(i) {
                         if step != Step::Passed {
                             return step;
@@ -2068,7 +2416,15 @@ impl<'a> Replay<'_, 'a> {
                         continue;
                     }
                 }
-                "{" | "unsafe" | "try" | "finally" | "with" | "except" | "catch" | "do" => {
+                _ if head == "{"
+                    || matches!(
+                        (self.m.lang, head),
+                        (Lang::Rust, "unsafe")
+                            | (Lang::Web, "do")
+                            | (Lang::Web | Lang::Python, "try" | "catch" | "finally")
+                            | (Lang::Python, "with" | "except")
+                    ) =>
+                {
                     if let Some(open) = block_open(self.m, i)
                         && let Some(close) = close_of(&self.m.toks, open)
                         && close <= hi
@@ -2169,6 +2525,9 @@ impl<'a> Replay<'_, 'a> {
         let Some(c) = cond else {
             return self.walk_scoped(body.0, body.1);
         };
+        if let Some(step) = self.check_try(*c) {
+            return step;
+        }
         let saved = self.env.clone();
         self.push_scope();
         match self.condition(*c) {
@@ -2432,6 +2791,9 @@ impl<'a> Replay<'_, 'a> {
         } else {
             switch_arms(self.m, open + 1, close - 1)
         };
+        if let Some(step) = self.check_try(subject) {
+            return Some((step, close));
+        }
         let value = (subject.0 < subject.1).then(|| self.eval(subject));
         let inside = self.has((open, close));
         let mut falling = false;
@@ -2538,10 +2900,8 @@ impl<'a> Replay<'_, 'a> {
                     self.pop_scope();
                     return Some((Step::Blocked(self.line(arm.head.0)), close));
                 }
-                if (self.m.lang == Lang::Web || go_fall)
-                    && hit != Tri::False
-                    && !self.exits(arm.body)
-                {
+                // An earlier conditional return does not exclude fallthrough.
+                if (self.m.lang == Lang::Web || go_fall) && hit != Tri::False {
                     maybe_fall = true;
                 }
             } else if hit == Tri::True {
@@ -2553,7 +2913,7 @@ impl<'a> Replay<'_, 'a> {
                     falling = true;
                     continue;
                 }
-                let has_break = (arm.body.0..arm.body.1).any(|k| self.m.text(k) == "break");
+                let has_break = self.local_break(arm.body);
                 let has_ret = self.returns(arm.body);
                 let left = !rust && matches!(step, Step::Blocked(_)) && has_break && !has_ret;
                 if left {
@@ -2604,7 +2964,7 @@ impl<'a> Replay<'_, 'a> {
                 let was_tainted = self.tainted;
                 self.tainted = false;
                 let mut cur_step = self.walk(arm.body.0, arm.body.1);
-                let mut arm_has_break = (arm.body.0..arm.body.1).any(|k| self.m.text(k) == "break");
+                let mut arm_has_break = self.local_break(arm.body);
                 let mut arm_has_ret = self.returns(arm.body);
                 let mut arm_left =
                     !rust && matches!(cur_step, Step::Blocked(_)) && arm_has_break && !arm_has_ret;
@@ -2617,8 +2977,7 @@ impl<'a> Replay<'_, 'a> {
                         let mut escaped = true;
                         for next_arm in &arms[arm_idx + 1..] {
                             cur_step = self.walk(next_arm.body.0, next_arm.body.1);
-                            arm_has_break = (next_arm.body.0..next_arm.body.1)
-                                .any(|k| self.m.text(k) == "break");
+                            arm_has_break = self.local_break(next_arm.body);
                             arm_has_ret = self.returns(next_arm.body);
                             arm_left = matches!(cur_step, Step::Blocked(_))
                                 && arm_has_break
@@ -2680,7 +3039,8 @@ impl<'a> Replay<'_, 'a> {
         }
         // Exhaustive `match` (Rust) or exhaustive boolean `switch` (`case true` + `case false`):
         // if no arm passed cleanly, either taint or block!
-        let exhaustive = rust || (seen_true_arm && seen_false_arm);
+        let exhaustive =
+            rust || (seen_true_arm && seen_false_arm && self.strict_bool(subject, value.as_ref()));
         if exhaustive && (any_arm_free || any_unknown_arm) && !free_passed_clean {
             if free_passed_tainted || any_free_tainted || any_unknown_arm {
                 self.tainted = true;
@@ -2691,11 +3051,55 @@ impl<'a> Replay<'_, 'a> {
         Some((Step::Passed, close))
     }
 
+    fn strict_bool(&self, mut subject: Range, value: Option<&Val>) -> bool {
+        if matches!(value, Some(Val::Bool(_))) {
+            return true;
+        }
+        while subject.0 < subject.1
+            && self.m.text(subject.0) == "("
+            && close_of(&self.m.toks, subject.0) == Some(subject.1)
+        {
+            subject = (subject.0 + 1, subject.1 - 1);
+        }
+        if subject.0 + 1 == subject.1 {
+            return self.params.iter().any(|p| {
+                p.name == self.m.text(subject.0)
+                    && p.class == super::Ty::Bool
+                    && !p.optional
+                    && !self.env.contains_key(p.name)
+            });
+        }
+        // Only the outer expression determines the result type. For
+        // example, a comparison inside a call or a JS disjunction does not.
+        if value != Some(&Val::Free) {
+            return false;
+        }
+        let mut boolean = self.m.text(subject.0) == "!";
+        let mut i = subject.0;
+        while i < subject.1 {
+            match self.m.text(i) {
+                "(" | "[" | "{" => {
+                    i = close_of(&self.m.toks, i).unwrap_or(subject.1);
+                    continue;
+                }
+                "&&" | "||" | "??" | "?" | ":" | "," | "=>" | "=" => return false,
+                "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" => boolean = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        boolean
+    }
+
+    fn local_break(&self, r: Range) -> bool {
+        (r.0..r.1)
+            .any(|k| self.m.text(k) == "break" && (k + 1 >= r.1 || self.m.ident(k + 1).is_none()))
+    }
+
     fn returns(&self, r: Range) -> bool {
         (r.0..r.1).any(|i| {
-            self.m
-                .ident(i)
-                .is_some_and(|t| Self::is_exit_ident(t) && t != "break")
+            (self.exits_at(i) || self.assertion_at(i))
+                && (self.m.text(i) != "break" || (i + 1 < r.1 && self.m.ident(i + 1).is_some()))
         })
     }
 
@@ -2712,7 +3116,7 @@ impl<'a> Replay<'_, 'a> {
         let mut best = Tri::False;
         for (a, b) in split_commas(&self.m.toks, arm.head.0, arm.head.1, false) {
             let label = self.eval((a, b));
-            let same = Eval::new(self.m, &self.env).equal("==", &label, v, a, b);
+            let same = self.evaluator().equal("==", &label, v, a, b);
             match truth(&same, Lang::Rust) {
                 Tri::True => return Tri::True,
                 Tri::False => {}
@@ -2785,6 +3189,11 @@ impl<'a> Replay<'_, 'a> {
                     self.declare(name, bound.clone());
                 }
             }
+            if let Some((loop_at, name, v)) = &self.element
+                && *loop_at == at
+            {
+                self.declare(name, v.clone());
+            }
             let prev_loop = self.in_loop;
             self.in_loop = true;
             let step = self.walk(body.0, body.1);
@@ -2831,26 +3240,12 @@ impl<'a> Replay<'_, 'a> {
             self.tainted = true;
             return None;
         }
-        if self.m.ident(lo).is_some_and(|t| EXITS.contains(&t)) {
-            let macro_or_call = matches!(self.m.text(lo + 1), "!" | "(");
-            let keyword = matches!(
-                head,
-                "return" | "throw" | "raise" | "continue" | "break" | "goto"
-            );
-            if keyword || macro_or_call {
-                return Some(Step::Blocked(self.line(lo)));
-            }
-        }
-        if matches!(self.m.text(lo + 1), "." | "::")
-            && matches!(
-                self.m.text(lo + 2),
-                "exit" | "Exit" | "Fatal" | "Fatalf" | "process"
-            )
-        {
+        if self.exits_at(lo) {
             return Some(Step::Blocked(self.line(lo)));
         }
-        let assertion = matches!(head, "assert" | "debug_assert" | "ensure" | "invariant");
-        if assertion {
+        if self.assertion_at(lo)
+            && matches!(head, "assert" | "debug_assert" | "ensure" | "invariant")
+        {
             let open = lo + 1 + usize::from(self.m.text(lo + 1) == "!");
             let range = if self.m.lang == Lang::Python {
                 (lo + 1, hi)
@@ -2861,20 +3256,21 @@ impl<'a> Replay<'_, 'a> {
             let first = split_commas(&self.m.toks, range.0, range.1, false);
             return first.first().and_then(|c| self.require(*c, true));
         }
-        if matches!(
-            head,
-            "assert_ne" | "assert_eq" | "debug_assert_ne" | "debug_assert_eq"
-        ) {
+        if self.assertion_at(lo)
+            && matches!(
+                head,
+                "assert_ne" | "assert_eq" | "debug_assert_ne" | "debug_assert_eq"
+            )
+        {
             let close = close_of(&self.m.toks, lo + 2)?;
             let parts = split_commas(&self.m.toks, lo + 3, close - 1, false);
             if let [a, b, ..] = parts[..] {
-                let same = Eval::new(self.m, &self.env).equal(
-                    "==",
-                    &self.eval(a),
-                    &self.eval(b),
-                    a.0,
-                    b.1,
-                );
+                if let Some(step) = self.check_try(a).or_else(|| self.check_try(b)) {
+                    return Some(step);
+                }
+                let same = self
+                    .evaluator()
+                    .equal("==", &self.eval(a), &self.eval(b), a.0, b.1);
                 let t = truth(&same, Lang::Rust);
                 let ok = if matches!(head, "assert_eq" | "debug_assert_eq") {
                     t
@@ -2891,22 +3287,8 @@ impl<'a> Replay<'_, 'a> {
                     } else {
                         // Overlapping free vars between operands (e.g. `assert_ne!(tag, tag)` or
                         // `assert_eq!(tag, tag + 1)`) may be unsatisfiable — taint conservatively!
-                        let free_in = |r: Range| -> Vec<&'a str> {
-                            (r.0..r.1.min(self.m.toks.len()))
-                                .filter_map(|i| {
-                                    let n = self.m.ident(i)?;
-                                    if matches!(self.m.text(i.wrapping_sub(1)), "." | "?.")
-                                        || self.env.contains_key(n)
-                                        || is_keyword(n)
-                                    {
-                                        return None;
-                                    }
-                                    Some(n)
-                                })
-                                .collect()
-                        };
-                        let fa = free_in(a);
-                        let fb = free_in(b);
+                        let fa = self.free_idents_in(a);
+                        let fb = self.free_idents_in(b);
                         if fa.iter().any(|n| fb.contains(n)) {
                             self.tainted = true;
                         }
@@ -2924,7 +3306,7 @@ impl<'a> Replay<'_, 'a> {
     fn assign(&mut self, (lo, hi): Range) -> Option<Step> {
         let mut start = lo;
         let mut block_decl = false;
-        while start < hi && matches!(self.m.text(start), "let" | "mut" | "const" | "var" | "ref") {
+        while start < hi && declaration_modifier(self.m.lang, self.m.text(start)) {
             if matches!(self.m.text(start), "let" | "const")
                 || (self.m.lang == Lang::Go && self.m.text(start) == "var")
             {
@@ -2933,35 +3315,29 @@ impl<'a> Replay<'_, 'a> {
             start += 1;
         }
         let mut eq = start;
-        while eq < hi
-            && !matches!(
-                self.m.text(eq),
-                "=" | ":="
-                    | "+="
-                    | "-="
-                    | "*="
-                    | "/="
-                    | "%="
-                    | "|="
-                    | "&="
-                    | "^="
-                    | "<<="
-                    | ">>="
-                    | ">>>="
-                    | "&&="
-                    | "||="
-                    | "??="
-                    | "**="
-                    | "//="
-                    | "&^="
-            )
-        {
-            eq = match self.m.text(eq) {
-                "(" | "[" | "{" => close_of(&self.m.toks, eq).unwrap_or(hi),
-                _ => eq + 1,
-            };
+        let mut colon = None;
+        let mut assignment = None;
+        while eq < hi {
+            match self.m.text(eq) {
+                "(" | "[" | "{" => eq = close_of(&self.m.toks, eq).unwrap_or(hi),
+                ":" => {
+                    colon.get_or_insert(eq);
+                    eq += 1;
+                }
+                ">" if colon.is_some() => eq += 1,
+                _ => {
+                    assignment = assignment_at(self.m, eq, hi);
+                    if assignment.is_some() {
+                        break;
+                    }
+                    eq += 1;
+                }
+            }
         }
-        if eq >= hi {
+        let Some((op, rhs_start)) = assignment else {
+            if let Some(step) = self.check_try((lo, hi)) {
+                return Some(step);
+            }
             // Go: `var m map[K]V` declares a nil map.
             if self.m.lang == Lang::Go
                 && self.m.text(lo) == "var"
@@ -2973,15 +3349,14 @@ impl<'a> Replay<'_, 'a> {
             }
             self.taint_writes((lo, hi));
             return None;
-        }
-        if self.m.text(eq) == ":=" && self.m.lang == Lang::Go {
+        };
+        if op == ":=" && self.m.lang == Lang::Go {
             block_decl = true;
         }
-        let colon = (start..eq).find(|&i| self.m.text(i) == ":");
         let target = (start, colon.unwrap_or(eq));
         let annotated_f32 =
             colon.is_some_and(|c| (c + 1..eq).any(|k| matches!(self.m.text(k), "f32" | "float32")));
-        let mut rhs = (eq + 1, hi);
+        let mut rhs = (rhs_start, hi);
         if self.m.lang == Lang::Rust && self.m.text(lo) == "let" {
             // `let PAT = expr else { diverge };`
             let mut k = eq + 1;
@@ -2994,10 +3369,10 @@ impl<'a> Replay<'_, 'a> {
             }
             if k < hi {
                 rhs.1 = k;
-                let v = if annotated_f32 {
-                    Val::Tainted
-                } else {
-                    self.eval(rhs)
+                let v = match self.eval_effect(rhs) {
+                    Err(step) => return Some(step),
+                    Ok(_) if annotated_f32 => Val::Tainted,
+                    Ok(v) => v,
                 };
                 return match self.pattern(target, &v) {
                     Tri::False => Some(Step::Blocked(self.line(lo))),
@@ -3008,36 +3383,21 @@ impl<'a> Replay<'_, 'a> {
                 };
             }
         }
-        let value = if annotated_f32 {
-            Val::Tainted
-        } else {
-            self.eval(rhs)
+        let value = match self.eval_effect(rhs) {
+            Err(step) => return Some(step),
+            Ok(_) if annotated_f32 => Val::Tainted,
+            Ok(v) => v,
         };
         if target.1 - target.0 == 1
             && let Some(name) = self.m.ident(target.0)
         {
-            let v = match self.m.text(eq) {
+            let v = match op {
                 "=" | ":=" => value,
-                "&&=" | "||=" | "??=" => {
-                    let old = self.env.get(name).cloned().unwrap_or(Val::Free);
-                    Eval::new(self.m, &self.env).binary(
-                        self.m.text(eq).trim_end_matches('='),
-                        old,
-                        value,
-                        lo,
-                        hi,
-                    )
-                }
                 "|=" | "&=" | "^=" | "<<=" | ">>=" | ">>>=" | "**=" | "//=" | "&^=" => Val::Tainted,
                 op => {
-                    let old = self.env.get(name).cloned().unwrap_or(Val::Free);
-                    Eval::new(self.m, &self.env).binary(
-                        op.trim_end_matches('='),
-                        old,
-                        value,
-                        lo,
-                        hi,
-                    )
+                    let eval = self.evaluator();
+                    let old = eval.binding(name).unwrap_or(Val::Tainted);
+                    eval.binary(op.trim_end_matches('='), old, value, lo, hi)
                 }
             };
             if block_decl {
@@ -3047,21 +3407,13 @@ impl<'a> Replay<'_, 'a> {
             }
             return None;
         }
-        let place = matches!(self.m.text(target.0 + 1), "[" | ".");
-        if place {
-            self.taint_writes((lo, hi));
-            return None;
-        }
-        // Destructuring / multi-target assignments (`let (x, y) = (1, 2)`, `x, y := 1, 2`) ALWAYS
-        // taint their LHS bindings conservatively rather than exposing fixed constants as `Val::Free`!
-        let bound = Val::Tainted;
-        for i in target.0..target.1 {
-            if let Some(name) = self.m.ident(i) {
-                if block_decl {
-                    self.declare(name, bound.clone());
-                } else {
-                    self.set(name, bound.clone());
-                }
+        // Multi-target and place assignments invalidate every written root,
+        // including fresh names with no previous entry.
+        for name in target_names(self.m, target) {
+            if block_decl {
+                self.declare(name, Val::Tainted);
+            } else {
+                self.set(name, Val::Tainted);
             }
         }
         None
@@ -3097,6 +3449,9 @@ impl<'a> Replay<'_, 'a> {
                     if let Some(step) = self.require(r, want) {
                         return step;
                     }
+                }
+                if let Some(step) = self.check_try((and_start, i)) {
+                    return step;
                 }
                 if self.m.lang == Lang::Python
                     && let Some(step) = self.python_suffix(stop, hi)
@@ -3148,11 +3503,11 @@ impl<'a> Replay<'_, 'a> {
                         and_start = stop;
                     }
                 }
-                "&&" | "and" => {
+                "&&" | "and" if head == "&&" || self.m.lang == Lang::Python => {
                     needs.push(((and_start, i), true));
                     and_start = i + 1;
                 }
-                "||" | "or" => {
+                "||" | "or" if head == "||" || self.m.lang == Lang::Python => {
                     needs.retain(|(r, _)| r.0 < or_start);
                     needs.push(((or_start, i), false));
                     and_start = i + 1;
@@ -3209,6 +3564,13 @@ impl<'a> Replay<'_, 'a> {
             .find(|r| self.has(*r))
             .filter(|_| !comprehension)
             .unwrap_or((lo, hi));
+        if self.m.lang == Lang::Rust && lo < part.0 {
+            for r in split_commas(&self.m.toks, lo, part.0 - 1, false) {
+                if let Some(step) = self.check_try(r) {
+                    return step;
+                }
+            }
+        }
         // Rust closures carry commas inside `|a, b|`; keep their parameters in view.
         let bars = (lo..part.0).filter(|&i| self.m.text(i) == "|").count();
         if bars % 2 == 1 {
@@ -3221,7 +3583,7 @@ impl<'a> Replay<'_, 'a> {
     fn forget_params(&mut self, arrow: usize) {
         let prev = arrow.saturating_sub(1);
         if let Some(name) = self.m.ident(prev) {
-            self.env.remove(name);
+            self.env.insert(name, Val::Tainted);
         } else if self.m.text(prev) == ")" {
             let mut depth = 0i32;
             for i in (0..=prev).rev() {
@@ -3235,7 +3597,7 @@ impl<'a> Replay<'_, 'a> {
                     }
                     _ => {
                         if let Some(name) = self.m.ident(i) {
-                            self.env.remove(name);
+                            self.env.insert(name, Val::Tainted);
                         }
                     }
                 }
@@ -3257,7 +3619,7 @@ impl<'a> Replay<'_, 'a> {
         if self.site < end {
             return None;
         }
-        let mut bound = Val::Free;
+        let mut bound = Val::Tainted;
         if open >= 2 && self.m.text(open - 2) == "." {
             let from = receiver_start(self.m, open - 2);
             let receiver = self.eval((from, open - 2));
@@ -3353,7 +3715,7 @@ pub fn receiver_start(m: &Module<'_>, dot: usize) -> usize {
             continue;
         }
         let atom = m.toks.get(i - 1).is_some_and(|p| {
-            matches!(p.kind, Kind::Ident | Kind::Num | Kind::Str) && !is_keyword(p.text)
+            matches!(p.kind, Kind::Ident | Kind::Num | Kind::Str) && !is_keyword(m.lang, p.text)
         });
         if atom || matches!(t, "." | "?." | "::" | "?") {
             i -= 1;
@@ -3368,30 +3730,21 @@ pub fn receiver_start(m: &Module<'_>, dot: usize) -> usize {
     i
 }
 
-fn is_keyword(t: &str) -> bool {
-    matches!(
-        t,
-        "return"
-            | "in"
-            | "if"
-            | "else"
-            | "let"
-            | "mut"
-            | "and"
-            | "or"
-            | "not"
-            | "match"
-            | "await"
-            | "yield"
-            | "of"
-            | "case"
-            | "as"
-            | "is"
-            | "const"
-            | "var"
-            | "typeof"
-            | "move"
-    )
+fn is_keyword(lang: Lang, t: &str) -> bool {
+    matches!(t, "return" | "if" | "else")
+        || declaration_modifier(lang, t)
+        || match lang {
+            Lang::Rust => matches!(t, "in" | "match" | "await" | "yield" | "as" | "move"),
+            Lang::Go => t == "case",
+            Lang::Web => matches!(
+                t,
+                "in" | "of" | "await" | "yield" | "case" | "as" | "typeof"
+            ),
+            Lang::Python => matches!(
+                t,
+                "in" | "and" | "or" | "not" | "await" | "yield" | "as" | "is"
+            ),
+        }
 }
 
 /// First token of the arithmetic expression around the operator at `op`.
@@ -3404,7 +3757,7 @@ pub fn expression_start(m: &Module<'_>, op: usize) -> usize {
             continue;
         }
         let boundary = m.toks[lo - 1].kind == Kind::Layout
-            || is_keyword(t)
+            || is_keyword(m.lang, t)
             || matches!(
                 t,
                 "(" | "["
@@ -3483,6 +3836,106 @@ mod tests {
 
     const ZERO: Val = Val::Num(0.0, Num::Uint);
 
+    #[test]
+    fn neon_pass8_subranges_and_try_effects() {
+        for (tag, source) in [
+            ("typescript", "function f(x: number) { x >>> 1; }"),
+            ("rust", "fn f(x: u32) { x >> 1; }"),
+        ] {
+            let file = SourceFile {
+                rel_path: "test".into(),
+                lang: tag,
+                lines: vec![source.into()],
+            };
+            let m = Module::build(&file, source).unwrap();
+            let f = &m.funcs[0];
+            let env = Env::new();
+            let mut eval = Eval::new(&m, &env, &f.params);
+            for end in f.body.0 + 1..f.body.1 {
+                let mut pos = f.body.0;
+                eval.expr(&mut pos, end, 0);
+                assert_eq!(pos, end, "expression crossed its end in {source}");
+            }
+        }
+        for (prefix, expected) in [
+            ("let _ = xs.first()?;", Reach::No(0)),
+            ("let _ = Some(xs.first()?);", Reach::No(0)),
+            ("let _ = [xs.first()?];", Reach::No(0)),
+            ("let _ = (xs.first()?, 1);", Reach::No(0)),
+            ("let _ = { xs.first()? };", Reach::No(0)),
+            ("let _ = opaque!(xs.first()?);", Reach::Unknown),
+            ("let _ = false && xs.first()?.is_empty();", Reach::Yes),
+            ("let _ = true || xs.first()?.is_empty();", Reach::Yes),
+            ("let _ = flag && xs.first()?.is_empty();", Reach::Unknown),
+            ("let _ = opt?;", Reach::Unknown),
+            ("let _ = opaque()?;", Reach::Unknown),
+        ] {
+            let src = format!(
+                "fn f(xs: &[String], d: u32, opt: Option<u32>, flag: bool) -> Option<u32> {{ {prefix} Some(1 / d) }}"
+            );
+            let (reach, _) = probe("rust", &src, "/", &[("xs", Val::Empty), ("d", ZERO)]);
+            assert_eq!(reach, expected, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn neon_pass8_expression_whitelist() {
+        for (lang, expr, expected) in [
+            ("python", "-3.0 % 0.0", Val::Tainted),
+            ("go", "map[string]int{\"k\": 1}", Val::Tainted),
+            ("go", "int8(255)", Val::Num(-1.0, Num::Int)),
+            ("go", "uint16(-1)", Val::Num(65535.0, Num::Uint)),
+            ("go", "0644", Val::Num(420.0, Num::Int)),
+            ("python", "-1 % 2", Val::Num(1.0, Num::Int)),
+            ("python", "1 % -2", Val::Num(-1.0, Num::Int)),
+            ("python", "set('aa')", Val::Tainted),
+            ("rust", "Some(None)", Val::Tainted),
+            ("rust", "vec![1]", Val::Tainted),
+            ("rust", "matches!(1, 1)", Val::Tainted),
+            ("rust", "4503599627370496u64 * 2u64", Val::Tainted),
+            (
+                "rust",
+                "9007199254740990u64 + 1u64",
+                Val::Num(9007199254740991.0, Num::Uint),
+            ),
+            ("rust", "0.to_string()", Val::Str("0".into())),
+            ("typescript", "0.toString()", Val::Str("0".into())),
+            (
+                "typescript",
+                "1 as Foo | Bar<string, number>[] & { a: (number) }",
+                Val::Num(1.0, Num::Int),
+            ),
+            (
+                "typescript",
+                "1 satisfies (Foo | Bar<string, number>)[]",
+                Val::Num(1.0, Num::Int),
+            ),
+            ("typescript", "/abc/", Val::Tainted),
+            ("typescript", "`lit`", Val::Tainted),
+            ("typescript", "null ?? 1", Val::Tainted),
+            ("typescript", "false || true", Val::Tainted),
+            ("rust", "true && false", Val::Tainted),
+            ("typescript", "missing", Val::Tainted),
+        ] {
+            let file = SourceFile {
+                rel_path: "test".into(),
+                lang,
+                lines: vec![expr.into()],
+            };
+            let m = Module::build(&file, expr).unwrap();
+            let hi = m
+                .toks
+                .iter()
+                .position(|t| t.kind == Kind::Layout)
+                .unwrap_or(m.toks.len());
+            assert_eq!(
+                Eval::new(&m, &Env::new(), &[]).range(0, hi),
+                expected,
+                "{expr}"
+            );
+        }
+    }
+
     fn zero_reaches(lang: &'static str, src: &str) -> Reach {
         probe(lang, src, "/", &[("n", ZERO)]).0
     }
@@ -3525,7 +3978,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_guards_on_the_witness_are_unknown_and_unrelated_ones_are_free() {
+    fn only_declared_parameters_can_supply_free_guards() {
         assert_eq!(
             zero_reaches(
                 "rust",
@@ -3537,6 +3990,13 @@ mod tests {
             zero_reaches(
                 "rust",
                 "fn f(t: u32, n: u32) -> u32 { if verbose() { return 0; } t / n }"
+            ),
+            Reach::Unknown
+        );
+        assert_eq!(
+            zero_reaches(
+                "rust",
+                "fn f(t: u32, n: u32, verbose: bool) -> u32 { if verbose { return 0; } t / n }"
             ),
             Reach::Yes
         );
@@ -3672,9 +4132,9 @@ mod tests {
         let m = Module::build(&file, &text).unwrap();
         let body = m.funcs[0].body;
         let semi = (body.0..body.1).find(|&i| m.text(i) == ";").unwrap();
-        let clamped = Eval::new(&m, &env).range(body.0, semi);
+        let clamped = Eval::new(&m, &env, &m.funcs[0].params).range(body.0, semi);
         assert!(matches!(clamped, Val::Num(n, _) if n.is_nan()));
-        let maxed = Eval::new(&m, &env).range(semi + 1, body.1 - 1);
+        let maxed = Eval::new(&m, &env, &m.funcs[0].params).range(semi + 1, body.1 - 1);
         assert_eq!(maxed, Val::Num(0.0, Num::Real));
     }
 }

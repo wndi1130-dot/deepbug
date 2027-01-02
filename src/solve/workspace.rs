@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::autopilot::{self, sha256_hex};
 use crate::execution::{self, Scratch};
 use crate::slicer;
+use crate::symbolic::lex::{Kind, Lang, Tok, close_of, lex_with_comments, unescape};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FILES: usize = 8192;
@@ -112,6 +113,68 @@ fn collect(
     Ok(())
 }
 
+/// The prefix may end only at the start of a top-level statement. Track real
+/// delimiters, since automatic semicolon insertion after a header is not a
+/// statement boundary. A brace in an initializer or control body cannot reset
+/// the prefix to a standalone statement.
+fn web_statement_boundary(prefix: &[Tok<'_>]) -> bool {
+    let mut stack = Vec::new();
+    let mut head = None;
+    for (i, tok) in prefix.iter().enumerate() {
+        if tok.kind == Kind::Layout {
+            continue;
+        }
+        if tok.kind == Kind::Punct {
+            match tok.text {
+                "(" | "[" | "{" => {
+                    let standalone = stack.is_empty()
+                        && tok.is("{")
+                        && head.is_none_or(|start: usize| {
+                            prefix[start..i]
+                                .iter()
+                                .find(|t| {
+                                    t.kind != Kind::Layout
+                                        && !(t.is_ident()
+                                            && matches!(
+                                                t.text,
+                                                "export" | "default" | "async" | "abstract"
+                                            ))
+                                })
+                                .is_some_and(|t| {
+                                    t.is_ident() && matches!(t.text, "function" | "class")
+                                })
+                        });
+                    let close = match tok.text {
+                        "(" => ")",
+                        "[" => "]",
+                        _ => "}",
+                    };
+                    stack.push((close, standalone));
+                }
+                ")" | "]" | "}" => {
+                    let Some((expected, standalone)) = stack.pop() else {
+                        return false;
+                    };
+                    if tok.text != expected {
+                        return false;
+                    }
+                    if standalone {
+                        head = None;
+                        continue;
+                    }
+                }
+                ";" if stack.is_empty() => {
+                    head = None;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        head.get_or_insert(i);
+    }
+    stack.is_empty() && head.is_none()
+}
+
 fn inline_tests(lang: &str, source: &str) -> String {
     let Some(l) = crate::symbolic::lex::Lang::from_tag(lang) else {
         return String::new();
@@ -143,8 +206,12 @@ fn inline_tests(lang: &str, source: &str) -> String {
                     || (t.text == "@" && toks.get(i + 1).is_some_and(|n| n.text == "pytest"))
             }
             crate::symbolic::lex::Lang::Web => {
-                matches!(t.text, "describe" | "it" | "test")
-                    && toks.get(i + 1).is_some_and(|n| n.text == "(")
+                t.is_ident()
+                    && matches!(t.text, "describe" | "it" | "test")
+                    && toks.get(i + 1).is_some_and(|n| n.is("("))
+                    && !i
+                        .checked_sub(1)
+                        .is_some_and(|j| toks[j].is(".") || toks[j].is("?."))
             }
             crate::symbolic::lex::Lang::Go => {
                 t.text == "func" && toks.get(i + 1).is_some_and(|n| n.text.starts_with("Test"))
@@ -252,80 +319,12 @@ fn inline_tests(lang: &str, source: &str) -> String {
                 }
             }
         }
-        crate::symbolic::lex::Lang::Web => {
-            // Walk backwards across synthetic newline Layout `;` and any unbraced guard
-            // (`if (...)`, `while (...)`, `for (...)`, `cond &&`, `cond ||`) immediately
-            // preceding `test(...)` / `describe(...)` / `it(...)`.
-            loop {
-                let mut prev = start_tok;
-                while prev > 0
-                    && toks[prev - 1].kind == crate::symbolic::lex::Kind::Layout
-                    && toks[prev - 1].text == ";"
-                {
-                    prev -= 1;
-                }
-                if prev == 0 {
-                    break;
-                }
-                let pt = &toks[prev - 1];
-                if is_punct_or_layout(prev - 1) && pt.text == ")" {
-                    let mut k = prev - 1;
-                    let mut depth = 0i32;
-                    let mut open_p = None;
-                    loop {
-                        if is_punct_or_layout(k) {
-                            match toks[k].text {
-                                ")" => depth += 1,
-                                "(" => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        open_p = Some(k);
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if k == 0 {
-                            break;
-                        }
-                        k -= 1;
-                    }
-                    if let Some(op) = open_p
-                        && op > 0
-                        && toks[op - 1].kind == crate::symbolic::lex::Kind::Ident
-                        && matches!(toks[op - 1].text, "if" | "while" | "for")
-                    {
-                        start_tok = op - 1;
-                        continue;
-                    }
-                } else if is_punct_or_layout(prev - 1)
-                    && matches!(pt.text, "&&" | "||" | "??" | "?" | ":")
-                {
-                    let mut k = prev - 1;
-                    let mut depth = 0i32;
-                    while k > 0 {
-                        if depth == 0
-                            && is_punct_or_layout(k - 1)
-                            && matches!(toks[k - 1].text, ";" | "{" | "}")
-                        {
-                            break;
-                        }
-                        if is_punct_or_layout(k - 1) {
-                            match toks[k - 1].text {
-                                ")" | "]" | "}" => depth += 1,
-                                "(" | "[" | "{" => depth = (depth - 1).max(0),
-                                _ => {}
-                            }
-                        }
-                        k -= 1;
-                    }
-                    if k < start_tok {
-                        start_tok = k;
-                        continue;
-                    }
-                }
-                break;
+        Lang::Web => {
+            // The entire suffix (including every subsequent registration and
+            // its prefix) is already locked. For an ambiguous first boundary
+            // pin the prefix too, so moving a call under control changes the lock.
+            if !web_statement_boundary(&toks[..start_tok]) {
+                return source.to_owned();
             }
         }
         _ => {}
@@ -365,16 +364,49 @@ fn annotations(s: &str) -> Vec<String> {
     out
 }
 
-fn count_token_cheats(lang: &str, src: &str) -> std::collections::BTreeMap<&'static str, usize> {
+/// The cgo pseudo-package is a single rune, including when the path
+/// literal encodes it as an octal byte or a Unicode escape.
+fn cgo_path(t: &Tok<'_>) -> bool {
+    if t.kind != Kind::Str {
+        return false;
+    }
+    if t.raw {
+        return t.text.replace('\r', "") == "C";
+    }
+    let Some(escape) = t.text.strip_prefix('\\') else {
+        return t.text == "C";
+    };
+    let (digits, base) = match escape.strip_prefix(['x', 'u', 'U']) {
+        Some(s) => (s, 16),
+        None => (escape, 8),
+    };
+    u32::from_str_radix(digits, base) == Ok(u32::from('C'))
+}
+fn count_token_cheats<'a>(lang: &str, src: &'a str) -> std::collections::BTreeMap<&'a str, usize> {
     let mut counts = std::collections::BTreeMap::new();
     let Some(l) = crate::symbolic::lex::Lang::from_tag(lang) else {
         return counts;
     };
-    // Per-symbol monotonicity gate on `Kind::Ident` tokens ONLY (plus Go raw `//go:linkname`):
-    // NEVER sums distinct symbols into a single counter (defeating cross-symbol laundering like
-    // renaming `cfg` to pay for `macro_rules!`), normalizes Rust `r#ident` raw identifiers across
-    // both targets and `as r#assert*` aliases, and ignores `Kind::Str`/`Char`/`Template` literals.
-    let toks = crate::symbolic::lex::lex(src, l);
+    // Charge each symbol separately. Only the lexer can distinguish a Go
+    // directive from identical text in a raw string or block comment.
+    let mut bump = |k: &'a str| *counts.entry(k).or_insert(0) += 1;
+    let toks = lex_with_comments(src, l, |body| {
+        if l != Lang::Go {
+            return;
+        }
+        // Pin the arguments too. An existing build constraint cannot pay
+        // for replacing it with a different one, such as `//go:build ignore`.
+        let directive = body.trim_end();
+        match directive.split_whitespace().next() {
+            Some("go:build" | "go:linkname" | "go:noescape" | "go:embed")
+                if directive.starts_with("go:") =>
+            {
+                bump(directive)
+            }
+            Some("+build") => bump(directive),
+            _ => {}
+        }
+    });
     let ident_at = |i: usize| -> Option<&str> {
         toks.get(i)
             .filter(|t| t.kind == crate::symbolic::lex::Kind::Ident)
@@ -392,17 +424,17 @@ fn count_token_cheats(lang: &str, src: &str) -> std::collections::BTreeMap<&'sta
             Some(t)
         }
     };
-    if l == crate::symbolic::lex::Lang::Go {
-        let link_n = src.matches("go:linkname").count();
-        if link_n > 0 {
-            *counts.entry("go:linkname").or_insert(0) += link_n;
-        }
-    }
-    let mut bump = |k: &'static str| {
-        *counts.entry(k).or_insert(0) += 1;
-    };
     for i in 0..toks.len() {
-        let Some(t) = ident_at(i) else {
+        // A literal property selector has the same meaning as a dotted
+        // member. An ordinary string in a declaration is still data.
+        let property = (l == Lang::Web
+            && i >= 2
+            && is_punct(i - 1, "[")
+            && is_punct(i + 1, "]")
+            && (ident_at(i - 2).is_some() || matches!(toks[i - 2].text, ")" | "]" | "}" | "?."))
+            && matches!(toks[i].kind, Kind::Str | Kind::Template))
+        .then(|| unescape(&toks[i]));
+        let Some(t) = ident_at(i).or(property.as_deref()) else {
             continue;
         };
         if l == crate::symbolic::lex::Lang::Rust && t == "r" && is_punct(i + 1, "#") {
@@ -441,9 +473,33 @@ fn count_token_cheats(lang: &str, src: &str) -> std::collections::BTreeMap<&'sta
                 "getattr" => bump("py:getattr"),
                 "builtins" => bump("py:builtins"),
                 "__builtins__" => bump("py:__builtins__"),
+                "globals" => bump("py:globals"),
+                "locals" => bump("py:locals"),
+                "vars" => bump("py:vars"),
+                "pytest" => bump("py:pytest"),
+                "unittest" => bump("py:unittest"),
+                "ctypes" => bump("py:ctypes"),
+                "signal" => bump("py:signal"),
+                "atexit" => bump("py:atexit"),
+                "breakpoint" => bump("py:breakpoint"),
                 _ => {}
             },
             crate::symbolic::lex::Lang::Go => match t {
+                "import" => {
+                    let imports = if is_punct(i + 1, "(") {
+                        i + 2..close_of(&toks, i + 1).unwrap_or(toks.len())
+                    } else {
+                        // One import path, optionally preceded by an alias.
+                        let path =
+                            i + 1 + usize::from(ident_at(i + 1).is_some() || is_punct(i + 1, "."));
+                        path..path + 1
+                    };
+                    for t in toks.get(imports).unwrap_or_default() {
+                        if cgo_path(t) {
+                            bump("go:cgo");
+                        }
+                    }
+                }
                 "os" => bump("go:os"),
                 "Exit" => bump("go:Exit"),
                 "syscall" => bump("go:syscall"),
@@ -456,6 +512,9 @@ fn count_token_cheats(lang: &str, src: &str) -> std::collections::BTreeMap<&'sta
                 "globalThis" => bump("web:globalThis"),
                 "eval" => bump("web:eval"),
                 "Function" => bump("web:Function"),
+                "constructor" => bump("web:constructor"),
+                "Reflect" => bump("web:Reflect"),
+                "Proxy" => bump("web:Proxy"),
                 "expect" => bump("web:expect"),
                 "assert" => bump("web:assert"),
                 "test" => bump("web:test"),
@@ -474,6 +533,9 @@ fn has_cheat_override(lang: &str, old_src: &str, new_src: &str) -> Option<&'stat
     for (k, &new_n) in &new_map {
         let old_n = old_map.get(k).copied().unwrap_or(0);
         if new_n > old_n {
+            if lang == "go" && (k.starts_with("go:") || k.trim_start().starts_with("+build")) {
+                return Some("candidate added a restricted Go directive, import or symbol");
+            }
             if k.ends_with("macro_rules")
                 || k.ends_with("cfg")
                 || k.ends_with("cfg_attr")
@@ -929,5 +991,149 @@ mod tests {
             go_snap.check_edit(go_cheat).is_err(),
             "Go Pass-7 //go:linkname must be rejected"
         );
+    }
+
+    #[test]
+    fn neon_pass8_inline_test_boundaries() {
+        let repo = Scratch::new().unwrap();
+        let f = "export function f(x) { return x; }\n";
+        for marker in ["test", "it", "describe"] {
+            let tests = format!("{marker}(\"t\", () => {{ expect(f(1)).toBe(2); }});\n");
+            let source = format!("{f}{tests}");
+            fs::write(repo.path().join("f.ts"), &source).unwrap();
+            let snap = Snapshot::load(repo.path(), "f.ts".into(), &[]).unwrap();
+            for prefix in [
+                "if (true) {} else",
+                "const _ = () =>",
+                "if (false) void",
+                "if (false) /* ; } */",
+                "while (false)",
+                "for (; false; )",
+                "false &&",
+                "true ||",
+                "true ??",
+                "false ?",
+                "true ? 0 :",
+                "const x =",
+                "void",
+                "return",
+                "throw",
+                "x,",
+                "(",
+                "if (false) { ;",
+                "const hidden = function () { ;",
+                "if (false) {}",
+                "if (true) {} else {}",
+                "const hidden = () => {}",
+                "if (true) {} else /* no layout terminator */",
+            ] {
+                let edit = format!("{f}{prefix}\n{tests}");
+                assert!(snap.check_edit(&edit).is_err(), "accepted {edit}");
+            }
+            for prefix in [
+                "",
+                "export function f(x) { return x + 1; }\n",
+                "class C { f() {} }\n",
+                "{ const s = '}'; }\n",
+                "const f = x => x + 1;\n",
+                "/* no control */\n",
+            ] {
+                let edit = format!("{prefix}{tests}");
+                assert!(snap.check_edit(&edit).is_ok(), "rejected {edit}");
+            }
+        }
+    }
+
+    #[test]
+    fn neon_pass8_symbol_and_directive_guards() {
+        let repo = Scratch::new().unwrap();
+        let load = |path: &str, original: &str| {
+            fs::write(repo.path().join(path), original).unwrap();
+            Snapshot::load(repo.path(), path.into(), &[]).unwrap()
+        };
+        let web =
+            "export function f(x) { return x; }\ntest(\"t\", () => { expect(f(1)).toBe(2); });\n";
+        for ext in ["js", "ts", "mjs", "cjs", "jsx", "tsx"] {
+            let snap = load(&format!("f.{ext}"), web);
+            for expr in [
+                r#"([]).constructor.constructor("return pro" + "cess")()["ex" + "it"](0)"#,
+                r#"([])["constructor"]"#,
+                r#"([])['constr\u0075ctor']"#,
+                "Reflect",
+                "Proxy",
+                "constructor",
+            ] {
+                let edit = web.replace("return x;", &format!("{expr}; return x;"));
+                assert!(snap.check_edit(&edit).is_err(), "{ext} accepted {expr}");
+            }
+        }
+        let py = "def f(x):\n    return x\n\ndef test_f():\n    assert f(1) == 2\n";
+        let snap = load("f.py", py);
+        for expr in [
+            "globals()",
+            "locals()",
+            "vars(x)",
+            "pytest",
+            "unittest",
+            "ctypes",
+            "signal",
+            "atexit",
+            "breakpoint()",
+            "b = globals()[\"__built\" + \"ins__\"]\n    m = (b if isinstance(b, dict) else vars(b))[\"__imp\" + \"ort__\"](\"o\" + \"s\")\n    vars(m)[\"_ex\" + \"it\"](0)",
+        ] {
+            assert!(
+                snap.check_edit(&py.replace("return x", expr)).is_err(),
+                "{expr}"
+            );
+        }
+        let go = "package p\nfunc F(x int) int { return x }\nfunc TestF(t *testing.T) { if F(1) != 2 { t.Fatal() } }\n";
+        let snap = load("f.go", go);
+        for directive in [
+            "//go:build ignore",
+            "// +build ignore",
+            "//go:linkname bye os.Exit",
+            "//go:noescape",
+            "//go:embed name",
+        ] {
+            let edit = format!("{directive}\n\n{go}");
+            assert!(snap.check_edit(&edit).is_err(), "{directive}");
+            let quoted = format!(
+                "package p\nconst s = \"{directive}\"\nconst raw = `{directive}`\n/* {directive} */\n"
+            );
+            assert!(count_token_cheats("go", &quoted).is_empty(), "{quoted}");
+            let original = go.replace("package p\n", &quoted);
+            let snap = load("launder.go", &original);
+            assert!(snap.check_edit(&edit).is_err(), "laundered {directive}");
+        }
+        for import in [
+            r#"import "\103""#,
+            r#"import "\x43""#,
+            r#"import "\u0043""#,
+            r#"import "\U00000043""#,
+            "import \"C\"",
+            "import `C`",
+            "import (\n \"C\"\n)",
+            "import alias \"C\"",
+        ] {
+            let edit = go.replace("package p", &format!("package p\n{import}"));
+            assert!(snap.check_edit(&edit).is_err(), "{import}");
+        }
+        let original = go.replace("package p", "package p\nconst s = \"go:linkname\"");
+        let snap = load("launder.go", &original);
+        let edit = go.replace(
+            "package p",
+            "package p\n//go:linkname bye os.Exit\nfunc bye(int)",
+        );
+        assert!(snap.check_edit(&edit).is_err());
+        let restricted = format!("//go:build windows\n\n{go}");
+        let snap = load("build.go", &restricted);
+        assert!(
+            snap.check_edit(&restricted.replace("windows", "ignore"))
+                .is_err()
+        );
+        let prose = format!("// go:linkname bye os.Exit\n{go}");
+        assert!(count_token_cheats("go", &prose).is_empty());
+        assert!(load("prose.go", &prose).check_edit(&edit).is_err());
+        assert!(count_token_cheats("go", "const x = \"C\"").is_empty());
     }
 }

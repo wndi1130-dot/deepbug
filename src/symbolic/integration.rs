@@ -2545,3 +2545,711 @@ fn neon_pass7_all_21_regressions() {
         );
     }
 }
+
+#[test]
+fn neon_pass8_all_19_regressions() {
+    use Law::{NanOrder, PrototypeKey, RegexAnchor, UnsignedUnderflow, Utf8Slice, ZeroDivisor};
+    use Status::{Discharged, Open, Proved};
+
+    fn sample(lang: &'static str, src: &str) -> SourceFile {
+        SourceFile {
+            rel_path: match lang {
+                "rust" => "p8.rs",
+                "python" => "p8.py",
+                "go" => "p8.go",
+                _ => "p8.ts",
+            }
+            .into(),
+            lang,
+            lines: src.lines().map(str::to_owned).collect(),
+        }
+    }
+    // Compare just the target law. A second operation (e.g. d - 1 in the
+    // caller) may legitimately generate a different obligation.
+    let mut failures = Vec::new();
+    let mut check = |id: &str, lang, src: &str, law, forbidden| {
+        let report = prove_sources(&[sample(lang, src)]);
+        let found: Vec<_> = report
+            .obligations
+            .iter()
+            .filter(|o| o.law == law && (id != "P0-1" || o.symbol == "helper"))
+            .collect();
+        if found.iter().any(|o| o.status == forbidden)
+            || (found.is_empty() && law != RegexAnchor && id != "P0-14")
+        {
+            failures.push(format!("{id} {src}\n{found:?}"));
+        }
+    };
+    let (rs, go, py, ts) = ("rust", "go", "python", "typescript");
+    let web = |args: &str, code: &str| {
+        format!(
+            "export function f(k: string{args}) {{ const m: Record<string, number> = {{}}; {code} return m[k]; }}"
+        )
+    };
+    let python = |args: &str, code: &str| {
+        format!("def f(xs{args}):\n    {code}\n    return sum(xs) / len(xs)\n")
+    };
+    let golang = |args: &str, code: &str| {
+        format!("package p\nfunc F(x, d int{args}) int {{ {code}\nreturn x / d }}")
+    };
+    let rust = |args: &str, code: &str| {
+        format!("pub fn f(x: u32, d: u32{args}) -> u32 {{ {code} x / d }}")
+    };
+
+    // P0-1. Finite probes cannot establish universal safety.
+    for (ty, expr) in [
+        ("u32", "d - 1"),
+        ("u32", "d / 2"),
+        ("i32", "d + 1"),
+        ("u32", "a - d"),
+    ] {
+        check(
+            "P0-1",
+            rs,
+            &format!(
+                "fn helper(x: {ty}, denom: {ty}) -> {ty} {{ x / denom }}\npub fn entry(x: {ty}, d: {ty}, a: {ty}) -> {ty} {{ if d == 0 {{ return 0; }} helper(x, {expr}) }}"
+            ),
+            ZeroDivisor,
+            Discharged,
+        );
+    }
+    check(
+        "P0-1",
+        rs,
+        "fn helper(n: u32) -> u32 { n - 1 }\npub fn entry(n: u32) -> u32 { if n == 0 { return 0; } helper(n - 1) }",
+        UnsignedUnderflow,
+        Discharged,
+    );
+
+    // P0-2. Return propagation must survive discards, calls and arithmetic.
+    for stmt in [
+        "let _ = xs.first()?;",
+        "xs.first()?;",
+        "let _ = Some(xs.first()?);",
+        "let _ = [xs.first()?];",
+        "let _ = (xs.first()?, 1);",
+        "let _ = vec![xs.first()?];",
+        "let _ = { xs.first()? };",
+    ] {
+        check(
+            "P0-2",
+            rs,
+            &format!(
+                "pub fn safe_len(xs: &[u32]) -> Option<usize> {{ {stmt} Some(xs.len() - 1) }}"
+            ),
+            UnsignedUnderflow,
+            Proved,
+        );
+    }
+    check(
+        "P0-2",
+        rs,
+        r#"pub fn safe_slice(s: &str) -> Option<&str> { if s.contains("z") { return None; } Some(&s[1..s.find("z")? + 1]) }"#,
+        Utf8Slice,
+        Proved,
+    );
+    for forbidden in [Proved, Discharged] {
+        check(
+            "P0-2 unknown",
+            rs,
+            "pub fn f(x: u32, d: u32, opt: Option<u32>) -> Option<u32> { let _ = opt?; Some(x / d) }",
+            ZeroDivisor,
+            forbidden,
+        );
+    }
+
+    // P0-3 and P0-4. Locals and parameters hide globals.
+    check(
+        "P0-3",
+        ts,
+        &format!(
+            "const limit = 1;\n{}",
+            web(", limit: number", "if (limit === 1) return 0;")
+        ),
+        PrototypeKey,
+        Discharged,
+    );
+    check(
+        "P0-3",
+        go,
+        "package p\nconst limit = 1\nfunc Safe(x, d, n int) int {\n if n == 1 { return 0 }\n limit := n\n if limit != 1 { return 0 }\n return x / d\n}",
+        ZeroDivisor,
+        Proved,
+    );
+    for (decl, guard) in [
+        (r#"const TAG: &str = "ok";"#, r#"TAG == "ok""#),
+        ("const OPT: Option<u32> = Some(1);", "OPT.is_some()"),
+    ] {
+        check(
+            "P0-4",
+            rs,
+            &format!(
+                "{decl}\n{}",
+                rust("", &format!("if {guard} {{ return 0; }}"))
+            ),
+            ZeroDivisor,
+            Proved,
+        );
+    }
+    check(
+        "P0-4",
+        py,
+        &format!("A, B = 1, 2\n{}", python("", "if B == 2: return 0")),
+        ZeroDivisor,
+        Proved,
+    );
+    check(
+        "P0-4",
+        ts,
+        &format!("const a = 1, b = 2;\n{}", web("", "if (b === 2) return 0;")),
+        PrototypeKey,
+        Proved,
+    );
+
+    // P0-5. These names are all ordinary Go variables.
+    for word in [
+        "match", "loop", "while", "catch", "except", "try", "do", "with", "finally", "unsafe",
+        "throw", "raise", "await", "mut", "move", "let", "assert",
+    ] {
+        for (n, bad) in [(0, Proved), (1, Discharged)] {
+            check(
+                "P0-5",
+                go,
+                &golang(
+                    "",
+                    &format!("{word} := true\nif d == {n} {{ return 0 }}\n_ = {word}"),
+                ),
+                ZeroDivisor,
+                bad,
+            );
+        }
+    }
+    check(
+        "P0-5",
+        go,
+        &golang(
+            "",
+            "if isZero(d) {\nvar cb func()\nif cb == nil { return 0 }\n}",
+        ),
+        ZeroDivisor,
+        Proved,
+    );
+
+    // P0-6. Exercise both polarities of each conversion.
+    for (cmp, opposite, bad) in [("==", "!=", Discharged), ("!=", "==", Proved)] {
+        check(
+            "P0-6",
+            rs,
+            &rust(
+                "",
+                &format!(
+                    "let a: u64 = 4_503_599_627_370_496u64 * 2u64; if a + 1u64 {cmp} a {{ return 0; }}"
+                ),
+            ),
+            ZeroDivisor,
+            bad,
+        );
+        check(
+            "P0-6",
+            rs,
+            &rust(
+                "",
+                &format!(
+                    "let a: Option<Option<u32>> = Some(None); if a.is_none() {cmp} true {{ return 0; }}"
+                ),
+            ),
+            ZeroDivisor,
+            bad,
+        );
+        check(
+            "P0-6",
+            py,
+            &python(
+                "",
+                &format!(
+                    "if (-1 % 2) {} 0: return 0",
+                    if bad == Discharged { "<" } else { ">=" }
+                ),
+            ),
+            ZeroDivisor,
+            bad,
+        );
+        for expr in [r#"len(set("aa"))"#, r#"list("aa")"#, r#"sorted("aa")"#] {
+            let rhs = if expr.starts_with("len") {
+                "2"
+            } else {
+                "\"aa\""
+            };
+            check(
+                "P0-6",
+                py,
+                &python("", &format!("if {expr} {cmp} {rhs}: return 0")),
+                ZeroDivisor,
+                bad,
+            );
+        }
+        for ty in ["int8", "int16", "int32", "uint8", "uint16", "uint32"] {
+            check(
+                "P0-6",
+                go,
+                &golang(
+                    "",
+                    &format!("n := 4294967296; y := {ty}(n); if y {opposite} 0 {{ return 0 }};"),
+                ),
+                ZeroDivisor,
+                bad,
+            );
+        }
+        for (oct, dec) in [("010", 10), ("0644", 644)] {
+            check(
+                "P0-6",
+                go,
+                &golang("", &format!("if {oct} {cmp} {dec} {{ return 0 }};")),
+                ZeroDivisor,
+                bad,
+            );
+        }
+        check(
+            "P0-6",
+            ts,
+            &web(
+                "",
+                &format!("const x = 0; if (x.toString() {cmp}= 0) return 0;"),
+            ),
+            PrototypeKey,
+            bad,
+        );
+    }
+    check(
+        "P0-6",
+        ts,
+        &web("", "const x = 0; if (x.toString()) return 0;"),
+        PrototypeKey,
+        Proved,
+    );
+
+    // P0-7. Only unconstrained parameters can supply a free choice.
+    check(
+        "P0-7",
+        go,
+        &golang(
+            "",
+            r#"m := map[string]int{"a": 1}; if m != nil { return 0 };"#,
+        ),
+        ZeroDivisor,
+        Proved,
+    );
+    for guard in [
+        "!vec![1].is_empty()",
+        "matches!(1, 1)",
+        "(n >> 31) <= 1",
+        "n & 0 == 0",
+        "n | 0xffffffff == 0xffffffff",
+        "n ^ n == 0",
+        "(n << 1) & 1 == 0",
+        "UNMODELED_FLAG",
+    ] {
+        check(
+            "P0-7",
+            rs,
+            &rust(", n: u32", &format!("if {guard} {{ return 0; }}")),
+            ZeroDivisor,
+            Proved,
+        );
+    }
+    check(
+        "P0-7",
+        py,
+        &python(", name", "if f\"hello {name}\": return 0"),
+        ZeroDivisor,
+        Proved,
+    );
+    for expr in [
+        "opt ?? 1",
+        "opt || 1",
+        "opt && 0 || 1",
+        "`hello ${opt}`",
+        "/hello/",
+        "opt >>> 1",
+    ] {
+        check(
+            "P0-7",
+            ts,
+            &web(
+                ", opt?: number",
+                &format!("const v = {expr}; if (v !== undefined) return 0;"),
+            ),
+            PrototypeKey,
+            Proved,
+        );
+    }
+    for ty in [
+        "as number | string",
+        "satisfies number | string",
+        "as (Foo & Bar<string, number>[]) | { x: number }",
+    ] {
+        check(
+            "P0-7",
+            ts,
+            &web("", &format!("if ((1 {ty}) === 1) return 0;")),
+            PrototypeKey,
+            Proved,
+        );
+    }
+
+    // P0-8. Exhaustiveness, possible fallthrough and labeled exits.
+    for flag in ["flag?: boolean", "flag: boolean | undefined", "flag: any"] {
+        check(
+            "P0-8",
+            ts,
+            &web(
+                &format!(", {flag}"),
+                "switch (flag) { case true: return 0; case false: return 0; }",
+            ),
+            PrototypeKey,
+            Discharged,
+        );
+    }
+    check(
+        "P0-8",
+        ts,
+        &web(
+            ", tag: number",
+            "switch (tag === 0) { case true: return 0; case false: return 0; }",
+        ),
+        PrototypeKey,
+        Proved,
+    );
+    check(
+        "P0-8",
+        go,
+        &golang(
+            ", flag any",
+            "switch flag { case true: return 0; case false: return 0; }",
+        ),
+        ZeroDivisor,
+        Discharged,
+    );
+    check(
+        "P0-8",
+        go,
+        "package p\nfunc Bug(x, d, tag, flag int) int {\n denom := 1\n switch tag {\n case 0:\n if flag == 1 { return 0 }\n denom = d\n fallthrough\n case 1:\n return x / denom\n }\n return 0\n}",
+        ZeroDivisor,
+        Discharged,
+    );
+    check(
+        "P0-8",
+        go,
+        "package p\nfunc Safe(x, d int) int {\nouter:\n for i := 0; i < 1; i++ {\n switch d { case 0: break outer }\n return x / d\n }\n return 0\n}",
+        ZeroDivisor,
+        Proved,
+    );
+
+    // P0-9. f32 constraints follow bindings in either direction.
+    for (op, bad) in [("!=", Discharged), ("==", Proved)] {
+        for init in [
+            "src",
+            "f32::MAX",
+            "f32::from_bits(0)",
+            "{ 0.0f32 }",
+            "{ let t = src; t }",
+        ] {
+            check(
+                "P0-9",
+                rs,
+                &rust(
+                    ", src: f32",
+                    &format!(
+                        "let mut v = {init}; v = 16_777_216.0; if (v + 1.0) {op} v {{ return 0; }}"
+                    ),
+                ),
+                ZeroDivisor,
+                bad,
+            );
+        }
+        for stmt in [
+            "let mut v; v = src;",
+            "let tmp = src; let mut v = tmp;",
+            "let mut v = origin();",
+        ] {
+            let caller = rust(
+                ", src: f32",
+                &format!("{stmt} v = 16_777_216.0; if (v + 1.0) {op} v {{ return 0; }}"),
+            );
+            check(
+                "P0-9",
+                rs,
+                &format!("fn origin() -> f32 {{ 0.0 }}\n{caller}"),
+                ZeroDivisor,
+                bad,
+            );
+        }
+        check(
+            "P0-9",
+            rs,
+            &format!(
+                "pub fn f(a: u32, d: u32) -> f32 {{ let v = 16_777_216.0; let copy = v; if (v + 1.0) {op} v {{ return (copy); }} (a / d) as f32 }}"
+            ),
+            ZeroDivisor,
+            bad,
+        );
+        check(
+            "P0-9",
+            rs,
+            &format!(
+                "pub fn bug_ret_infer(a: u32, d: u32) -> f32 {{ let mut x = 16_777_216.0; if (x + 1.0) {op} x {{ return x; }} (a / d) as f32 }}"
+            ),
+            ZeroDivisor,
+            bad,
+        );
+        check(
+            "P0-9",
+            go,
+            &format!(
+                "package p\nfunc BugNamedRet(a, d int) (res float32) {{\nres = 16777216.0\nif (res + 1.0) {op} res {{ return 0 }}\nreturn float32(a / d)\n}}"
+            ),
+            ZeroDivisor,
+            bad,
+        );
+    }
+
+    // P0-10 and P0-11. Full target sets and correlated guards.
+    check(
+        "P0-10",
+        rs,
+        &format!(
+            "struct Pair {{ x: u32, y: u32 }}\n{}",
+            rust("", "let Pair { x: d, y: _ } = Pair { x: 1, y: 2 };")
+        ),
+        ZeroDivisor,
+        Proved,
+    );
+    check(
+        "P0-10",
+        py,
+        &python(", arr", "arr[0], flag = 1, 2\n    if flag == 2: return 0"),
+        ZeroDivisor,
+        Proved,
+    );
+    for index in [r#""k""#, r#""k" + "x""#] {
+        check(
+            "P0-10",
+            go,
+            &golang(
+                ", m map[string]int",
+                &format!("if isZero(d) {{ d, m[{index}] = 1, 2 }}"),
+            ),
+            ZeroDivisor,
+            Proved,
+        );
+    }
+    for stmt in [
+        "assert 1 < tag < 0",
+        "if tag if tag else not tag: return 0",
+        "assert (tag == 0) & (tag != 0)",
+    ] {
+        check("P0-11", py, &python(", tag", stmt), ZeroDivisor, Proved);
+    }
+    check(
+        "P0-11",
+        ts,
+        &web(", tag: number", "if (tag ? tag : !tag) return 0;"),
+        PrototypeKey,
+        Proved,
+    );
+    for stmt in [
+        "if (tag == 0) | (tag != 0) { return 0; }",
+        "assert!((tag == 0) & (tag != 0));",
+        "assert!((tag == 0) ^ (tag == 0));",
+    ] {
+        check("P0-11", rs, &rust(", tag: u32", stmt), ZeroDivisor, Proved);
+    }
+
+    // P0-12 and P1-1. Only real parameter separators advance the slot.
+    for default in [
+        " = x as Foo | Bar<string, number>",
+        " = x satisfies Foo[] & Bar<string, number>",
+        " = x as Foo<number> | Bar<string, number>",
+        ": Map<string, Array<number>>= new Map()",
+    ] {
+        for (key, bad) in [("safeKey", Proved), ("badKey", Discharged)] {
+            let src = format!(
+                "function helper(a{default}, safeKey: string, badKey: string) {{ const m: Record<string, number> = {{}}; return m[{key}]; }}\nexport function clean(userInput: string) {{ return helper(undefined, \"ok\", userInput); }}"
+            );
+            check("P0-12/P1-1", ts, &src, PrototypeKey, bad);
+        }
+    }
+
+    // P0-13. A protected field says nothing about a raw float sibling.
+    check(
+        "P0-13",
+        rs,
+        "pub fn bug(xs: &mut [(NotNan<f64>, f64)]) { xs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap()); }",
+        NanOrder,
+        Discharged,
+    );
+    check(
+        "P0-13",
+        rs,
+        "pub fn safe1(xs: &mut [f64]) { xs.sort_by(|a, b| { if *a != *a || *b != *b { return std::cmp::Ordering::Equal; } a.partial_cmp(b).unwrap() }); }",
+        NanOrder,
+        Proved,
+    );
+    check(
+        "P0-13",
+        rs,
+        "struct Row { score: f64 }\npub fn safe(xs: &mut [Row]) { xs.sort_by(|a, b| { if a.score != a.score || b.score != b.score { return std::cmp::Ordering::Equal; } a.score.partial_cmp(&b.score).unwrap() }); }",
+        NanOrder,
+        Proved,
+    );
+    check(
+        "P0-13",
+        rs,
+        "pub fn safe2(xs: &mut [f64]) { xs.iter_mut().for_each(|x| *x = x.max(0.0)); xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }",
+        NanOrder,
+        Proved,
+    );
+
+    // P0-14. Scope, source and assumptions survive the loop boundary.
+    check(
+        "P0-14",
+        ts,
+        "export function safe_destr(k: string) { let opts: Record<string, number> = {}; ({ opts } = { opts: Object.create(null) }); return opts[k]; }",
+        PrototypeKey,
+        Proved,
+    );
+    for code in [
+        "if (flag) return m; for (const k of items) { if (!flag) return m;",
+        "if (tag === 1) return m; for (const k of items) { if (tag !== 1) return m;",
+        "for (const k of items.constructor.name) {",
+        "let x: Iterable<string> = items; x = \"abc\"; for (const k of x) {",
+    ] {
+        check(
+            "P0-14",
+            ts,
+            &format!(
+                "export function safe(items: string[], flag: boolean, tag: number) {{ const m: Record<string, number> = {{}}; {code} m[k] = (m[k] || 0) + 1; }} return m; }}"
+            ),
+            PrototypeKey,
+            Proved,
+        );
+    }
+
+    // P0-15. The last write, including a loop target, wins.
+    for stmt in [
+        "(_, p) = (0, f'(?:{p})')",
+        "for p in [f'(?:{p})']:\n        pass",
+    ] {
+        check(
+            "P0-15",
+            py,
+            &format!(
+                "import re\ndef ok(hs, s):\n    p = '|'.join(hs)\n    {stmt}\n    return re.search(f'^{{p}}$', s)\n"
+            ),
+            RegexAnchor,
+            Proved,
+        );
+    }
+    for stmt in [
+        "const wrap = () => { ({ a: p } = { a: `(?:${p})` }); }; wrap();",
+        "if (true) { const { a = p = `(?:${p})` } = cfg; void a; }",
+        "for (p of [`(?:${p})`]) {}",
+    ] {
+        check(
+            "P0-15",
+            ts,
+            &format!(
+                "export function ok(hs: string[], s: string, cfg: {{ a?: string }}) {{ let p = hs.join('|'); {stmt} return new RegExp(`^${{p}}$`).test(s); }}"
+            ),
+            RegexAnchor,
+            Proved,
+        );
+    }
+    // P0-16 lives in solve::workspace so the real Snapshot gate is exercised.
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Pin internal structural facts as well as their outward effects.
+    let tokens = |lang, src: &str| {
+        lex::lex(src, lang)
+            .iter()
+            .map(|t| t.text.to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tokens(Lang::Rust, "d??==0"), ["d", "?", "?", "==", "0"]);
+    assert_eq!(tokens(Lang::Web, "d??=0"), ["d", "??=", "0"]);
+    for lang in [Lang::Rust, Lang::Web] {
+        assert_eq!(
+            tokens(lang, "T<T<T<u32>>>=v")
+                .iter()
+                .rev()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["v", "=", ">", ">", ">"]
+        );
+    }
+    let src = "pub fn f() { let x: Vec<Vec<u32>>= vec![]; x.len() }";
+    let file = sample(rs, src);
+    let m = Module::build(&file, src).unwrap();
+    let f = &m.funcs[0];
+    assert_eq!(
+        replay(&m, f.body, f.body.1 - 3, Env::new()).env.get("x"),
+        Some(&Val::Empty)
+    );
+
+    // P1-2. Truncated subexpressions must never consume a following '>'.
+    let src = "export function f(a: number) { a >>> 1; }";
+    let file = sample(ts, src);
+    let m = Module::build(&file, src).unwrap();
+    let lo = m.funcs[0].body.0;
+    for end in [lo + 2, lo + 3] {
+        assert_eq!(
+            Eval::new(&m, &Env::new(), &m.funcs[0].params).range(lo, end),
+            Val::Tainted
+        );
+    }
+
+    // P1-3. An unrelated default cannot define a global, even across lines.
+    let src = "def other(\n    a,\n    flag=1\n):\n    pass\ndef f(xs, flag):\n    if flag: return 0\n    return sum(xs) / len(xs)\n";
+    let file = sample(py, src);
+    assert!(
+        !Module::build(&file, src)
+            .unwrap()
+            .consts
+            .contains_key("flag")
+    );
+    assert_eq!(prove_sources(&[file]).count(Proved), 1);
+
+    // These controls prevent blanket tainting or disabling discharge.
+    for (src, expected) in [
+        (
+            "fn h(unused: u32, d: u32) -> u32 { 1 / d }\npub fn f() -> Option<u32> { Some(h(None?, 0)) }",
+            Discharged,
+        ),
+        (
+            "fn h(unused: u32, d: u32) -> u32 { 1 / d }\npub fn f() -> Option<u32> { Some(h(opaque()?, 0)) }",
+            Open,
+        ),
+        ("pub fn f(x: u32, d: u32) -> u32 { x / d }", Proved),
+        (
+            "fn h(x: u32, d: u32) -> u32 { x / d }\npub fn f(x: u32, d: u32) -> u32 { if d == 0 { return 0; } h(x,d) }",
+            Discharged,
+        ),
+        (
+            "fn h(x: u32, d: u32) -> u32 { x / d }\npub fn f(x: u32) -> u32 { h(x,2) }",
+            Discharged,
+        ),
+        (
+            "pub fn f(x: u32, d: u32) -> u32 { if unknown(d) { return 0; } x / d }",
+            Open,
+        ),
+    ] {
+        assert!(
+            prove_sources(&[sample(rs, src)])
+                .obligations
+                .iter()
+                .any(|o| o.law == ZeroDivisor && o.status == expected),
+            "{src}"
+        );
+    }
+}

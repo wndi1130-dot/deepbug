@@ -368,7 +368,7 @@ impl<'a> Program<'a> {
         let flags: Vec<_> = f
             .params
             .iter()
-            .filter(|p| p.class == Ty::Bool && !env.contains_key(p.name))
+            .filter(|p| p.class == Ty::Bool && !p.optional && !env.contains_key(p.name))
             .map(|p| p.name)
             .collect();
         if flags.is_empty() {
@@ -538,40 +538,85 @@ impl<'a> Program<'a> {
         open()
     }
 
-    /// Environment the callee sees for one call, given the caller's environment at the call.
-    fn bind(&self, callee: (usize, usize), call: (usize, usize), env: &Env<'a>) -> Env<'a> {
+    /// One argument-to-parameter map for both evaluation and identity checks.
+    fn arguments(
+        &self,
+        callee: (usize, usize),
+        call: (usize, usize),
+    ) -> Vec<Option<(usize, usize)>> {
         let cm = &self.modules[call.0];
         let f = &self.modules[callee.0].funcs[callee.1];
-        let mut out = Env::new();
         let Some((open, close)) = call_open(cm, call.1) else {
-            return out;
+            return Vec::new();
         };
         let args = split_commas(&cm.toks, open + 1, close - 1, false);
         let skip_self = usize::from(f.has_receiver && cm.text(call.1.wrapping_sub(1)) != ".");
-        let pos_args = args.get(skip_self..).unwrap_or(&[]);
-        for (j, p) in f
-            .params
+        f.params
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.name.is_empty())
-        {
-            let keyword = args.iter().find(|(a, _)| {
-                cm.lang == Lang::Python && cm.text(*a) == p.name && cm.text(a + 1) == "="
-            });
-            let value = match (keyword, pos_args.get(j)) {
-                (Some(&(a, b)), _) => Eval::new(cm, env).range(a + 2, b),
-                (None, Some(&(a, b))) => Eval::new(cm, env).range(a, b),
-                (None, None) => match p.default {
-                    Some((a, b)) => Eval::new(&self.modules[callee.0], &Env::new()).range(a, b),
+            .map(|(j, p)| {
+                if cm.lang == Lang::Python
+                    && let Some(&(a, b)) = args
+                        .iter()
+                        .find(|(a, _)| cm.text(*a) == p.name && cm.text(a + 1) == "=")
+                {
+                    return Some((a + 2, b));
+                }
+                args.get(j + skip_self)
+                    .copied()
+                    .filter(|(a, _)| cm.lang != Lang::Python || cm.text(a + 1) != "=")
+            })
+            .collect()
+    }
+
+    /// Arguments execute before the callee. A Rust `?` in any argument
+    /// can prevent the call, including when that argument is unused.
+    fn run_call(
+        &self,
+        callee: (usize, usize),
+        call: (usize, usize),
+        env: &Env<'a>,
+        run: &dyn Fn(&Env<'a>) -> Local,
+    ) -> Local {
+        let cm = &self.modules[call.0];
+        let f = &self.modules[callee.0].funcs[callee.1];
+        let params = self
+            .func_at(call.0, call.1)
+            .map_or(&[][..], |i| cm.funcs[i].params.as_slice());
+        let mut out = Env::new();
+        let args = self.arguments(callee, call);
+        if args.len() != f.params.len() {
+            return Local::Open;
+        }
+        for (p, arg) in f.params.iter().zip(args) {
+            let value = match arg {
+                Some((a, b)) => {
+                    let mut eval = Eval::new(cm, env, params);
+                    let value = eval.range(a, b);
+                    match eval.try_flow {
+                        replay::TryFlow::Return => {
+                            return Local::Safe("argument returned early".into());
+                        }
+                        replay::TryFlow::Unknown => return Local::Open,
+                        replay::TryFlow::Continue => value,
+                    }
+                }
+                None => match p.default {
+                    // Python defaults run in module scope. A Web default
+                    // can read earlier arguments already bound in this call.
+                    Some((a, b)) if cm.lang == Lang::Python => {
+                        Eval::new(&self.modules[callee.0], &Env::new(), &[]).range(a, b)
+                    }
+                    Some((a, b)) => Eval::new(&self.modules[callee.0], &out, &f.params).range(a, b),
                     None if p.optional => Val::Nil,
-                    None => Val::Free,
+                    None => Val::Tainted,
                 },
             };
-            if value != Val::Free {
+            if !p.name.is_empty() {
                 out.insert(p.name, value);
             }
         }
-        out
+        run(&out)
     }
 
     fn caller(
@@ -585,25 +630,26 @@ impl<'a> Program<'a> {
         let cm = &self.modules[call.0];
         let at = format!("{}:L{}", cm.rel, cm.toks[call.1].line + 1);
         let Some(gi) = self.func_at(call.0, call.1) else {
-            return match run(&self.bind(callee, call, &Env::new())) {
+            return match self.run_call(callee, call, &Env::new(), run) {
                 Local::Hit => Caller::Hit(format!("called with the witness at {at}")),
                 Local::Safe(_) => Caller::Safe,
                 _ => Caller::Open,
             };
         };
         let g = &cm.funcs[gi];
-        let through = |env: &Env<'a>| -> Local {
-            let arrival = replay(cm, g.body, call.1, env.clone());
+        let resolve = |arrival: &replay::Arrival<'a>| -> Local {
             match arrival.reach {
                 Reach::No(line) => Local::Safe(format!("guard at {}:L{}", cm.rel, line + 1)),
                 Reach::Unknown => Local::Open,
-                Reach::Yes => match run(&self.bind(callee, call, &arrival.env)) {
+                Reach::Yes => match self.run_call(callee, call, &arrival.env, run) {
                     Local::Safe(_) if arrival.existential => Local::Open,
                     other => other,
                 },
             }
         };
-        match through(&Env::new()) {
+        let through = |env: &Env<'a>| resolve(&replay(cm, g.body, call.1, env.clone()));
+        let unconstrained = replay(cm, g.body, call.1, Env::new());
+        match resolve(&unconstrained) {
             Local::Hit => {
                 if search.depth >= MAX_DEPTH || !search.spend() {
                     return Caller::Open;
@@ -613,14 +659,36 @@ impl<'a> Program<'a> {
                     Some((Status::Proved, chain)) => {
                         Caller::Hit(format!("{chain}, called with the witness at {at}"))
                     }
-                    Some((Status::Discharged, _)) => Caller::Safe,
                     _ => Caller::Open,
                 };
             }
             Local::Safe(_) => return Caller::Safe,
             _ => {}
         }
-        let (mut related, mut open) = (false, false);
+        // Only a bare, unmodified parameter has the same preimage as the
+        // callee witness. A local write (even a Free shadow) invalidates it.
+        if unconstrained.reach == Reach::Yes && !unconstrained.existential {
+            let f = &self.modules[callee.0].funcs[callee.1];
+            for (p, arg) in f.params.iter().zip(self.arguments(callee, call)) {
+                if let Some((a, b)) = arg
+                    && b == a + 1
+                    && let Some(name) = cm.ident(a)
+                    && let Some(w) = seen.get(p.name)
+                    && g.params
+                        .iter()
+                        .any(|q| q.name == name && accepts(q.class, w) && in_range(q, w))
+                    && !unconstrained.env.contains_key(name)
+                    && search.spend()
+                    && matches!(
+                        replay(cm, g.body, call.1, witness_env(g, name, w)).reach,
+                        Reach::No(_)
+                    )
+                {
+                    return Caller::Safe;
+                }
+            }
+        }
+        // Probes are existential only. Exhausting them never proves safety.
         for p in g.params.iter().filter(|p| !p.name.is_empty()) {
             // The callee's own witness is the first value worth forwarding.
             let mut bindings: Vec<_> = seen.iter().collect();
@@ -638,33 +706,20 @@ impl<'a> Program<'a> {
                     return Caller::Open;
                 }
                 let env = witness_env(g, p.name, &w);
-                match through(&env) {
-                    Local::Unrelated => {}
-                    Local::Safe(_) => related = true,
-                    Local::Open => open = true,
-                    Local::Hit if search.depth >= MAX_DEPTH => open = true,
-                    Local::Hit => {
-                        let next = search.deeper();
-                        match self.settle_flags((call.0, gi), &env, true, &through, &next) {
-                            Some((Status::Proved, chain)) => {
-                                return Caller::Hit(format!(
-                                    "{chain}, {}={} passed on at {at}",
-                                    p.name,
-                                    show(&w)
-                                ));
-                            }
-                            Some((Status::Discharged, _)) => related = true,
-                            _ => open = true,
-                        }
-                    }
+                if through(&env) == Local::Hit
+                    && search.depth < MAX_DEPTH
+                    && let Some((Status::Proved, chain)) =
+                        self.settle_flags((call.0, gi), &env, true, &through, &search.deeper())
+                {
+                    return Caller::Hit(format!(
+                        "{chain}, {}={} passed on at {at}",
+                        p.name,
+                        show(&w)
+                    ));
                 }
             }
         }
-        if related && !open {
-            Caller::Safe
-        } else {
-            Caller::Open
-        }
+        Caller::Open
     }
 }
 
@@ -802,7 +857,7 @@ fn utf8_witnesses(m: &Module<'_>, f: &Func<'_>) -> Vec<Val> {
         }
         if bounds < 4 {
             let bound = match t.kind {
-                Kind::Num => crate::symbolic::module::parse_num(t.text),
+                Kind::Num => crate::symbolic::module::parse_num(t.text, m.lang),
                 Kind::Ident => m.consts.get(t.text).copied().and_then(|c| c.as_f64()),
                 _ => None,
             };

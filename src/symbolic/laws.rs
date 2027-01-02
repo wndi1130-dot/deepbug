@@ -11,7 +11,8 @@ use crate::symbolic::concat::{Alphabet, Built, Part, alphabet, built_at, is_esca
 use crate::symbolic::lex::{Kind, Lang, close_of, unescape};
 use crate::symbolic::module::{Func, Module, Param, Ty, join, split_commas};
 use crate::symbolic::replay::{
-    Env, Eval, Num, Reach, Val, expression_start, operands, receiver_start, replay,
+    Env, Eval, Num, Reach, TryFlow, Val, expression_start, operands, receiver_start, replay,
+    replay_with_element, writes,
 };
 use crate::symbolic::rx::{Implicit, Precedence, anchor_precedence};
 use crate::symbolic::{
@@ -753,7 +754,7 @@ impl<'a> Laws<'_, 'a> {
                 match arrival.reach {
                     Reach::No(line) => guard(m, line),
                     Reach::Unknown => Local::Open,
-                    Reach::Yes => match Eval::new(m, &arrival.env).range(lo, hi) {
+                    Reach::Yes => match Eval::new(m, &arrival.env, &f.params).range(lo, hi) {
                         Val::Bool(false) if matches!(values.get(p.name),Some(Val::Num(n,_)) if n.is_nan()) => {
                             Local::Hit
                         }
@@ -803,7 +804,7 @@ impl<'a> Laws<'_, 'a> {
                         Reach::Unknown => Local::Open,
                         Reach::Yes => {
                             let seen = [receiver, argument]
-                                .map(|r| Eval::new(m, &arrival.env).range(r.0, r.1));
+                                .map(|r| Eval::new(m, &arrival.env, &f.params).range(r.0, r.1));
                             let nan = |v: &Val| matches!(v, Val::Num(n, _) if n.is_nan());
                             if seen.iter().any(nan) {
                                 Local::Hit
@@ -865,13 +866,28 @@ impl<'a> Laws<'_, 'a> {
         if !uses(m, &source, p.name) {
             return None;
         }
-        // Only a parameter typed directly with `NotNan` guarantees NaN-free elements; upstream
-        // `.filter(|&x| NotNan::new(x).is_err())` or `total_cmp`/`OrderedFloat` filters can
-        // retain NaN, so downgrade all source-level filter/wrapper expressions to `Status::Open`!
-        if p.ty.contains("NotNan") {
+        // Only the complete element type carries the wrapper contract.
+        // A tuple, a field or a similarly named type may still expose a raw float.
+        let ty = p.ty.trim_start_matches('&');
+        let ty = ty.strip_prefix("mut").unwrap_or(ty).trim_start();
+        let element = ty
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .or_else(|| {
+                ty.strip_prefix("Vec<")
+                    .or_else(|| ty.strip_prefix("VecDeque<"))
+                    .and_then(|s| s.strip_suffix('>'))
+            });
+        let wrapper = element.and_then(|t| {
+            let (path, inner) = t.split_once('<')?;
+            matches!(inner, "f32>" | "f64>").then_some(path.rsplit("::").next()?)
+        });
+        if matches!(wrapper, Some("NotNan" | "OrderedFloat"))
+            && !(open..site.saturating_sub(1)).any(|k| m.text(k) == "." && m.text(k + 1) == "0")
+        {
             return Some((
                 Status::Discharged,
-                "collection parameter uses a NaN-free wrapper type (`NotNan`)".into(),
+                "the collection element type provides a total ordering".into(),
             ));
         }
         if uses_any(m, &source, &["NotNan", "total_cmp", "OrderedFloat"])
@@ -887,10 +903,25 @@ impl<'a> Laws<'_, 'a> {
         // IEEE self-inequality checks (`a != a || b != b`).
         let closure_slice: Vec<usize> = (open..site).collect();
         let closure_self_neq = (open..site).any(|k| {
-            m.text(k) == "!="
-                && k > open
-                && m.ident(k - 1).is_some()
-                && m.ident(k - 1) == m.ident(k + 1)
+            if m.text(k) != "!=" {
+                return false;
+            }
+            let mut end = k + 1;
+            while end < site && m.text(end) == "*" {
+                end += 1;
+            }
+            if end >= site || m.ident(end).is_none() {
+                return false;
+            }
+            end += 1;
+            while end + 1 < site
+                && m.text(end) == "."
+                && matches!(m.toks[end + 1].kind, Kind::Ident | Kind::Num)
+            {
+                end += 2;
+            }
+            let len = end - (k + 1);
+            k >= open + len && (0..len).all(|n| m.text(k - len + n) == m.text(k + 1 + n))
         });
         if uses_any(m, &closure_slice, NAN_FILTERS) || closure_self_neq {
             return Some((
@@ -921,7 +952,13 @@ impl<'a> Laws<'_, 'a> {
         let pre_has_control = (f.body.0..pre_end).any(|j| {
             matches!(
                 m.text(j),
-                "if" | "assert" | "debug_assert" | "ensure" | "return" | "retain" | "for"
+                "if" | "assert"
+                    | "debug_assert"
+                    | "ensure"
+                    | "return"
+                    | "retain"
+                    | "for"
+                    | "for_each"
             )
         });
         let mut pre_sort_nan_guard = false;
@@ -1260,7 +1297,7 @@ impl<'a> Laws<'_, 'a> {
                 Reach::Unknown => return Local::Open,
                 Reach::Yes => {}
             }
-            let text = match Eval::new(m, &arrival.env).range(receiver.0, receiver.1) {
+            let text = match Eval::new(m, &arrival.env, &f.params).range(receiver.0, receiver.1) {
                 Val::Str(s) => s,
                 _ => return Local::Unrelated,
             };
@@ -1269,14 +1306,23 @@ impl<'a> Laws<'_, 'a> {
             } else {
                 Local::Safe("every offset falls on a character boundary".into())
             };
-            // Evaluate ALL bounds before deciding `Local::Hit`: if ANY bound evaluates to
-            // `Val::Nil` (e.g. `&s[1..s.find("z")?]`), the `?` returns early before slicing runs!
-            let evaluated: Vec<(Val, bool)> = bounds
-                .iter()
-                .map(|&(r, inclusive)| (Eval::new(m, &arrival.env).range(r.0, r.1), inclusive))
-                .collect();
-            if evaluated.iter().any(|(v, _)| *v == Val::Nil) {
-                return verdict;
+            // A return from either bound occurs before indexing, even when
+            // the value itself has been consumed by an arithmetic operation.
+            let mut evaluated = Vec::new();
+            for &(r, inclusive) in &bounds {
+                let mut eval = Eval::new(m, &arrival.env, &f.params);
+                let value = eval.range(r.0, r.1);
+                match eval.try_flow {
+                    TryFlow::Return => {
+                        return if arrival.existential {
+                            Local::Open
+                        } else {
+                            guard(m, m.toks[r.0].line)
+                        };
+                    }
+                    TryFlow::Unknown => return Local::Open,
+                    TryFlow::Continue => evaluated.push((value, inclusive)),
+                }
             }
             let mut resolved_bounds: Vec<usize> = Vec::new();
             for (val, inclusive) in evaluated {
@@ -1735,29 +1781,35 @@ impl<'a> Laws<'_, 'a> {
                 (eq + 3).max(scope.0)
             };
             let shadowed_same_block = redecl_lo < i && {
-                let mut bdepth = 0i32;
-                let mut found = false;
-                for j in redecl_lo..i {
-                    match m.text(j) {
-                        "{" => bdepth += 1,
-                        "}" => bdepth -= 1,
-                        _ if bdepth == 0
+                let mut depth = 0usize;
+                (redecl_lo..i).any(|j| match m.text(j) {
+                    // Inspect the pattern *before* entering its braces.
+                    "{" | "["
+                        if depth == 0
+                            && close_of(&m.toks, j).is_some_and(|end| {
+                                end < i
+                                    && m.text(end) == "="
+                                    && m.mentions((j + 1, end - 1), &[name])
+                            }) =>
+                    {
+                        true
+                    }
+                    "{" => {
+                        depth += 1;
+                        false
+                    }
+                    "}" => {
+                        depth = depth.saturating_sub(1);
+                        false
+                    }
+                    _ => {
+                        depth == 0
                             && m.ident(j) == Some(name)
                             && (matches!(m.text(j.wrapping_sub(1)), "const" | "let" | "var")
                                 || (m.text(j.wrapping_sub(1)) != "."
-                                    && matches!(m.text(j + 1), "=" | "&&=" | "||=" | "??="))
-                                || (matches!(m.text(j.wrapping_sub(1)), "[" | "{" | ",")
-                                    && (j + 1..i).take(6).any(|t| {
-                                        matches!(m.text(t), "]" | "}") && m.text(t + 1) == "="
-                                    }))) =>
-                        {
-                            found = true;
-                            break;
-                        }
-                        _ => {}
+                                    && matches!(m.text(j + 1), "=" | "&&=" | "||=" | "??=")))
                     }
-                }
-                found
+                })
             };
             if (module_scoped && f.params.iter().any(|p| p.name == name)) || shadowed_same_block {
                 continue;
@@ -1787,80 +1839,42 @@ impl<'a> Laws<'_, 'a> {
                         "the dictionary accepts any string; the key's origin is not modelled"
                             .into(),
                     )),
-                    KeyOrigin::Element(src_params, loop_at, loop_body) => {
-                        let mut pre_env = Env::new();
-                        for sp in src_params {
-                            pre_env.insert(sp, Val::Tainted);
-                        }
-                        let arrival_loop = replay(m, f.body, loop_at, pre_env);
-                        match arrival_loop.reach {
-                            Reach::No(line) => Some((
-                                Status::Discharged,
-                                format!("loop excluded at {}:L{}", m.rel, line + 1),
-                            )),
-                            Reach::Unknown => Some((
-                                Status::Open,
-                                "a pre-loop guard on the input collection is outside the model"
-                                    .into(),
-                            )),
-                            Reach::Yes => {
-                                let mut any_hit = false;
-                                let mut any_open = arrival_loop.existential;
-                                for &proto in PROTOTYPE_KEYS {
-                                    let mut env = arrival_loop.env.clone();
-                                    env.insert(word, Val::Str(proto.into()));
-                                    let arrival = replay(m, loop_body, i, env);
-                                    match arrival.reach {
-                                        Reach::No(_) => {}
-                                        Reach::Unknown => any_open = true,
-                                        Reach::Yes => {
-                                            match Eval::new(m, &arrival.env).range(key.0, key.1) {
-                                                Val::Str(s)
-                                                    if PROTOTYPE_KEYS.contains(&s.as_str()) =>
-                                                {
-                                                    any_hit = true;
-                                                    break;
-                                                }
-                                                Val::Str(_) | Val::Num(..) => {
-                                                    if arrival.existential {
-                                                        any_open = true;
-                                                    }
-                                                }
-                                                _ => any_open = true,
-                                            }
+                    KeyOrigin::Element(source, loop_at) => {
+                        // Settle boolean parameters once and replay one continuous
+                        // path. The loop binds the witness in its own scope without
+                        // resetting earlier assumptions, taint or branch choices.
+                        let env = Env::from([(source, Val::Tainted)]);
+                        let entry =
+                            f.public && self.p.callers(mi, fi).as_ref().is_none_or(Vec::is_empty);
+                        let run = |e: &Env<'a>| {
+                            let mut unresolved = false;
+                            for &proto in PROTOTYPE_KEYS {
+                                let element = Some((loop_at, word, Val::Str(proto.into())));
+                                let arrival = replay_with_element(m, f.body, i, e.clone(), element);
+                                match arrival.reach {
+                                    Reach::No(_) => {}
+                                    Reach::Unknown => unresolved = true,
+                                    Reach::Yes => match arrival.env.get(word) {
+                                        Some(Val::Str(s))
+                                            if PROTOTYPE_KEYS.contains(&s.as_str()) =>
+                                        {
+                                            return if entry { Local::Hit } else { Local::Open };
                                         }
-                                    }
-                                }
-                                if any_hit {
-                                    let callers = self.p.callers(mi, fi);
-                                    let entry =
-                                        f.public && callers.as_ref().is_none_or(Vec::is_empty);
-                                    Some(if entry {
-                                        (
-                                            Status::Proved,
-                                            format!("`{word}` ranges over caller-supplied strings"),
-                                        )
-                                    } else {
-                                        (
-                                            Status::Open,
-                                            format!(
-                                                "`{word}` ranges over input strings; caller constraints not settled"
-                                            ),
-                                        )
-                                    })
-                                } else if any_open {
-                                    Some((
-                                        Status::Open,
-                                        "loop-body guard on key is outside the model".into(),
-                                    ))
-                                } else {
-                                    Some((
-                                        Status::Discharged,
-                                        "all prototype keys are excluded inside the loop".into(),
-                                    ))
+                                        Some(Val::Str(_) | Val::Num(..))
+                                            if !arrival.existential => {}
+                                        _ => unresolved = true,
+                                    },
                                 }
                             }
-                        }
+                            if unresolved {
+                                Local::Open
+                            } else {
+                                Local::Safe(
+                                    "all prototype keys are excluded on the loop path".into(),
+                                )
+                            }
+                        };
+                        self.p.settle((mi, fi), &env, false, &run)
                     }
                     KeyOrigin::Parameter(param) => {
                         let env = Env::from([(param, Val::Str("constructor".into()))]);
@@ -1871,7 +1885,7 @@ impl<'a> Laws<'_, 'a> {
                                 Reach::Unknown => return Local::Open,
                                 Reach::Yes => {}
                             }
-                            match Eval::new(m, &arrival.env).range(key.0, key.1) {
+                            match Eval::new(m, &arrival.env, &f.params).range(key.0, key.1) {
                                 Val::Str(s) if PROTOTYPE_KEYS.contains(&s.as_str()) => Local::Hit,
                                 Val::Str(_) | Val::Num(..) if !arrival.existential => {
                                     Local::Safe("the key is not an inherited name".into())
@@ -2329,228 +2343,42 @@ fn is_pipe_joined_expr(m: &Module<'_>, mut lo: usize, mut hi: usize) -> bool {
 /// is a raw pipe-joined expression AND `name` is never reassigned in any subsequent block,
 /// arrow, or conditional before `end` (fail-closed to `false` / `Status::Open` on ambiguity).
 fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) -> bool {
-    let mut paren_depth = 0i32;
-    let mut brace_depth = 0i32;
-    let mut latest: Option<(usize, usize)> = None;
-    let mut k = start;
-    while k < end {
-        let txt = m.text(k);
-        // Skip nested function / closure bodies cleanly (skip past parameter parens first so
-        // `def f(cfg={}):` doesn't mistake `{}` in defaults/types for the body). If the skipped
-        // body mutates `name` (e.g. JS `const wrap = () => { p = ... }; wrap();` or Python
-        // `nonlocal p`), conservatively invalidate any earlier `latest` pipe-join binding!
-        let writes_in_range = |lo_r: usize, hi_r: usize| -> bool {
-            (lo_r..hi_r).any(|t| {
-                m.ident(t) == Some(name)
-                    && m.text(t.wrapping_sub(1)) != "."
-                    && (matches!(m.text(t + 1), "=" | "+=" | ":=" | "&&=" | "||=" | "??=")
-                        || (m.text(t + 1) == ":"
-                            && (t + 2..hi_r)
-                                .take_while(|&u| !matches!(m.text(u), ";" | "{" | "}"))
-                                .any(|u| m.text(u) == "="))
-                        || (matches!(m.text(t.wrapping_sub(1)), "{" | "[" | ",")
-                            && (t + 1..hi_r)
-                                .take_while(|&u| m.text(u) != ";")
-                                .take(6)
-                                .any(|u| matches!(m.text(u), "}" | "]") && m.text(u + 1) == "="))
-                        || (m.text(t + 1) == ","
-                            && (t + 2..hi_r)
-                                .take_while(|&u| !matches!(m.text(u), ";" | "{" | "}" | "(" | ")"))
-                                .take(12)
-                                .any(|u| m.text(u) == "=")))
-            })
-        };
-        if matches!(txt, "def" | "fn" | "function") && k > start {
-            let mut j = k + 1;
-            while j < end && m.text(j) != "{" {
-                if matches!(m.text(j), "(" | "[") {
-                    j = close_of(&m.toks, j).unwrap_or(end);
-                } else {
-                    j += 1;
-                }
-            }
-            if j < end
-                && m.text(j) == "{"
-                && let Some(cl) = close_of(&m.toks, j)
-                && cl <= end
-            {
-                if writes_in_range(j + 1, cl) {
-                    latest = None;
-                }
-                k = cl;
-                continue;
-            }
-        }
-        if txt == "=>"
-            && m.text(k + 1) == "{"
-            && let Some(cl) = close_of(&m.toks, k + 1)
-            && cl <= end
-        {
-            if writes_in_range(k + 2, cl) {
-                latest = None;
-            }
-            k = cl;
+    // Work backwards from the use. Only a plain top-level assignment can
+    // establish the fact. Any other write (also in a closure, default,
+    // loop header or destructuring pattern) kills it.
+    for &k in m.occurrences(name, (start, end)).iter().rev() {
+        if matches!(m.text(k.wrapping_sub(1)), "." | "?.") {
             continue;
         }
-        match txt {
-            "(" | "[" => {
-                paren_depth += 1;
-                k += 1;
-                continue;
-            }
-            ")" | "]" => {
-                paren_depth = (paren_depth - 1).max(0);
-                k += 1;
-                continue;
-            }
-            "{" => {
-                // Skip nested block-local `const`/`let` destructuring (`if (cfg) { const { p = ... } = cfg; }`)
-                // ONLY when `name` is not written inside a default initializer expression (`{ a = (p = ...) }`);
-                // for `({ p } = ...)`, `var { p } = ...`, and object literals `{ run() { p = ... } }`,
-                // scan all writes to `name` and invalidate `latest`!
-                if m.lang == Lang::Web
-                    && m.toks[k].kind != Kind::Layout
-                    && matches!(
-                        m.text(k.wrapping_sub(1)),
-                        "const" | "let" | "var" | "=" | "(" | "," | "return"
-                    )
-                    && let Some(cl) = close_of(&m.toks, k)
-                    && cl <= end
-                {
-                    let is_nested_block_decl =
-                        brace_depth > 0 && matches!(m.text(k.wrapping_sub(1)), "const" | "let");
-                    if !is_nested_block_decl {
-                        if writes_in_range(k + 1, cl)
-                            || (m.text(cl) == "="
-                                && (k + 1..cl).any(|t| {
-                                    m.ident(t) == Some(name) && m.text(t.wrapping_sub(1)) != "."
-                                }))
-                        {
-                            latest = None;
-                        }
-                    } else {
-                        // Even inside `const { a = (p = ...) } = cfg`, a parenthesized/nested write
-                        // to outer `p` inside a default expression mutates outer `p`!
-                        let writes_in_default = (k + 1..cl).any(|t| {
-                            m.ident(t) == Some(name)
-                                && m.text(t.wrapping_sub(1)) == "("
-                                && matches!(m.text(t + 1), "=" | "+=" | "&&=" | "||=" | "??=")
-                        });
-                        if writes_in_default {
-                            latest = None;
-                        }
-                    }
-                    k = cl;
-                    continue;
-                }
-                brace_depth += 1;
-                k += 1;
-                continue;
-            }
-            "}" => {
-                brace_depth = (brace_depth - 1).max(0);
-                k += 1;
-                continue;
-            }
-            _ => {}
-        }
-        // Catch ANY write to `name` — including Python annotated `p: str = ...`, walrus `p := ...`,
-        // parenthesized `(p = ...)`, destructured `({ p } = ...)` / `[p] = [...]`, compound logical
-        // `p &&= ...` / `p ||= ...` / `p ??= ...`, and unbracketed Python tuple unpacking `p, _ = ...`.
-        if k + 2 < end && m.ident(k) == Some(name) && m.text(k.wrapping_sub(1)) != "." {
-            let is_walrus_or_paren_write = matches!(m.text(k + 1), ":=" | "&&=" | "||=" | "??=")
-                || (paren_depth > 0 && matches!(m.text(k + 1), "=" | "+=" | "&&=" | "||=" | "??="));
-            let is_annotated_assign = m.text(k + 1) == ":"
-                && (k + 2..end)
-                    .take_while(|&t| !matches!(m.text(t), ";" | "{" | "}" | "\n"))
-                    .any(|t| m.text(t) == "=");
-            let is_destr_assign = matches!(m.text(k.wrapping_sub(1)), "{" | "[" | ",")
-                && (k + 1..end)
-                    .take_while(|&t| !matches!(m.text(t), ";"))
-                    .take(6)
-                    .any(|t| matches!(m.text(t), "}" | "]") && m.text(t + 1) == "=");
-            let is_tuple_unpack = m.text(k + 1) == ","
-                && (k + 2..end)
-                    .take_while(|&t| !matches!(m.text(t), ";" | "{" | "}" | "(" | ")"))
-                    .take(12)
-                    .any(|t| m.text(t) == "=");
-            if is_walrus_or_paren_write || is_annotated_assign || is_destr_assign || is_tuple_unpack
-            {
-                latest = None;
-                k += 1;
-                continue;
-            }
-        }
-        if paren_depth == 0
-            && k + 2 < end
-            && m.ident(k) == Some(name)
-            && m.text(k.wrapping_sub(1)) != "."
-            && matches!(m.text(k + 1), "=" | "+=")
+        if m.text(k + 1) == ":"
+            && (k + 2..end)
+                .take_while(|&i| !matches!(m.text(i), ";" | "}"))
+                .any(|i| m.text(i) == "=")
         {
-            // Check whether this assignment is preceded on the same statement by an arrow `=>`
-            // or unbraced control-flow header (`if (...) p = ...`, `else p = ...`).
-            let stmt_lo = (start..k)
-                .rev()
-                .find(|&t| matches!(m.text(t), ";" | "{" | "}"))
-                .map_or(start, |t| t + 1);
-            let is_conditional_or_arrow = (stmt_lo..k).any(|t| {
-                matches!(
-                    m.text(t),
-                    "=>" | "if" | "else" | "for" | "while" | "try" | "catch" | "case"
-                )
-            });
-            if brace_depth > 0 || is_conditional_or_arrow {
-                // Assignment inside a nested block (e.g. Python `if '|' in p: p = f'(?:{p})'`),
-                // expression arrow `() => p = ...`, or unbraced `if`: cannot prove raw pipe-join
-                // and invalidates any earlier outer pipe-join binding!
-                latest = None;
-                k += 1;
-                continue;
-            }
-            let is_plain_assign = m.text(k + 1) == "=";
-            let mut j = k + 2;
-            let mut depth = 0i32;
-            let mut stmt_end = end;
-            while j < end {
-                match m.text(j) {
-                    "(" | "[" | "{" => depth += 1,
-                    ")" | "]" | "}" => {
-                        if depth == 0 {
-                            stmt_end = j;
-                            break;
-                        }
-                        depth -= 1;
-                    }
-                    ";" if depth == 0 => {
-                        stmt_end = j;
-                        break;
-                    }
-                    _ if depth == 0
-                        && m.toks[j].line > m.toks[k].line
-                        && matches!(
-                            m.text(j),
-                            "const" | "let" | "var" | "return" | "if" | "for" | "while" | "def"
-                        ) =>
-                    {
-                        stmt_end = j;
-                        break;
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            latest = if is_plain_assign {
-                Some((k + 2, stmt_end))
-            } else {
-                None
+            return false;
+        }
+        if !writes(m, k, end) {
+            continue;
+        }
+        let head = if matches!(m.text(k.wrapping_sub(1)), "const" | "let" | "var") {
+            k - 1
+        } else {
+            k
+        };
+        if m.text(k + 1) != "=" || !at_top_level_stmt(m, start, head) {
+            return false;
+        }
+        let mut stop = k + 2;
+        while stop < end && m.text(stop) != ";" {
+            stop = match m.text(stop) {
+                "(" | "[" | "{" => close_of(&m.toks, stop).unwrap_or(end).min(end),
+                ")" | "]" | "}" => break,
+                _ => stop + 1,
             };
         }
-        k += 1;
+        return is_pipe_joined_expr(m, k + 2, stop);
     }
-    let Some((lo, hi)) = latest else {
-        return false;
-    };
-    is_pipe_joined_expr(m, lo, hi)
+    false
 }
 
 /// How the regex literal at `i` is used, or `None` when it is an ordinary string.
@@ -2750,8 +2578,8 @@ enum KeyOrigin<'a> {
     /// Literal, numeric, own key or a declared finite type.
     Closed,
     Parameter(&'a str),
-    /// Element of a caller-supplied collection of strings: `(src_params, for_tok, loop_body_range)`.
-    Element(Vec<&'a str>, usize, Range),
+    /// Validated input collection and the exact loop binding its element.
+    Element(&'a str, usize),
     Unknown,
 }
 
@@ -2811,7 +2639,7 @@ fn key_origin<'a>(
             best_loop = Some((i, close, loop_body));
         }
     }
-    let Some((i, close, loop_body)) = best_loop else {
+    let Some((i, close, _)) = best_loop else {
         return KeyOrigin::Unknown;
     };
     let Some(of) = (i + 2..close).find(|&k| matches!(m.text(k), "of" | "in")) else {
@@ -2824,54 +2652,70 @@ fn key_origin<'a>(
     if (i + 2..of).any(|t| matches!(m.text(t), "[" | "{")) {
         return KeyOrigin::Unknown;
     }
-    let source = flow(m, f.body, (of + 1, close - 1));
-    // Reject composite/branching/concat/length/typeof expressions where a StrSeq param
-    // may only be inspected (e.g. `[items.length]`, `"n" + items.length`, `typeof items`), and
-    // reject any call except single-arg non-empty literal `.split("<sep>")` (never `s.split("")`,
-    // `s.split(",", 0)`, regex `.split(/[^0-9]+/)`, `.filter`, `.map`, `.reduce`, `.match`, etc.).
-    if source.iter().any(|&k| {
-        matches!(
-            m.text(k),
-            "?" | "&&" | "||" | "??" | "[" | "+" | "length" | "typeof"
-        )
-    }) {
-        return KeyOrigin::Unknown;
+    // Whitelist the whole source expression. A mere mention of a string
+    // collection says nothing about property chains or later assignments.
+    let mut expr = (of + 1, close - 1);
+    let mut before = i;
+    let mut split = false;
+    let mut visited = HashSet::new();
+    while expr.0 < expr.1 {
+        let (a, b) = expr;
+        let Some(src) = m.ident(a) else { break };
+        if !visited.insert(src) {
+            break;
+        }
+        if b == a + 6
+            && m.text(a + 1) == "."
+            && m.text(a + 2) == "split"
+            && m.text(a + 3) == "("
+            && m.toks[a + 4].kind == Kind::Str
+            && !unescape(&m.toks[a + 4]).is_empty()
+            && m.text(a + 5) == ")"
+            && !split
+        {
+            split = true;
+        } else if b != a + 1 {
+            break;
+        }
+        let mut init = None;
+        for &k in m.occurrences(src, (f.body.0, before)) {
+            if matches!(m.text(k.wrapping_sub(1)), "let" | "const" | "var") {
+                if init.is_some() || !at_top_level_stmt(m, f.body.0, k - 1) {
+                    return KeyOrigin::Unknown;
+                }
+                let mut eq = k + 1;
+                if m.text(eq) == ":" {
+                    while eq < before && !matches!(m.text(eq), "=" | ";") {
+                        eq += 1;
+                    }
+                }
+                if eq >= before || m.text(eq) != "=" {
+                    return KeyOrigin::Unknown;
+                }
+                let Some(end) = (eq + 1..before).find(|&t| m.text(t) == ";") else {
+                    return KeyOrigin::Unknown;
+                };
+                init = Some((k, (eq + 1, end)));
+            } else if writes(m, k, before) {
+                return KeyOrigin::Unknown;
+            }
+        }
+        if let Some((decl, rhs)) = init {
+            before = decl;
+            expr = rhs;
+            continue;
+        }
+        if let Some(p) = f.params.iter().find(|p| p.name == src)
+            && matches!(
+                (p.class, split),
+                (Ty::StrSeq | Ty::Untyped, false) | (Ty::Str, true)
+            )
+        {
+            return KeyOrigin::Element(p.name, i);
+        }
+        break;
     }
-    let has_non_literal_split_call = source.iter().any(|&k| {
-        m.text(k) == "("
-            && !(k >= 2
-                && m.text(k - 1) == "split"
-                && m.text(k - 2) == "."
-                && m.toks
-                    .get(k + 1)
-                    .is_some_and(|t| t.kind == Kind::Str && !unescape(t).is_empty())
-                && m.text(k + 2) == ")")
-    });
-    if has_non_literal_split_call {
-        return KeyOrigin::Unknown;
-    }
-    let direct = close - 1 - (of + 1) == 1;
-    let src_params: Vec<&'a str> = f
-        .params
-        .iter()
-        .filter(|p| uses(m, &source, p.name))
-        .map(|p| p.name)
-        .collect();
-    if src_params.is_empty() {
-        return KeyOrigin::Unknown;
-    }
-    let has_split = uses_any(m, &source, &["split"]);
-    let valid_origin = f.params.iter().any(|p| {
-        uses(m, &source, p.name)
-            && (p.class == Ty::StrSeq
-                || (p.class == Ty::Str && has_split)
-                || (p.class == Ty::Untyped && direct))
-    });
-    if valid_origin {
-        KeyOrigin::Element(src_params, i, loop_body)
-    } else {
-        KeyOrigin::Unknown
-    }
+    KeyOrigin::Unknown
 }
 
 #[derive(Clone, Debug)]

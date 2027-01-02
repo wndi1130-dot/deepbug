@@ -201,7 +201,7 @@ pub(crate) fn detect_lang(path: &Path) -> Option<&'static str> {
         "rs" => Some("rust"),
         "py" => Some("python"),
         "ts" | "tsx" | "mts" => Some("typescript"),
-        "js" | "mjs" => Some("javascript"),
+        "js" | "mjs" | "cjs" | "jsx" => Some("javascript"),
         "go" => Some("go"),
         _ => None,
     }

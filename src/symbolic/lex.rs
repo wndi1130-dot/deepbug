@@ -66,7 +66,7 @@ impl Tok<'_> {
 }
 
 const PUNCT3: &[&str] = &[
-    "===", "!==", "...", "..=", "**=", "<<=", ">>=", "&&=", "||=", "??=", "//=", "&^=",
+    "===", "!==", "...", "..=", "**=", "<<=", "&&=", "||=", "//=", "&^=",
 ];
 const PUNCT2: &[&str] = &[
     "==", "!=", "<=", ">=", "&&", "||", "=>", "->", "::", "..", "+=", "-=", "*=", "/=", "%=", "|=",
@@ -414,9 +414,13 @@ impl<'a> Lexer<'a> {
             Lang::Python => PUNCT2_PY,
             Lang::Rust => &[],
         };
-        if rest.starts_with(">>>=") {
-            4
-        } else if PUNCT3.iter().any(|p| rest.starts_with(p)) {
+        // Keep adjacent generic closers separate, including the last one
+        // before '='. Only expression consumers may combine them as shifts.
+        if rest.starts_with(">=") && self.out.last().is_some_and(|t| t.is(">")) {
+            1
+        } else if (self.lang == Lang::Web && rest.starts_with("??="))
+            || PUNCT3.iter().any(|p| rest.starts_with(p))
+        {
             3
         } else if PUNCT2.iter().chain(extra).any(|p| {
             rest.starts_with(p) && !(self.lang == Lang::Python && matches!(*p, "&&" | "||"))
@@ -604,6 +608,16 @@ fn python_layout<'a>(tokens: Vec<Tok<'a>>, lines: &[&str]) -> Vec<Tok<'a>> {
 }
 
 pub fn lex<'a>(src: &'a str, lang: Lang) -> Vec<Tok<'a>> {
+    lex_with_comments(src, lang, |_| {})
+}
+
+/// Observe actual line comments at the same lexical boundary that skips
+/// quoted, raw and block-comment text. Comments never become code tokens.
+pub(crate) fn lex_with_comments<'a>(
+    src: &'a str,
+    lang: Lang,
+    mut line_comment: impl FnMut(&'a str),
+) -> Vec<Tok<'a>> {
     let mut lexer = Lexer {
         src,
         pos: 0,
@@ -612,10 +626,13 @@ pub fn lex<'a>(src: &'a str, lang: Lang) -> Vec<Tok<'a>> {
         out: Vec::with_capacity(src.len() / 4),
     };
     while let Some(first) = lexer.rest().chars().next() {
+        let start = lexer.pos;
         if first.is_whitespace() {
             lexer.advance(first.len_utf8());
         } else if !lexer.comment() {
             lexer.next_token(first);
+        } else if let Some(body) = src[start..lexer.pos].strip_prefix("//") {
+            line_comment(body);
         }
     }
     link(match lang {

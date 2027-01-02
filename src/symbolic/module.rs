@@ -168,10 +168,8 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
                 angle_depth += 1;
             }
             ">" if allow_angles && depth == 0 && angle_depth > 0 => {
+                // A closed generic may itself be a member of a union.
                 angle_depth -= 1;
-                if angle_depth == 0 {
-                    in_default_type = false;
-                }
             }
             "," if depth == 0 && angle_depth == 0 => {
                 parts.push((start, i));
@@ -180,7 +178,7 @@ fn split_params(toks: &[Tok<'_>], lo: usize, hi: usize, allow_angles: bool) -> V
                 in_default = false;
                 in_default_type = false;
             }
-            "." if depth == 0 && angle_depth == 0 && in_default_type => {}
+            "." | "|" | "&" | "?" if depth == 0 && angle_depth == 0 && in_default_type => {}
             _ if depth == 0 && angle_depth == 0 && in_default_type => {
                 in_default_type = false;
             }
@@ -908,7 +906,7 @@ impl<'a> Builder<'a, '_> {
     }
 }
 
-pub fn parse_num(text: &str) -> Option<f64> {
+pub fn parse_num(text: &str, lang: Lang) -> Option<f64> {
     fn strip_int_suffix(s: &str) -> &str {
         for suf in [
             "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
@@ -954,6 +952,13 @@ pub fn parse_num(text: &str) -> Option<f64> {
         return u128::from_str_radix(digits, 8).ok().map(|v| v as f64);
     }
     let mut body = clean.as_str();
+    if lang == Lang::Go
+        && clean.len() > 1
+        && clean.starts_with('0')
+        && clean.bytes().all(|b| b.is_ascii_digit())
+    {
+        return u128::from_str_radix(&clean, 8).ok().map(|v| v as f64);
+    }
     for suf in [
         "f64", "f32", "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16",
         "u8", "i8", "n",
@@ -1014,97 +1019,124 @@ pub fn is_exact_f64_int(raw: &str) -> bool {
     body.parse::<u128>().is_ok_and(|n| n < (1u128 << 53))
 }
 
-fn module_consts<'a>(toks: &[Tok<'a>], funcs: &[Func<'a>]) -> HashMap<&'a str, ConstVal> {
+/// Scan only module statements. Skip entire balanced groups (including
+/// multiline parameter lists and synthetic Python suites) before looking
+/// for declarations. Parse each declaration from the name forwards so a
+/// type annotation can never be mistaken for the binding.
+fn module_consts<'a>(
+    toks: &[Tok<'a>],
+    funcs: &[Func<'a>],
+    lang: Lang,
+) -> HashMap<&'a str, ConstVal> {
     let mut out = HashMap::new();
-    let mut brace_depth = 0i32;
-    for (i, t) in toks.iter().enumerate() {
-        match t.text {
-            "{" => brace_depth += 1,
-            "}" => brace_depth = (brace_depth - 1).max(0),
-            _ => {}
-        }
-        if i < 1 || !(t.is("=") || t.is(":=")) || brace_depth != 0 {
+    let group = |i: usize| toks[i].is("(") || toks[i].is("[") || toks[i].is("{");
+    let mut i = 0;
+    while i < toks.len() {
+        if group(i) {
+            i = close_of(toks, i).unwrap_or(toks.len());
             continue;
         }
-        if funcs.iter().any(|f| f.contains(i)) {
+        let decl = match lang {
+            Lang::Python => i == 0 || toks[i - 1].is(";") || toks[i - 1].is("}"),
+            Lang::Rust => {
+                (toks[i].is("const") || toks[i].is("static"))
+                    && !toks.get(i + 1).is_some_and(|t| t.is("fn"))
+            }
+            Lang::Web => toks[i].is("const") || toks[i].is("let") || toks[i].is("var"),
+            Lang::Go => toks[i].is("const") || toks[i].is("var"),
+        };
+        if !decl || !toks[i].is_ident() || funcs.iter().any(|f| f.contains(i)) {
+            i += 1;
             continue;
         }
-        // Walk left on the same line to identify `const`/`static`/`var`/`let` and binding name.
-        let mut name = None;
-        let mut saw_const = false;
-        let mut saw_mutable_kw = false;
-        let mut is_f32_ty = false;
-        let mut is_f64_ty = false;
-        let mut valid_lhs = true;
-        for left in toks[..i].iter().rev() {
-            if left.line != t.line {
+        let immutable = toks[i].is("const");
+        let mut lo = i + usize::from(lang != Lang::Python);
+        if lang == Lang::Rust && toks.get(lo).is_some_and(|t| t.is("mut")) {
+            lo += 1;
+        }
+        if !toks.get(lo).is_some_and(Tok::is_ident) {
+            i += 1;
+            continue;
+        }
+        let mut end = lo;
+        while end < toks.len() && !toks[end].is(";") {
+            if toks[end].kind == Kind::Layout && toks[end].is("{") {
                 break;
             }
-            match left.text {
-                "const" => {
-                    saw_const = true;
-                    break;
-                }
-                "static" | "mut" | "let" | "var" => {
-                    saw_mutable_kw = true;
-                    break;
-                }
-                "pub" | "export" => break,
-                "f32" | "float32" => is_f32_ty = true,
-                "f64" | "float64" => is_f64_ty = true,
-                _ if left.is_ident() => name = Some(left.text),
-                _ if left.is(":") => {}
-                _ => {
-                    valid_lhs = false;
-                    break;
-                }
-            }
-        }
-        let Some(name) = name.filter(|_| valid_lhs) else {
-            continue;
-        };
-        let Some(rhs) = toks.get(i + 1) else {
-            continue;
-        };
-        let single_num = rhs.kind == Kind::Num
-            && toks
-                .get(i + 2)
-                .is_none_or(|n| n.is(";") || n.is(")") || n.line > rhs.line);
-        if saw_const && !saw_mutable_kw && single_num && t.is("=") {
-            let clean = rhs.text.replace('_', "");
-            let base_prefix = clean.starts_with("0x")
-                || clean.starts_with("0X")
-                || clean.starts_with("0b")
-                || clean.starts_with("0B")
-                || clean.starts_with("0o")
-                || clean.starts_with("0O");
-            let is_f32_lit = !base_prefix && clean.ends_with("f32");
-            let is_float_lit = !base_prefix
-                && (clean.contains('.')
-                    || clean.contains('e')
-                    || clean.contains('E')
-                    || clean.ends_with("f64"));
-            if is_f32_ty || is_f32_lit {
-                out.insert(name, ConstVal::Opaque);
-            } else if let Some(value) = parse_num(rhs.text) {
-                if is_f64_ty || is_float_lit {
-                    out.insert(name, ConstVal::Real(value));
-                } else if is_exact_f64_int(rhs.text) {
-                    out.insert(name, ConstVal::Int(value));
-                } else {
-                    // Integer constant >= 2^53 cannot be represented exactly in f64!
-                    out.insert(name, ConstVal::Opaque);
-                }
+            end = if group(end) {
+                close_of(toks, end).unwrap_or(toks.len())
             } else {
-                out.insert(name, ConstVal::Opaque);
-            }
-        } else {
-            // Top-level mutable globals (`var enabled = 0`, `FLAG = 1`, `FLAG = True`, `static`)
-            // and non-literal `const` declarations are opaque (tainted), NEVER `Val::Free`!
-            out.insert(name, ConstVal::Opaque);
+                end + 1
+            };
         }
+        let slots = if lang == Lang::Web {
+            split_params(toks, lo, end, true)
+        } else {
+            vec![(lo, end)]
+        };
+        for (start, stop) in slots {
+            if start >= stop || !toks[start].is_ident() {
+                continue;
+            }
+            let mut eq = start + 1;
+            while eq < stop && !toks[eq].is("=") {
+                eq = if group(eq) {
+                    close_of(toks, eq).unwrap_or(stop)
+                } else {
+                    eq + 1
+                };
+            }
+            if eq >= stop {
+                continue;
+            }
+            if matches!(lang, Lang::Python | Lang::Go) {
+                // Parallel assignment does not imply a scalar literal binding.
+                let mut k = start;
+                while k < eq && toks[k].is_ident() && toks[k + 1].is(",") {
+                    out.insert(toks[k].text, ConstVal::Opaque);
+                    k += 2;
+                }
+                if k > start {
+                    if k < eq && toks[k].is_ident() {
+                        out.insert(toks[k].text, ConstVal::Opaque);
+                    }
+                    continue;
+                }
+                if lang == Lang::Python && eq != start + 1 && !toks[start + 1].is(":") {
+                    continue;
+                }
+            }
+            let value = if immutable && stop == eq + 2 && toks[eq + 1].kind == Kind::Num {
+                numeric_const(&toks[start + 1..eq], toks[eq + 1].text, lang)
+            } else {
+                ConstVal::Opaque
+            };
+            out.insert(toks[start].text, value);
+        }
+        i = end.max(i + 1);
     }
     out
+}
+
+fn numeric_const(ty: &[Tok<'_>], raw: &str, lang: Lang) -> ConstVal {
+    let Some(value) = parse_num(raw, lang) else {
+        return ConstVal::Opaque;
+    };
+    let clean = raw.replace('_', "");
+    let decimal = !["0x", "0X", "0b", "0B", "0o", "0O"]
+        .iter()
+        .any(|s| clean.starts_with(s));
+    if ty.iter().any(|t| t.is("f32") || t.is("float32")) || (decimal && clean.ends_with("f32")) {
+        ConstVal::Opaque
+    } else if ty.iter().any(|t| t.is("f64") || t.is("float64"))
+        || (decimal && (clean.contains(['.', 'e', 'E']) || clean.ends_with("f64")))
+    {
+        ConstVal::Real(value)
+    } else if is_exact_f64_int(raw) {
+        ConstVal::Int(value)
+    } else {
+        ConstVal::Opaque
+    }
 }
 
 impl<'a> Module<'a> {
@@ -1112,7 +1144,7 @@ impl<'a> Module<'a> {
         let lang = Lang::from_tag(file.lang)?;
         let toks = lex(src, lang);
         let funcs = Builder { toks: &toks, lang }.funcs();
-        let consts = module_consts(&toks, &funcs);
+        let consts = module_consts(&toks, &funcs, lang);
         let mut places: HashMap<&'a str, Vec<usize>> = HashMap::new();
         for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.is_ident()) {
             places.entry(t.text).or_default().push(i);
@@ -1208,6 +1240,54 @@ mod tests {
         let text = file.lines.join("\n");
         let module = Module::build(&file, &text).unwrap();
         check(&module);
+    }
+
+    #[test]
+    fn neon_pass8_module_bindings_are_structural() {
+        with_module(
+            "rust",
+            r#"const TAG: &str = "ok";
+const OPT: Option<u32> = Some(1);
+const TABLE: [u8; 2] = [1, 2];"#,
+            |m| {
+                for name in ["TAG", "OPT", "TABLE"] {
+                    assert_eq!(m.consts.get(name), Some(&ConstVal::Opaque), "{name}");
+                }
+            },
+        );
+        with_module(
+            "typescript",
+            "const a = 1, b = 2, c: Foo<string, number> = make();",
+            |m| {
+                assert_eq!(m.consts.get("a"), Some(&ConstVal::Int(1.0)));
+                assert_eq!(m.consts.get("b"), Some(&ConstVal::Int(2.0)));
+                assert_eq!(m.consts.get("c"), Some(&ConstVal::Opaque));
+            },
+        );
+        with_module(
+            "python",
+            "A, B = 1, 2\ndef other(\n    a,\n    flag=1\n):\n    pass\n",
+            |m| {
+                assert_eq!(m.consts.len(), 2);
+                for name in ["A", "B"] {
+                    assert_eq!(m.consts.get(name), Some(&ConstVal::Opaque));
+                }
+            },
+        );
+        with_module("go", "package p\nconst Mode = 0644\n", |m| {
+            assert_eq!(m.consts.get("Mode"), Some(&ConstVal::Int(420.0)));
+        });
+        for prefix in ["Foo[] | ", "Foo<number> & ", "(Foo | Baz)[] & ", "Foo | "] {
+            let src = format!(
+                "function f(a = x as {prefix}Bar<string, number>, b: string) {{ return b; }}"
+            );
+            with_module("typescript", &src, |m| {
+                assert_eq!(
+                    m.funcs[0].params.iter().map(|p| p.name).collect::<Vec<_>>(),
+                    ["a", "b"]
+                );
+            });
+        }
     }
 
     #[test]
