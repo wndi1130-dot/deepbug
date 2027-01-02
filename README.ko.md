@@ -150,6 +150,6 @@ GitHub Action도 있음(`uses: wndi1130-dot/deepbug@v5.0.0`). 입력값과 예�
 
 ## 라이선스
 
-라이선스를 아직 정하지 않았음. 라이선스 파일이 생기기 전까지는 일반 저작권이 적용됨.
+[MIT 라이선스](LICENSE)를 따름.
 
 <sub>[귀제비](https://wndi1130-dot.github.io/)가 만들었음</sub>
