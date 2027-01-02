@@ -10,8 +10,10 @@
 //! "inputs":["..."]}]]}`. An explicit provider uses the same verifier.
 //! Workspaces protect the original from normal edits, not hostile code.
 //! Execute untrusted programs only inside an external OS sandbox.
+mod anticheat;
 mod backend;
 mod cli;
+mod fold;
 mod oracle;
 #[cfg(test)]
 mod tests;

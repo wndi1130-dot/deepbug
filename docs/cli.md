@@ -1,12 +1,17 @@
 # CLI reference
 
-Moved from the README (v3.0.0; earlier notes from v2.6.0 and v2.8.0 are kept). Run `deepbug --help` for the built-in usage text. Everything here was checked against `src/main.rs` at commit `6326b5e`.
+Moved from the README (updated for v5.0.0; earlier notes from v2.6.0–v3.0.0 are kept). Run `deepbug --help` for the built-in usage text.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
 | `deepbug doctor [<repo_dir>]` | Zero-write preflight checking `git`/`gh`/`curl`/toolchains, local Ollama, API env vars, and `verify.md`. |
+| `deepbug prove <path> [--json]` | Zero-token closed-world symbolic prover (`15 ProofLaw` variants / `12 symbolic::Law` rules + concrete RME witnesses). |
+| `deepbug lean-verify <path> [--json] [--emit <file>]` | Export and verify standalone Lean 4.35 (`Init`-only, zero `sorry`, zero `Lean.ofReduceBool`) proof certificates. |
+| `deepbug solve [OPTIONS] [--dry-run]` | Fail-first neuro-symbolic synthesis loop with Hoare `∂P` boundary extraction, SHA-256 oracle lock, and anti-cheat guard. |
+| `deepbug entropy <repo_dir> [--top N] [--json]` | Dual-entropy hotspot ranker (structural Shannon entropy + peer-guard Bernoulli Jensen-Shannon divergence). |
+| `deepbug calibrate --signals <m:v:c,...> [--formal proven\|discharged\|neutral]` | Correlated Kish Bayesian EVOI posterior calibration across model families and formal oracles. |
 | `deepbug policy-gate <repo_dir> [...] [--slug <owner/repo>]` | Deterministic Stage-0 AI/PR governance gate (local + org-level + auto-close bots). |
 | `deepbug slice <repo_dir> --slug <o/r> --out <tasks.jsonl> [--max-shards N] [--raw]` | Generate neuro-symbolic shards (or `--raw` baseline shards for ablation). |
 | `deepbug hunt <repo_dir> --slug <o/r> --out-dir <dir> [--provider ...] [--model ...] [--model-b ...] [--falsify]` | End-to-end Stages 0->5 orchestrator producing `policy.json`, `consensus.json`, `falsified.json`, `report.sarif`, `report.html`, `report.md`, `decision_trail.tsv`. |
@@ -98,10 +103,10 @@ With `--dry-run`, `hunt` stops after Stage 1 and prints `dry_run_ok` with the sh
 
 ## GitHub Action
 
-From the v3.0.0 README:
+Example workflow (v5.0.0):
 
 ```yaml
-- uses: wndi1130-dot/deepbug@v3.0.0
+- uses: wndi1130-dot/deepbug@v5.0.0
   with:
     provider: openrouter
     model: deepseek/deepseek-chat

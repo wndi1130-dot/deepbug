@@ -39,13 +39,17 @@ theorem path_prefix_not_segment_contained :
     let escapeSegs := ["srv", "app-secret"]
     List.isPrefixOf baseChars escapeChars = true ∧
     List.isPrefixOf baseSegs escapeSegs = false := by
-  decide
+  decide +kernel
 
 -- @bounds
 theorem constructor_lower_bound_no_underflow (w k c : Nat) (hck : c ≤ k) :
     (max w k - c) + c = max w k := by
   have hle : c ≤ max w k := Nat.le_trans hck (Nat.le_max_right w k)
   exact Nat.sub_add_cancel hle
+
+-- @domain-emptiness
+theorem domain_emptiness_witness : ∃ x c : Nat, x < c :=
+  ⟨0, 1, by decide +kernel⟩
 
 -- @nan-order
 inductive FloatExt where
@@ -61,7 +65,7 @@ theorem nan_unwrap_or_eq_breaks_transitivity :
     buggyNanCmp (.num 1) .nan = .eq ∧
     buggyNanCmp .nan (.num 0) = .eq ∧
     buggyNanCmp (.num 1) (.num 0) ≠ .eq := by
-  decide
+  decide +kernel
 
 -- @state
 structure PatchState (T : Type) where

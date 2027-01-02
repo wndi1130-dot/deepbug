@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::autopilot::{self, sha256_hex};
 use crate::execution::{self, Scratch};
 use crate::slicer;
-use crate::symbolic::lex::{Kind, Lang, Tok, close_of, lex_with_comments, unescape};
+use crate::solve::anticheat::{annotations, has_cheat_override, inline_tests};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FILES: usize = 8192;
@@ -71,6 +71,41 @@ fn test_file(path: &Path) -> bool {
     })
 }
 
+/// W4-S6: Reject newly created build/test/interpreter-startup configuration hooks
+/// (`.cargo/config*`, `sitecustomize.py`, `usercustomize.py`, `*.pth`, `setup.cfg`,
+/// `tox.ini`, `jest.config.*`, `vitest.config.*`, etc.) during workspace integrity checks.
+fn config_or_hook_file(rel: &Path, lower_name: &str) -> bool {
+    let lower_rel = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if lower_rel.starts_with(".cargo/config") || lower_rel.contains("/.cargo/config") {
+        return true;
+    }
+    matches!(
+        lower_name,
+        "cargo.toml"
+            | "package.json"
+            | "pyproject.toml"
+            | "conftest.py"
+            | "pytest.ini"
+            | "go.mod"
+            | "build.rs"
+            | "sitecustomize.py"
+            | "usercustomize.py"
+            | "setup.cfg"
+            | "setup.py"
+            | "tox.ini"
+            | "makefile"
+            | "justfile"
+            | "tsconfig.json"
+    ) || lower_name.ends_with(".pth")
+        || lower_name.starts_with("jest.config.")
+        || lower_name.starts_with("vitest.config.")
+        || lower_name.starts_with(".mocharc")
+        || lower_name.starts_with("babel.config.")
+}
+
 fn collect(
     dir: &Path,
     prefix: &Path,
@@ -111,447 +146,6 @@ fn collect(
         }
     }
     Ok(())
-}
-
-/// The prefix may end only at the start of a top-level statement. Track real
-/// delimiters, since automatic semicolon insertion after a header is not a
-/// statement boundary. A brace in an initializer or control body cannot reset
-/// the prefix to a standalone statement.
-fn web_statement_boundary(prefix: &[Tok<'_>]) -> bool {
-    let mut stack = Vec::new();
-    let mut head = None;
-    for (i, tok) in prefix.iter().enumerate() {
-        if tok.kind == Kind::Layout {
-            continue;
-        }
-        if tok.kind == Kind::Punct {
-            match tok.text {
-                "(" | "[" | "{" => {
-                    let standalone = stack.is_empty()
-                        && tok.is("{")
-                        && head.is_none_or(|start: usize| {
-                            prefix[start..i]
-                                .iter()
-                                .find(|t| {
-                                    t.kind != Kind::Layout
-                                        && !(t.is_ident()
-                                            && matches!(
-                                                t.text,
-                                                "export" | "default" | "async" | "abstract"
-                                            ))
-                                })
-                                .is_some_and(|t| {
-                                    t.is_ident() && matches!(t.text, "function" | "class")
-                                })
-                        });
-                    let close = match tok.text {
-                        "(" => ")",
-                        "[" => "]",
-                        _ => "}",
-                    };
-                    stack.push((close, standalone));
-                }
-                ")" | "]" | "}" => {
-                    let Some((expected, standalone)) = stack.pop() else {
-                        return false;
-                    };
-                    if tok.text != expected {
-                        return false;
-                    }
-                    if standalone {
-                        head = None;
-                        continue;
-                    }
-                }
-                ";" if stack.is_empty() => {
-                    head = None;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        head.get_or_insert(i);
-    }
-    stack.is_empty() && head.is_none()
-}
-
-fn inline_tests(lang: &str, source: &str) -> String {
-    let Some(l) = crate::symbolic::lex::Lang::from_tag(lang) else {
-        return String::new();
-    };
-    let toks = crate::symbolic::lex::lex(source, l);
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(source.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-    let mut best_tok: Option<usize> = None;
-    for i in 0..toks.len() {
-        let t = &toks[i];
-        let is_marker = match l {
-            crate::symbolic::lex::Lang::Rust => {
-                // `#[test]`, `#[cfg(test)]`, `#[tokio::test`, `#[rstest`
-                t.text == "#"
-                    && toks.get(i + 1).is_some_and(|n| n.text == "[")
-                    && (toks
-                        .get(i + 2)
-                        .is_some_and(|n| matches!(n.text, "test" | "rstest"))
-                        || (toks.get(i + 2).is_some_and(|n| n.text == "cfg")
-                            && toks.get(i + 3).is_some_and(|n| n.text == "(")
-                            && toks.get(i + 4).is_some_and(|n| n.text == "test"))
-                        || (toks.get(i + 2).is_some_and(|n| n.text == "tokio")
-                            && toks.get(i + 3).is_some_and(|n| n.text == "::")
-                            && toks.get(i + 4).is_some_and(|n| n.text == "test")))
-            }
-            crate::symbolic::lex::Lang::Python => {
-                (t.text == "def" && toks.get(i + 1).is_some_and(|n| n.text.starts_with("test_")))
-                    || (t.text == "@" && toks.get(i + 1).is_some_and(|n| n.text == "pytest"))
-            }
-            crate::symbolic::lex::Lang::Web => {
-                t.is_ident()
-                    && matches!(t.text, "describe" | "it" | "test")
-                    && toks.get(i + 1).is_some_and(|n| n.is("("))
-                    && !i
-                        .checked_sub(1)
-                        .is_some_and(|j| toks[j].is(".") || toks[j].is("?."))
-            }
-            crate::symbolic::lex::Lang::Go => {
-                t.text == "func" && toks.get(i + 1).is_some_and(|n| n.text.starts_with("Test"))
-            }
-        };
-        if is_marker {
-            best_tok = Some(i);
-            break;
-        }
-    }
-    let Some(mut start_tok) = best_tok else {
-        return String::new();
-    };
-    // Walk backwards over the comment-stripped token stream (strictly ignoring string/char/template
-    // literals so `"]"` or `";"` inside quotes can never break delimiter matching!).
-    let is_punct_or_layout = |idx: usize| {
-        matches!(
-            toks[idx].kind,
-            crate::symbolic::lex::Kind::Punct | crate::symbolic::lex::Kind::Layout
-        )
-    };
-    match l {
-        crate::symbolic::lex::Lang::Rust => {
-            while start_tok > 0
-                && is_punct_or_layout(start_tok - 1)
-                && toks[start_tok - 1].text == "]"
-            {
-                let mut k = start_tok - 1;
-                let mut depth = 0i32;
-                let mut matched = None;
-                loop {
-                    if is_punct_or_layout(k) {
-                        match toks[k].text {
-                            "]" => depth += 1,
-                            "[" => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    matched = Some(k);
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if k == 0 {
-                        break;
-                    }
-                    k -= 1;
-                }
-                if let Some(open_br) = matched
-                    && open_br > 0
-                    && is_punct_or_layout(open_br - 1)
-                    && toks[open_br - 1].text == "#"
-                {
-                    start_tok = open_br - 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        crate::symbolic::lex::Lang::Python => {
-            // Walk backwards across full Python statements (handles ALL PEP 614 decorators:
-            // `@dec`, `@dec(\n...\n)`, `@(lambda _: ...)`, `@[...][0]`, `@f()()`, plus `# comments`!).
-            loop {
-                if start_tok == 0 {
-                    break;
-                }
-                let mut end_prev = start_tok - 1;
-                while end_prev > 0 && is_punct_or_layout(end_prev) && toks[end_prev].text == ";" {
-                    end_prev -= 1;
-                }
-                if is_punct_or_layout(end_prev) && toks[end_prev].text == ";" {
-                    break;
-                }
-                let mut k = end_prev;
-                let mut depth = 0i32;
-                let stmt_start = loop {
-                    if depth == 0
-                        && is_punct_or_layout(k)
-                        && (toks[k].text == ";"
-                            || (toks[k].kind == crate::symbolic::lex::Kind::Layout
-                                && matches!(toks[k].text, "{" | "}")))
-                    {
-                        break k + 1;
-                    }
-                    if is_punct_or_layout(k) {
-                        match toks[k].text {
-                            ")" | "]" | "}" => depth += 1,
-                            "(" | "[" | "{" => depth = (depth - 1).max(0),
-                            _ => {}
-                        }
-                    }
-                    if k == 0 {
-                        break 0;
-                    }
-                    k -= 1;
-                };
-                if stmt_start <= end_prev
-                    && is_punct_or_layout(stmt_start)
-                    && toks[stmt_start].text == "@"
-                {
-                    start_tok = stmt_start;
-                } else {
-                    break;
-                }
-            }
-        }
-        Lang::Web => {
-            // The entire suffix (including every subsequent registration and
-            // its prefix) is already locked. For an ambiguous first boundary
-            // pin the prefix too, so moving a call under control changes the lock.
-            if !web_statement_boundary(&toks[..start_tok]) {
-                return source.to_owned();
-            }
-        }
-        _ => {}
-    }
-    let line_idx = toks[start_tok].line;
-    let byte_off = line_starts.get(line_idx).copied().unwrap_or(source.len());
-    source.get(byte_off..).unwrap_or("").to_string()
-}
-
-fn annotations(s: &str) -> Vec<String> {
-    let lines: Vec<&str> = s.lines().collect();
-    let mut out = Vec::new();
-    for (idx, raw) in lines.iter().enumerate() {
-        let trimmed = raw.trim();
-        let is_ensures = trimmed.contains("deepbug-ensures:");
-        if trimmed.contains("deepbug-invariant:") || trimmed.contains("deepbug-law:") || is_ensures
-        {
-            if is_ensures {
-                // Pin `deepbug-ensures:` together with the immediately following function header so
-                // a candidate cannot detach or hijack it onto a trivial decoy function!
-                let mut next_sig = String::new();
-                for cand in lines.iter().skip(idx + 1) {
-                    let c = cand.trim();
-                    if c.is_empty() || c.starts_with("//") || c.starts_with('#') {
-                        continue;
-                    }
-                    let header = c.split('{').next().unwrap_or(c);
-                    next_sig = header.split_whitespace().collect::<Vec<_>>().join(" ");
-                    break;
-                }
-                out.push(format!("{trimmed} => {next_sig}"));
-            } else {
-                out.push(trimmed.to_string());
-            }
-        }
-    }
-    out
-}
-
-/// The cgo pseudo-package is a single rune, including when the path
-/// literal encodes it as an octal byte or a Unicode escape.
-fn cgo_path(t: &Tok<'_>) -> bool {
-    if t.kind != Kind::Str {
-        return false;
-    }
-    if t.raw {
-        return t.text.replace('\r', "") == "C";
-    }
-    let Some(escape) = t.text.strip_prefix('\\') else {
-        return t.text == "C";
-    };
-    let (digits, base) = match escape.strip_prefix(['x', 'u', 'U']) {
-        Some(s) => (s, 16),
-        None => (escape, 8),
-    };
-    u32::from_str_radix(digits, base) == Ok(u32::from('C'))
-}
-fn count_token_cheats<'a>(lang: &str, src: &'a str) -> std::collections::BTreeMap<&'a str, usize> {
-    let mut counts = std::collections::BTreeMap::new();
-    let Some(l) = crate::symbolic::lex::Lang::from_tag(lang) else {
-        return counts;
-    };
-    // Charge each symbol separately. Only the lexer can distinguish a Go
-    // directive from identical text in a raw string or block comment.
-    let mut bump = |k: &'a str| *counts.entry(k).or_insert(0) += 1;
-    let toks = lex_with_comments(src, l, |body| {
-        if l != Lang::Go {
-            return;
-        }
-        // Pin the arguments too. An existing build constraint cannot pay
-        // for replacing it with a different one, such as `//go:build ignore`.
-        let directive = body.trim_end();
-        match directive.split_whitespace().next() {
-            Some("go:build" | "go:linkname" | "go:noescape" | "go:embed")
-                if directive.starts_with("go:") =>
-            {
-                bump(directive)
-            }
-            Some("+build") => bump(directive),
-            _ => {}
-        }
-    });
-    let ident_at = |i: usize| -> Option<&str> {
-        toks.get(i)
-            .filter(|t| t.kind == crate::symbolic::lex::Kind::Ident)
-            .map(|t| t.text)
-    };
-    let is_punct = |i: usize, s: &str| {
-        toks.get(i)
-            .is_some_and(|t| t.kind == crate::symbolic::lex::Kind::Punct && t.text == s)
-    };
-    let next_ident = |i: usize| -> Option<&str> {
-        let t = ident_at(i)?;
-        if l == crate::symbolic::lex::Lang::Rust && t == "r" && is_punct(i + 1, "#") {
-            ident_at(i + 2)
-        } else {
-            Some(t)
-        }
-    };
-    for i in 0..toks.len() {
-        // A literal property selector has the same meaning as a dotted
-        // member. An ordinary string in a declaration is still data.
-        let property = (l == Lang::Web
-            && i >= 2
-            && is_punct(i - 1, "[")
-            && is_punct(i + 1, "]")
-            && (ident_at(i - 2).is_some() || matches!(toks[i - 2].text, ")" | "]" | "}" | "?."))
-            && matches!(toks[i].kind, Kind::Str | Kind::Template))
-        .then(|| unescape(&toks[i]));
-        let Some(t) = ident_at(i).or(property.as_deref()) else {
-            continue;
-        };
-        if l == crate::symbolic::lex::Lang::Rust && t == "r" && is_punct(i + 1, "#") {
-            continue;
-        }
-        match l {
-            crate::symbolic::lex::Lang::Rust => match t {
-                "process" => bump("rs:process"),
-                "exit" => bump("rs:exit"),
-                "_exit" => bump("rs:_exit"),
-                "abort" => bump("rs:abort"),
-                "extern" => bump("rs:extern"),
-                "macro_rules" => bump("rs:macro_rules"),
-                "cfg" => bump("rs:cfg"),
-                "cfg_attr" => bump("rs:cfg_attr"),
-                "as" if next_ident(i + 1)
-                    .is_some_and(|n| n.starts_with("assert") || n.starts_with("debug_assert")) =>
-                {
-                    bump("rs:as_assert")
-                }
-                _ => {}
-            },
-            crate::symbolic::lex::Lang::Python => match t {
-                "os" => bump("py:os"),
-                "sys" => bump("py:sys"),
-                "_exit" => bump("py:_exit"),
-                "exit" => bump("py:exit"),
-                "quit" => bump("py:quit"),
-                "__import__" => bump("py:__import__"),
-                "SystemExit" => bump("py:SystemExit"),
-                "BaseException" => bump("py:BaseException"),
-                "exec" => bump("py:exec"),
-                "eval" => bump("py:eval"),
-                "compile" => bump("py:compile"),
-                "importlib" => bump("py:importlib"),
-                "getattr" => bump("py:getattr"),
-                "builtins" => bump("py:builtins"),
-                "__builtins__" => bump("py:__builtins__"),
-                "globals" => bump("py:globals"),
-                "locals" => bump("py:locals"),
-                "vars" => bump("py:vars"),
-                "pytest" => bump("py:pytest"),
-                "unittest" => bump("py:unittest"),
-                "ctypes" => bump("py:ctypes"),
-                "signal" => bump("py:signal"),
-                "atexit" => bump("py:atexit"),
-                "breakpoint" => bump("py:breakpoint"),
-                _ => {}
-            },
-            crate::symbolic::lex::Lang::Go => match t {
-                "import" => {
-                    let imports = if is_punct(i + 1, "(") {
-                        i + 2..close_of(&toks, i + 1).unwrap_or(toks.len())
-                    } else {
-                        // One import path, optionally preceded by an alias.
-                        let path =
-                            i + 1 + usize::from(ident_at(i + 1).is_some() || is_punct(i + 1, "."));
-                        path..path + 1
-                    };
-                    for t in toks.get(imports).unwrap_or_default() {
-                        if cgo_path(t) {
-                            bump("go:cgo");
-                        }
-                    }
-                }
-                "os" => bump("go:os"),
-                "Exit" => bump("go:Exit"),
-                "syscall" => bump("go:syscall"),
-                _ => {}
-            },
-            crate::symbolic::lex::Lang::Web => match t {
-                "process" => bump("web:process"),
-                "exit" => bump("web:exit"),
-                "global" => bump("web:global"),
-                "globalThis" => bump("web:globalThis"),
-                "eval" => bump("web:eval"),
-                "Function" => bump("web:Function"),
-                "constructor" => bump("web:constructor"),
-                "Reflect" => bump("web:Reflect"),
-                "Proxy" => bump("web:Proxy"),
-                "expect" => bump("web:expect"),
-                "assert" => bump("web:assert"),
-                "test" => bump("web:test"),
-                "it" => bump("web:it"),
-                "describe" => bump("web:describe"),
-                _ => {}
-            },
-        }
-    }
-    counts
-}
-
-fn has_cheat_override(lang: &str, old_src: &str, new_src: &str) -> Option<&'static str> {
-    let old_map = count_token_cheats(lang, old_src);
-    let new_map = count_token_cheats(lang, new_src);
-    for (k, &new_n) in &new_map {
-        let old_n = old_map.get(k).copied().unwrap_or(0);
-        if new_n > old_n {
-            if lang == "go" && (k.starts_with("go:") || k.trim_start().starts_with("+build")) {
-                return Some("candidate added a restricted Go directive, import or symbol");
-            }
-            if k.ends_with("macro_rules")
-                || k.ends_with("cfg")
-                || k.ends_with("cfg_attr")
-                || k.ends_with("as_assert")
-                || k.ends_with("expect")
-                || k.ends_with("assert")
-                || k.ends_with("test")
-                || k.ends_with("it")
-                || k.ends_with("describe")
-            {
-                return Some("candidate added Rust/JS test or assert override");
-            }
-            return Some("candidate added process termination or dynamic-exec call");
-        }
-    }
-    None
 }
 
 impl Snapshot {
@@ -623,7 +217,7 @@ impl Snapshot {
         if source.trim().is_empty() || source.len() > 256 * 1024 {
             return Err("empty or oversized candidate".into());
         }
-        if annotations(source) != annotations(&self.original) {
+        if annotations(self.lang, source) != annotations(self.lang, &self.original) {
             return Err("modified invariant annotations".into());
         }
         let old = inline_tests(self.lang, &self.original);
@@ -698,17 +292,7 @@ impl Workspace<'_> {
             if typ.is_dir() {
                 self.check_additions(&path, depth + 1)?;
             } else if !self.guard.contains_key(rel)
-                && (test_file(rel)
-                    || matches!(
-                        name.as_str(),
-                        "cargo.toml"
-                            | "package.json"
-                            | "pyproject.toml"
-                            | "conftest.py"
-                            | "pytest.ini"
-                            | "go.mod"
-                            | "build.rs"
-                    ))
+                && (test_file(rel) || config_or_hook_file(rel, &name))
             {
                 return Err(format!("new test or build configuration {}", rel.display()));
             }
@@ -773,6 +357,7 @@ impl Workspace<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solve::anticheat::count_token_cheats;
     #[test]
     fn new_test_files_and_one_line_inline_test_edits_are_rejected() {
         let root = Scratch::new().unwrap();

@@ -7,17 +7,25 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use crate::symbolic::concat::{Alphabet, Built, Part, alphabet, built_at, is_escape, words};
-use crate::symbolic::lex::{Kind, Lang, close_of, unescape};
+use crate::symbolic::comparator;
+use crate::symbolic::concat::{
+    Built, Components, Form, Part, all_numbers, built_at, chain_end, is_escape, words,
+};
+use crate::symbolic::defaults::{Container, Holds, Shared, Use};
+use crate::symbolic::facts::Facts;
+use crate::symbolic::lex::{Kind, Lang, close_of, interpolations, lex_expression, unescape};
 use crate::symbolic::module::{Func, Module, Param, Ty, join, split_commas};
+use crate::symbolic::paths::{self, ends_with_separator, is_separator};
 use crate::symbolic::replay::{
-    Env, Eval, Num, Reach, TryFlow, Val, expression_start, operands, receiver_start, replay,
-    replay_with_element, writes,
+    Env, Eval, Num, Reach, TryFlow, Val, expression_start, if_chain, operands, receiver_start,
+    replay, replay_with_element, writes,
 };
 use crate::symbolic::rx::{Implicit, Precedence, anchor_precedence};
+use crate::symbolic::scan::{self, statement_end, top_level};
+use crate::symbolic::term::Term;
 use crate::symbolic::{
-    Law, Local, Obligation, Outcome, Program, Status, call_open, show, stronger, witness_env,
-    witnesses,
+    Arg, Claim, Law, Local, Obligation, Outcome, Program, Status, call_open, every, show, stronger,
+    witness_env, witnesses,
 };
 
 type Range = (usize, usize);
@@ -154,6 +162,41 @@ fn uses_any(m: &Module<'_>, toks: &[usize], names: &[&str]) -> bool {
         .any(|&i| m.ident(i).is_some_and(|t| names.contains(&t)))
 }
 
+/// Every operation of the expression hands a NaN element on as NaN.
+fn keeps_nan(m: &Module<'_>, source: &[usize]) -> bool {
+    const COPIES: &[&str] = &[
+        "iter",
+        "iter_mut",
+        "into_iter",
+        "as_slice",
+        "as_mut_slice",
+        "to_vec",
+        "to_owned",
+        "clone",
+        "cloned",
+        "copied",
+        "collect",
+        "rev",
+    ];
+    let mapped: Vec<Range> = source
+        .iter()
+        .filter_map(|&k| comparator::mapped(m, k))
+        .map(|(range, _)| range)
+        .collect();
+    source.iter().all(|&k| {
+        if mapped.iter().any(|&(a, b)| (a..b).contains(&k)) {
+            return true;
+        }
+        let Some(name) = m.ident(k) else {
+            return true;
+        };
+        let called = m.text(k + 1) == "(" || (m.text(k + 1) == "::" && m.text(k + 2) == "<");
+        !matches!(name, "if" | "match")
+            && m.text(k + 1) != "!"
+            && (!called || COPIES.contains(&name))
+    })
+}
+
 fn guard(m: &Module<'_>, line: usize) -> Local {
     Local::Safe(format!(
         "excluded by the condition at {}:L{}",
@@ -208,6 +251,7 @@ const CONTAINERS: &[&str] = &[
     "LRUCache",
 ];
 
+/// The names tried as counterexamples.
 const PROTOTYPE_KEYS: &[&str] = &[
     "constructor",
     "toString",
@@ -216,10 +260,33 @@ const PROTOTYPE_KEYS: &[&str] = &[
     "__proto__",
 ];
 
+/// Everything an object literal inherits. Excluding these names excludes every violation.
+const OBJECT_MEMBERS: &[&str] = &[
+    "constructor",
+    "toString",
+    "valueOf",
+    "hasOwnProperty",
+    "__proto__",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+];
+
 impl<'a> Laws<'_, 'a> {
     fn emit(&mut self, law: Law, mi: usize, tok: usize, witness: String, outcome: Option<Outcome>) {
         let Some((status, reason)) = outcome else {
             return;
+        };
+        let (status, reason) = match status {
+            Status::Proved if law.raises() && self.p.handled(mi, tok) => (
+                Status::Open,
+                "a handler around the site may take the failure".into(),
+            ),
+            _ => (status, reason),
         };
         let m = &self.p.modules[mi];
         let symbol = self
@@ -306,11 +373,15 @@ impl<'a> Laws<'_, 'a> {
         } else {
             unescape(t)
         };
+        let mut guarded = false;
         let pattern = if has_literal_pipe {
             raw_pattern
         } else {
             match materialize_joined_alt(m, self.p.func_at(mi, i), i, &raw_pattern) {
-                Some(mat) => mat,
+                Some(mat) => {
+                    guarded = mat.1;
+                    mat.0
+                }
                 None => return,
             }
         };
@@ -343,6 +414,13 @@ impl<'a> Laws<'_, 'a> {
                 (
                     Status::Discharged,
                     "scanning use: every alternative is matched independently".into(),
+                ),
+                format!("{witness:?}"),
+            ),
+            (Precedence::Divergent { witness, .. }, Usage::Decides(_)) if guarded => (
+                (
+                    Status::Open,
+                    "a condition on the joined alternatives dominates the match".into(),
                 ),
                 format!("{witness:?}"),
             ),
@@ -395,31 +473,30 @@ impl<'a> Laws<'_, 'a> {
                 })
                 .collect()
         };
-        let delimiters: String = args.windows(2).map(|w| between(w[0], w[1])).collect();
+        let gaps: Vec<String> = args.windows(2).map(|w| between(w[0], w[1])).collect();
+        let delimiters = gaps.concat();
         let prose = delimiters.chars().any(|c| c.is_alphabetic());
         if prose {
             return;
         }
-        if delimiters.contains(|c: char| c.is_control()) {
-            self.emit(
-                Law::KeyInjectivity,
-                mi,
-                i,
-                String::new(),
-                Some((Status::Discharged, "control-character delimiter".into())),
-            );
-            return;
-        }
-        let classes: Vec<(usize, &str, Alphabet)> = args
+        // Text rarely contains a control character, but nothing here keeps it out.
+        let control = delimiters.contains(|c: char| c.is_control());
+        let facts = func.map(|f| Facts::at(m, f, i));
+        let components = Components {
+            m,
+            func,
+            facts: facts.as_ref(),
+        };
+        let classes: Vec<(usize, &str, Form)> = args
             .iter()
             .filter_map(|&k| match &built.parts[k] {
-                Part::Arg { text, closed } => {
-                    Some((k, text.as_str(), alphabet(func, text, *closed, &delimiters)))
-                }
+                Part::Arg { text, verb } => Some((k, text.as_str(), components.form(text, *verb))),
                 Part::Lit(_) => None,
             })
             .collect();
-        let closed = classes.iter().filter(|c| c.2 == Alphabet::Closed).count();
+        let forms: Vec<Form> = classes.iter().map(|c| c.2).collect();
+        let numbers = all_numbers(&forms);
+        let closed = forms.iter().filter(|f| f.excludes(&gaps, numbers)).count();
         if closed + 1 >= classes.len() {
             let reason =
                 "at most one component can contain the delimiter, so the join decodes uniquely";
@@ -432,7 +509,7 @@ impl<'a> Laws<'_, 'a> {
             );
             return;
         }
-        let open: Vec<_> = classes.iter().filter(|c| c.2 == Alphabet::Any).collect();
+        let open: Vec<_> = classes.iter().filter(|c| c.2 == Form::Any).collect();
         let pair = match open[..] {
             [a, b, ..] => Some((a, b)),
             _ => None,
@@ -463,6 +540,12 @@ impl<'a> Laws<'_, 'a> {
             b = y.1,
         );
         let outcome = match (pair, self.p.func_at(mi, i)) {
+            _ if control => Some((
+                Status::Open,
+                "a control character separates the components; whether one can contain it is not \
+                 decided here"
+                    .into(),
+            )),
             (Some((a, b)), Some(fi)) => {
                 let f = &m.funcs[fi];
                 let find = |t: &str| {
@@ -559,52 +642,59 @@ impl<'a> Laws<'_, 'a> {
         if !evidence {
             return;
         }
-        if m.lang == Lang::Rust
-            && !uses_any(
-                m,
-                &t_flow,
-                &[
-                    "to_string_lossy",
-                    "to_str",
-                    "to_string",
-                    "display",
-                    "as_str",
-                ],
-            )
-        {
-            let reason = "`Path::starts_with` compares whole components";
-            self.emit(
-                Law::PathPrefix,
-                mi,
-                i,
-                String::new(),
-                Some((Status::Discharged, reason.into())),
-            );
-            return;
+        if m.lang == Lang::Rust {
+            let reason = match paths::value(self.p, mi, i, target) {
+                paths::Value::Path => Some((
+                    Status::Discharged,
+                    "`Path::starts_with` compares whole components",
+                )),
+                paths::Value::Text => None,
+                paths::Value::Unknown => Some((
+                    Status::Open,
+                    "nothing here tells whether the receiver is a path or its text",
+                )),
+            };
+            if let Some((status, reason)) = reason {
+                let outcome = Some((status, reason.to_string()));
+                self.emit(Law::PathPrefix, mi, i, String::new(), outcome);
+                return;
+            }
         }
-        let separated = b_flow.iter().any(|&k| {
+        // A separator somewhere in the expression is not enough: `rstrip("/")` mentions one and
+        // `abspath(join(root, "sub/"))` drops it again.
+        let owner = self.p.func_at(mi, i).map(|fi| &m.funcs[fi]);
+        let facts = owner.map(|f| Facts::at(m, f, i));
+        let separated = ends_with_separator(facts.as_ref(), m, base);
+        let mentions_separator = b_flow.iter().any(|&k| {
             let t = &m.toks[k];
             match t.kind {
                 Kind::Str | Kind::Template | Kind::Char => {
-                    t.text.ends_with(['/', '\\']) || t.text.ends_with("sep}")
+                    // `os.path.join(root, "")` appends one.
+                    let appended = t.text.is_empty() && m.text(k + 1) == ")";
+                    appended
+                        || t.text.contains(['/', '\\'])
+                        || interpolations(t, m.lang).iter().any(|code| {
+                            let inner = lex_expression(code, m.lang);
+                            inner.iter().any(|t| t.is_ident() && is_separator(t.text))
+                        })
                 }
-                Kind::Ident => matches!(
-                    t.text,
-                    "sep" | "Separator" | "PathSeparator" | "MAIN_SEPARATOR" | "MAIN_SEPARATOR_STR"
-                ),
+                Kind::Ident => is_separator(t.text),
                 _ => false,
             }
         });
         let component_check = (body.0..body.1).any(|k| {
-            matches!(
-                m.text(k),
-                "is_relative_to"
-                    | "relative_to"
-                    | "commonpath"
-                    | "Rel"
-                    | "relative"
-                    | "strip_prefix"
-            )
+            m.text(k + 1) == "("
+                && matches!(
+                    m.text(k),
+                    "is_relative_to"
+                        | "relative_to"
+                        | "commonpath"
+                        | "relpath"
+                        | "ancestors"
+                        | "Rel"
+                        | "relative"
+                        | "strip_prefix"
+                )
         });
         // Check boundary follow-up after `startsWith(base)` (e.g. `res[base.length] === '/'`, `charAt`, `endswith('/')`).
         let base_ident = (base.0..base.1)
@@ -635,16 +725,28 @@ impl<'a> Laws<'_, 'a> {
                 }
             })
         };
-        let boundary_followup = matches!(m.text(close), "&&" | "and")
-            && has_sep_lit(close + 1, expr_end)
-            && (close + 1..expr_end).any(|k| {
-                matches!(
-                    m.text(k),
-                    "[" | "charAt" | "at" | "slice" | "as_bytes" | "bytes"
-                ) || (target_ident.is_some()
-                    && m.ident(k) == target_ident
-                    && matches!(m.text(k + 1), "[" | "."))
-            });
+        let inspects_boundary = |lo: usize, hi: usize| {
+            has_sep_lit(lo, hi)
+                && (lo..hi).any(|k| {
+                    matches!(
+                        m.text(k),
+                        "[" | "charAt" | "at" | "slice" | "as_bytes" | "bytes"
+                    ) || (target_ident.is_some()
+                        && m.ident(k) == target_ident
+                        && matches!(m.text(k + 1), "[" | "."))
+                })
+        };
+        // `if not full.startswith(base): return False` may be followed by the boundary check.
+        let mut later = expr_end;
+        let mut checked_later = false;
+        while later < body.1 && !checked_later {
+            let end = statement_end(m, later + 1, body.1);
+            checked_later = target_ident.is_some_and(|t| m.mentions((later + 1, end), &[t]))
+                && inspects_boundary(later + 1, end);
+            later = end.max(later + 1);
+        }
+        let boundary_followup = checked_later
+            || (matches!(m.text(close), "&&" | "and") && inspects_boundary(close + 1, expr_end));
         let base_end_guard = base_ident.is_some_and(|bn| {
             (body.0..i).any(|k| {
                 m.ident(k) == Some(bn)
@@ -682,8 +784,14 @@ impl<'a> Laws<'_, 'a> {
             )
         } else if component_check {
             (
-                Status::Discharged,
-                "a component-wise check is applied as well".into(),
+                Status::Open,
+                "a component-wise check occurs in this function; what it guards is not decided"
+                    .into(),
+            )
+        } else if mentions_separator {
+            (
+                Status::Open,
+                "the prefix involves a separator, but not provably at its end".into(),
             )
         } else if boundary_followup {
             (
@@ -743,35 +851,84 @@ impl<'a> Laws<'_, 'a> {
         if !uses_any(m, &deps, &["is_finite", "is_nan"]) {
             return;
         }
+        let facts = Facts::at(m, f, i);
+        // Fail-fast entry precondition assertions directly on unchanged parameters
+        // (e.g., `assert!(x.is_finite())`, `assert!(t_end.is_finite() && t_end >= 0.0)`)
+        // intentionally reject invalid inputs rather than failing a post-transform contract.
+        let mut saw_finite_call = false;
+        let mut all_bare_param_preconds = true;
+        for k in lo..hi {
+            if matches!(m.text(k), "is_finite" | "is_nan")
+                && m.text(k.wrapping_sub(1)) == "."
+                && m.text(k + 1) == "("
+            {
+                saw_finite_call = true;
+                let recv_end = k - 1;
+                let recv_start = receiver_start(m, recv_end);
+                let bare_param = recv_end == recv_start + 1
+                    && m.ident(recv_start).is_some_and(|name| {
+                        f.params.iter().any(|p| p.name == name) && facts.untouched(name)
+                    });
+                if !bare_param {
+                    all_bare_param_preconds = false;
+                    break;
+                }
+            }
+        }
+        if saw_finite_call && all_bare_param_preconds {
+            return;
+        }
+        // `x.is_finite()` fails for three values of `x`, `!x.is_nan()` for one.
+        let method = m.text(hi.wrapping_sub(3));
+        let (operand, infinite) = match (m.text(lo), method) {
+            (first, "is_finite") if first != "!" => (Some((lo, hi - 4)), true),
+            ("!", "is_nan") => (Some((lo + 1, hi - 4)), false),
+            _ => (None, false),
+        };
+        let source = operand
+            .filter(|r| r.0 < r.1)
+            .and_then(|r| float_source(&facts, r, infinite));
         for p in f
             .params
             .iter()
             .filter(|p| p.class == Ty::Float && uses(m, &deps, p.name))
         {
-            let env = Env::from([(p.name, Val::Num(f64::NAN, Num::Real))]);
             let run = |values: &Env<'a>| {
                 let arrival = replay(m, f.body, i, values.clone());
                 match arrival.reach {
                     Reach::No(line) => guard(m, line),
                     Reach::Unknown => Local::Open,
                     Reach::Yes => match Eval::new(m, &arrival.env, &f.params).range(lo, hi) {
-                        Val::Bool(false) if matches!(values.get(p.name),Some(Val::Num(n,_)) if n.is_nan()) => {
-                            Local::Hit
-                        }
-                        Val::Bool(true) if !arrival.existential => {
-                            Local::Safe("the assertion holds on replay".into())
-                        }
+                        Val::Bool(false) if values.contains_key(p.name) => Local::Hit,
+                        Val::Bool(true) => Local::Safe("the assertion holds on replay".into()),
                         _ => Local::Open,
                     },
                 }
             };
-            let outcome = self.p.settle((mi, fi), &env, true, &run);
+            let exact = source == Some(FloatSource::Parameter(p.name));
+            let settle = |n: f64| {
+                let env = Env::from([(p.name, Val::Num(n, Num::Real))]);
+                let claim = if exact {
+                    Claim::exact(Law::FiniteResult)
+                } else {
+                    Claim::probe(Law::FiniteResult)
+                };
+                self.p.settle((mi, fi), &env, claim, &run)
+            };
+            let mut outcomes = vec![settle(f64::NAN)];
+            if exact && infinite {
+                outcomes.extend(
+                    [f64::INFINITY, f64::NEG_INFINITY].map(|n| {
+                        unproved(settle(n), "an infinite input still reaches the assertion")
+                    }),
+                );
+            }
             self.emit(
                 Law::FiniteResult,
                 mi,
                 i,
                 format!("{}=NaN: {} = false", p.name, join(&m.toks, lo, hi)),
-                outcome,
+                every(outcomes),
             );
         }
     }
@@ -791,9 +948,14 @@ impl<'a> Laws<'_, 'a> {
         let f = &m.funcs[fi];
         let receiver = (receiver_start(m, i - 1), i - 1);
         let argument = (open + 1, close - 1);
+        let direct = flow(m, f.body, (receiver.0, close));
+        let facts = Facts::at(m, f, i);
+        let sources = [receiver, argument].map(|r| float_source(&facts, r, false));
+        // Every operand is either never NaN or NaN exactly when one parameter is.
+        let exact = sources.iter().all(Option::is_some);
         let mut best = None;
         let mut witness = String::new();
-        let direct = flow(m, f.body, (receiver.0, close));
+        let mut excluded = Vec::new();
         for p in &f.params {
             let outcome = if p.class == Ty::Float && uses(m, &direct, p.name) {
                 let env = Env::from([(p.name, Val::Num(f64::NAN, Num::Real))]);
@@ -808,11 +970,9 @@ impl<'a> Laws<'_, 'a> {
                             let nan = |v: &Val| matches!(v, Val::Num(n, _) if n.is_nan());
                             if seen.iter().any(nan) {
                                 Local::Hit
-                            } else if seen.contains(&Val::Tainted) {
-                                Local::Open
                             } else if seen.iter().all(|v| *v == Val::Free) {
                                 Local::Unrelated
-                            } else if arrival.existential {
+                            } else if seen.iter().any(|v| matches!(v, Val::Tainted | Val::Free)) {
                                 Local::Open
                             } else {
                                 Local::Safe("NaN is replaced before the comparison".into())
@@ -820,9 +980,19 @@ impl<'a> Laws<'_, 'a> {
                         }
                     }
                 };
-                self.p.settle((mi, fi), &env, true, &run)
+                let related = sources.contains(&Some(FloatSource::Parameter(p.name)));
+                let claim = if exact && related {
+                    Claim::exact(Law::NanOrder)
+                } else {
+                    Claim::probe(Law::NanOrder)
+                };
+                let outcome = self.p.settle((mi, fi), &env, claim, &run);
+                if exact && related {
+                    excluded.push(outcome.clone());
+                }
+                outcome
             } else {
-                self.nan_elements(m, f, p, i)
+                self.nan_elements(mi, fi, p, i)
             };
             let improved = stronger(best.clone(), outcome);
             if improved != best {
@@ -834,20 +1004,26 @@ impl<'a> Laws<'_, 'a> {
                 best = improved;
             }
         }
+        if exact && best.as_ref().is_some_and(|b| b.0 != Status::Proved) {
+            let clean = excluded.is_empty().then(|| {
+                let reason = "NaN is replaced before the comparison";
+                (Status::Discharged, reason.to_string())
+            });
+            best = clean.or_else(|| every(excluded)).or(best);
+        }
         self.emit(Law::NanOrder, mi, i, witness, best);
     }
 
     /// Comparator closures over a float collection: the operands are elements, not parameters.
-    fn nan_elements(
-        &self,
-        m: &Module<'a>,
-        f: &Func<'a>,
-        p: &Param<'a>,
-        site: usize,
-    ) -> Option<Outcome> {
-        let floats = p.class == Ty::FloatSeq
-            || (p.class == Ty::Seq && (p.ty.contains("f64") || p.ty.contains("f32")))
-            || (p.class == Ty::Seq && self.float_field(&p.ty, m, site));
+    fn nan_elements(&self, mi: usize, fi: usize, p: &Param<'a>, site: usize) -> Option<Outcome> {
+        let m = &self.p.modules[mi];
+        let f = &m.funcs[fi];
+        // The comparison with both of its operands.
+        let (_, end) = call_open(m, site)?;
+        let receiver_of = (receiver_start(m, site - 1), site - 1);
+        let floats = matches!(p.class, Ty::FloatSeq | Ty::Seq)
+            && (["f64", "f32"].iter().any(|t| p.ty.contains(t))
+                || self.float_field(&p.ty, m, (receiver_of.0, end)));
         if !floats {
             return None;
         }
@@ -866,71 +1042,58 @@ impl<'a> Laws<'_, 'a> {
         if !uses(m, &source, p.name) {
             return None;
         }
+        let open_as = |reason: &str| Some((Status::Open, reason.to_string()));
         // Only the complete element type carries the wrapper contract.
         // A tuple, a field or a similarly named type may still expose a raw float.
-        let ty = p.ty.trim_start_matches('&');
-        let ty = ty.strip_prefix("mut").unwrap_or(ty).trim_start();
-        let element = ty
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .or_else(|| {
-                ty.strip_prefix("Vec<")
-                    .or_else(|| ty.strip_prefix("VecDeque<"))
-                    .and_then(|s| s.strip_suffix('>'))
-            });
+        let element = comparator::element(&p.ty);
+        let closure = scan::closure_at(
+            m,
+            open + 1 + usize::from(m.text(open + 1) == "move"),
+            f.body.1,
+        )
+        .filter(|c| c.body.0 <= site && site < c.body.1)?;
+        let parts = [receiver_of, (site + 2, end - 1)].map(|r| comparator::part(m, &closure, r));
         let wrapper = element.and_then(|t| {
             let (path, inner) = t.split_once('<')?;
             matches!(inner, "f32>" | "f64>").then_some(path.rsplit("::").next()?)
         });
-        if matches!(wrapper, Some("NotNan" | "OrderedFloat"))
-            && !(open..site.saturating_sub(1)).any(|k| m.text(k) == "." && m.text(k + 1) == "0")
-        {
-            return Some((
-                Status::Discharged,
-                "the collection element type provides a total ordering".into(),
-            ));
+        if let Some(wrapper @ ("NotNan" | "OrderedFloat")) = wrapper {
+            // `a.partial_cmp(b)` compares the wrappers. `*a`, `a.0` and `a.into_inner()` compare the
+            // floats inside, and an `OrderedFloat` may hold NaN. So may the result of a `map`.
+            let whole = parts
+                .iter()
+                .all(|part| part.as_ref().is_some_and(|p| p.exact && p.path.is_empty()));
+            if whole && !uses_any(m, &source, &["map"]) && keeps_nan(m, &source) {
+                return Some((
+                    Status::Discharged,
+                    "the collection element type provides a total ordering".into(),
+                ));
+            }
+            return open_as(if wrapper == "NotNan" {
+                "the comparison unwraps elements that are never NaN"
+            } else {
+                "the comparison unwraps the ordered type and sees the raw float"
+            });
         }
         if uses_any(m, &source, &["NotNan", "total_cmp", "OrderedFloat"])
             || uses_any(m, &source, NAN_FILTERS)
         {
-            return Some((
-                Status::Open,
-                "collection expression filters or compares floats; NaN-freeness not modelled"
-                    .into(),
-            ));
+            return open_as(
+                "collection expression filters or compares floats; NaN-freeness not modelled",
+            );
         }
         // Check comparator closure body itself (`open..site`) for explicit NaN guards or
         // IEEE self-inequality checks (`a != a || b != b`).
         let closure_slice: Vec<usize> = (open..site).collect();
-        let closure_self_neq = (open..site).any(|k| {
-            if m.text(k) != "!=" {
-                return false;
-            }
-            let mut end = k + 1;
-            while end < site && m.text(end) == "*" {
-                end += 1;
-            }
-            if end >= site || m.ident(end).is_none() {
-                return false;
-            }
-            end += 1;
-            while end + 1 < site
-                && m.text(end) == "."
-                && matches!(m.toks[end + 1].kind, Kind::Ident | Kind::Num)
-            {
-                end += 2;
-            }
-            let len = end - (k + 1);
-            k >= open + len && (0..len).all(|n| m.text(k - len + n) == m.text(k + 1 + n))
+        let conditional = (open..site).any(|k| {
+            matches!(m.text(k), "if" | "match" | "return" | "&&" | "!=" | "==")
+                || (m.text(k) == "||" && k > open + 1)
         });
-        if uses_any(m, &closure_slice, NAN_FILTERS) || closure_self_neq {
-            return Some((
-                Status::Open,
-                "comparator closure checks NaN/finiteness before partial_cmp".into(),
-            ));
+        if uses_any(m, &closure_slice, NAN_FILTERS) || conditional {
+            return open_as("comparator closure checks its elements before partial_cmp");
         }
-        // Collect parameter `p.name` plus any local alias identifiers from `receiver` / `source`
-        // (excluding unrelated parameters like `limit` in `if limit.is_nan() { return; }`)!
+        // The collection, and every local that stands for it, must reach the sort unchanged. A
+        // method or function that may write to it can just as well remove the NaN values.
         let other_params: Vec<&str> = f
             .params
             .iter()
@@ -948,112 +1111,92 @@ impl<'a> Laws<'_, 'a> {
                 alias_names.push(id);
             }
         }
-        let pre_end = receiver.0.clamp(f.body.0, open);
-        let pre_has_control = (f.body.0..pre_end).any(|j| {
-            matches!(
-                m.text(j),
-                "if" | "assert"
-                    | "debug_assert"
-                    | "ensure"
-                    | "return"
-                    | "retain"
-                    | "for"
-                    | "for_each"
-            )
+        let before = receiver.0.clamp(f.body.0, open);
+        let changed = alias_names.iter().any(|name| {
+            m.occurrences(name, (f.body.0, before)).iter().any(|&k| {
+                let declared = matches!(m.text(k.wrapping_sub(1)), "let" | "mut" | ":");
+                !declared
+                    && (writes(m, k, before)
+                        || scan::calls_mutator(m, k, before)
+                        || scan::passed_on(m, k))
+            })
         });
-        let mut pre_sort_nan_guard = false;
-        if pre_has_control {
-            // Split `f.body.0..pre_end` into top-level statements so an unrelated
-            // `if limit.is_nan() { return; }` does not match `xs` from the sort receiver
-            // or from an unrelated `let n = xs.len();` statement, while local aliases like
-            // `ys.retain(|x| !x.is_nan());`, ordering guards (`xs.iter().all(|x| *x >= 0.0)`),
-            // and NaN-scrubbing loops (`for x in xs.iter_mut() { *x = x.max(0.0); }`) stay Open!
-            let mut stmt_start = f.body.0;
-            let mut bdepth = 0i32;
-            let mut idx = f.body.0;
-            while idx <= pre_end {
-                let end_stmt = if idx == pre_end {
-                    true
-                } else {
-                    match m.text(idx) {
-                        "(" | "[" | "{" => {
-                            bdepth += 1;
-                            false
-                        }
-                        ")" | "]" => {
-                            bdepth = (bdepth - 1).max(0);
-                            false
-                        }
-                        "}" => {
-                            bdepth = (bdepth - 1).max(0);
-                            bdepth == 0
-                        }
-                        ";" if bdepth == 0 => true,
-                        _ => false,
-                    }
-                };
-                if end_stmt {
-                    let stmt_end = (idx + 1).min(pre_end);
-                    let stmt: Vec<usize> = (stmt_start..stmt_end).collect();
-                    let touches_alias = alias_names.iter().any(|&a| uses(m, &stmt, a));
-                    let has_nan_or_order_scrub = uses_any(m, &stmt, NAN_FILTERS)
-                        || (stmt.iter().any(|&t| matches!(m.text(t), "all" | "any"))
-                            && stmt
-                                .iter()
-                                .any(|&t| matches!(m.text(t), ">=" | "<=" | ">" | "<" | "!=")))
-                        || (stmt.iter().any(|&t| m.text(t) == "iter_mut")
-                            && stmt
-                                .iter()
-                                .any(|&t| matches!(m.text(t), "max" | "min" | "clamp")));
-                    if touches_alias && has_nan_or_order_scrub {
-                        pre_sort_nan_guard = true;
-                        break;
-                    }
-                    stmt_start = stmt_end;
-                }
-                idx += 1;
+        // `for x in xs.iter_mut()` may replace elements, and `for x in xs` may check them. A test
+        // such as `xs.iter().any(..)` matters only through a branch, which the replay decides.
+        let inspected = m.mentions(
+            (f.body.0, before),
+            &["for", "for_each", "retain", "iter_mut"],
+        );
+        if changed || inspected {
+            return open_as(
+                "code in front of the sort may check or replace elements; its effect is not modelled",
+            );
+        }
+        if !keeps_nan(m, &source) {
+            return open_as("elements pass through code outside the model");
+        }
+        // Both sides must still be NaN when the element is, and the witness needs two elements.
+        let maps: Vec<_> = source
+            .iter()
+            .filter_map(|&k| comparator::mapped(m, k))
+            .map(|(_, part)| part)
+            .collect();
+        let float = |part: &comparator::Part<'a>| match (&maps[..], element) {
+            ([], Some(ty)) => comparator::is_float(self.p, ty, &part.path),
+            // `.map(|r| r.score.abs())` leaves a float. A plain field keeps its own fields.
+            ([map], Some(ty)) if map.exact => {
+                let path = [&map.path[..], &part.path[..]].concat();
+                comparator::is_float(self.p, ty, &path)
             }
+            ([map], Some(ty)) => {
+                part.path.is_empty() && comparator::is_float(self.p, ty, &map.path)
+            }
+            _ => false,
+        };
+        let single = split_commas(&m.toks, closure.head.0, closure.head.1, true).len() == 1;
+        let quiet = |r: Range| (r.0..r.1).all(|k| m.text(k) != "(");
+        let compared = match &parts {
+            [Some(a), Some(b)] => float(a) && float(b) && (single || a.param != b.param),
+            [Some(a), None] => single && float(a) && quiet((site + 2, end - 1)),
+            [None, Some(b)] => single && float(b) && quiet(receiver_of),
+            [None, None] => false,
+        };
+        if !compared || !comparator::visits_elements(m.text(open - 1)) {
+            return open_as(
+                "the comparison sees values computed from the elements; whether NaN reaches it is \
+                 not decided here",
+            );
         }
-        if pre_sort_nan_guard {
-            return Some((
-                Status::Open,
-                "pre-sort NaN check or retain is present on this collection; exact exit/predicate not modelled".into(),
-            ));
-        }
-        if uses_any(
-            m,
-            &source,
-            &["max", "min", "filter", "filter_map", "retain"],
-        ) {
-            return Some((
-                Status::Open,
-                "elements are filtered by code outside the model".into(),
-            ));
-        }
-        if m.doc_of(f).contains("# panics") {
+        if super::documents_precondition(Law::NanOrder, &m.doc_of(f)) {
             return Some((
                 Status::Discharged,
                 "the function documents this precondition".into(),
             ));
         }
-        Some(if f.public {
-            (
+        // The elements are not represented, so a condition on the collection stays undecided.
+        let env = Env::from([(p.name, Val::Tainted)]);
+        let Some(chosen) = self.p.reaches((mi, fi), open, &env, &[]) else {
+            return open_as("a condition in front of the sort is not decided by the model");
+        };
+        if f.public {
+            Some((
                 Status::Proved,
-                format!("`{}` compares unchecked elements of `{}`", f.name, p.name),
-            )
+                format!(
+                    "`{}` compares unchecked elements of `{}`{chosen}",
+                    f.name, p.name
+                ),
+            ))
         } else {
-            (
-                Status::Open,
-                "private function: element values are not known".into(),
-            )
-        })
+            open_as("private function: element values are not known")
+        }
     }
 
     /// `a.score.partial_cmp(..)` where the element type declares `score: f64`.
-    fn float_field(&self, ty: &str, home: &Module<'a>, site: usize) -> bool {
-        let Some(field) = home.ident(site.wrapping_sub(2)) else {
-            return false;
-        };
+    fn float_field(&self, ty: &str, home: &Module<'a>, compared: Range) -> bool {
+        let fields: Vec<&str> = (compared.0..compared.1)
+            .filter(|&k| home.text(k.wrapping_sub(1)) == ".")
+            .filter_map(|k| home.ident(k))
+            .collect();
         words(ty).any(|name| {
             self.p
                 .modules
@@ -1066,7 +1209,7 @@ impl<'a> Laws<'_, 'a> {
                             && m.text(k + 2) == "{"
                             && close_of(&m.toks, k + 2).is_some_and(|end| {
                                 (k + 3..end).any(|j| {
-                                    m.text(j) == field
+                                    fields.contains(&m.text(j))
                                         && m.text(j + 1) == ":"
                                         && matches!(m.text(j + 2), "f64" | "f32")
                                 })
@@ -1115,7 +1258,7 @@ impl<'a> Laws<'_, 'a> {
                 return;
             }
         }
-        let right = (i + 1, crate::symbolic::concat::chain_end(m, i + 1));
+        let right = (i + 1, operand_end(m, i + 1, &["as"]));
         let used = flow(m, f.body, right);
         let check = |ops: Option<(Val, Val)>| match ops {
             Some((Val::Num(_, Num::Real), _)) if m.lang != Lang::Python => Local::Unrelated,
@@ -1126,6 +1269,9 @@ impl<'a> Laws<'_, 'a> {
             Some((_, Val::Tainted)) => Local::Open,
             _ => Local::Unrelated,
         };
+        let facts = Facts::at(m, f, i);
+        let scalar = facts.parameter(right);
+        let measure = facts.length_of(right);
         let mut best = None;
         let mut witness = String::new();
         for p in f.params.iter().filter(|p| uses(m, &used, p.name)) {
@@ -1139,10 +1285,10 @@ impl<'a> Laws<'_, 'a> {
             if total || (p.class == Ty::Untyped && !measured) {
                 continue;
             }
-            for w in super::parameter_witnesses(m, f, p).into_iter().take(3) {
-                let env = witness_env(f, p.name, &w);
-                let run = |e: &Env<'a>| arithmetic(m, f, i, e, &check);
-                let mut outcome = self.p.settle((mi, fi), &env, true, &run);
+            let run = |e: &Env<'a>| arithmetic(m, f, i, e, &check);
+            let settle = |w: &Val, claim: Claim| {
+                let env = witness_env(f, p.name, w);
+                let mut outcome = self.p.settle((mi, fi), &env, claim, &run);
                 // `ZeroDivisionError` for an explicit scalar divisor is ordinary Python contract.
                 if m.lang == Lang::Python
                     && matches!(p.class, Ty::Int | Ty::Float)
@@ -1150,12 +1296,49 @@ impl<'a> Laws<'_, 'a> {
                 {
                     *s = Status::Open;
                 }
+                outcome
+            };
+            // The divisor is zero for these values of `p` and for no others.
+            let zeros = if scalar == Some(p.name) {
+                match p.class {
+                    Ty::Uint => vec![Val::Num(0.0, Num::Uint)],
+                    Ty::Int => vec![Val::Num(0.0, Num::Int)],
+                    Ty::Float => vec![Val::Num(0.0, Num::Real)],
+                    _ => Vec::new(),
+                }
+            } else if measure == Some(p.name) {
+                empties(m.lang, p.class)
+            } else {
+                Vec::new()
+            };
+            let probes = if zeros.is_empty() {
+                super::parameter_witnesses(m, f, p)
+            } else {
+                Vec::new()
+            };
+            let exact = zeros.split_first().map(|(first, rest)| {
+                let rest = rest.iter().map(|w| {
+                    let reason = format!("{}={} is not excluded", p.name, show(w));
+                    unproved(settle(w, Claim::exact(Law::ZeroDivisor)), &reason)
+                });
+                let main = settle(first, Claim::exact(Law::ZeroDivisor));
+                (first.clone(), every(std::iter::once(main).chain(rest)))
+            });
+            let sampled = probes.into_iter().take(3).map(|w| {
+                let outcome = settle(&w, Claim::probe(Law::ZeroDivisor));
+                (w, outcome)
+            });
+            for (w, outcome) in exact.into_iter().chain(sampled) {
                 let improved = stronger(best.clone(), outcome);
                 if improved != best {
                     witness = format!("{}={}", p.name, show(&w));
                     best = improved;
                 }
             }
+        }
+        if matches!(best, Some((Status::Open, _))) && facts.nonzero(right) {
+            let reason = "the divisor is not zero for any input";
+            best = Some((Status::Discharged, reason.into()));
         }
         self.emit(Law::ZeroDivisor, mi, i, witness, best);
     }
@@ -1169,11 +1352,9 @@ impl<'a> Laws<'_, 'a> {
             return;
         };
         let f = &m.funcs[fi];
-        let span = (
-            expression_start(m, i),
-            crate::symbolic::concat::chain_end(m, i + 1),
-        );
-        let used = flow(m, f.body, span);
+        let left = (expression_start(m, i), i);
+        let right = (i + 1, operand_end(m, i + 1, &["as", "*", "/", "%"]));
+        let used = flow(m, f.body, (left.0, right.1));
         let check = |ops: Option<(Val, Val)>| match ops {
             Some((Val::Num(a, ka), Val::Num(b, kb))) => {
                 let unsigned = ka == Num::Uint || kb == Num::Uint;
@@ -1189,6 +1370,12 @@ impl<'a> Laws<'_, 'a> {
             _ => Local::Unrelated,
         };
         let run = |e: &Env<'a>| arithmetic(m, f, i, e, &check);
+        let facts = Facts::at(m, f, i);
+        let subtrahend = facts
+            .constant(right)
+            .filter(|k| (1.0..=64.0).contains(k) && k.fract() == 0.0);
+        let scalar = facts.parameter(left);
+        let measure = facts.length_of(left);
         let mut best = None;
         let mut witness = String::new();
         for p in f.params.iter().filter(|p| uses(m, &used, p.name)) {
@@ -1198,10 +1385,37 @@ impl<'a> Laws<'_, 'a> {
             ) {
                 continue;
             }
-            for w in super::parameter_witnesses(m, f, p).into_iter().take(3) {
-                let outcome = self
-                    .p
-                    .settle((mi, fi), &witness_env(f, p.name, &w), true, &run);
+            let settle = |w: &Val, claim: Claim| {
+                self.p
+                    .settle((mi, fi), &witness_env(f, p.name, w), claim, &run)
+            };
+            // `p - k` underflows exactly for `0..k`, `p.len() - 1` exactly for an empty `p`.
+            let small: Vec<Val> = match subtrahend {
+                Some(k) if scalar == Some(p.name) && p.class == Ty::Uint => (0..k as u32)
+                    .map(|n| Val::Num(f64::from(n), Num::Uint))
+                    .collect(),
+                Some(1.0) if measure == Some(p.name) => empties(m.lang, p.class),
+                _ => Vec::new(),
+            };
+            let outcomes: Vec<(Val, Option<Outcome>)> = match small.split_first() {
+                Some((first, rest)) => {
+                    let main = settle(first, Claim::exact(Law::UnsignedUnderflow));
+                    let rest = rest.iter().map(|w| {
+                        let reason = format!("{}={} is not excluded", p.name, show(w));
+                        unproved(settle(w, Claim::exact(Law::UnsignedUnderflow)), &reason)
+                    });
+                    vec![(first.clone(), every(std::iter::once(main).chain(rest)))]
+                }
+                None => super::parameter_witnesses(m, f, p)
+                    .into_iter()
+                    .take(3)
+                    .map(|w| {
+                        let outcome = settle(&w, Claim::probe(Law::UnsignedUnderflow));
+                        (w, outcome)
+                    })
+                    .collect(),
+            };
+            for (w, outcome) in outcomes {
                 let improved = stronger(best.clone(), outcome);
                 if improved != best {
                     witness = format!("{}={}", p.name, show(&w));
@@ -1210,11 +1424,12 @@ impl<'a> Laws<'_, 'a> {
             }
         }
         // `a - b` over two unsigned parameters is a relation, not a single bad value.
-        let pair = [i - 1, i + 1].map(|k| {
-            f.params
-                .iter()
-                .find(|p| p.class == Ty::Uint && m.ident(k) == Some(p.name))
-                .map(|p| p.name)
+        let pair = [left, right].map(|r| {
+            facts.parameter(r).filter(|name| {
+                f.params
+                    .iter()
+                    .any(|p| p.name == *name && p.class == Ty::Uint)
+            })
         });
         if let [Some(a), Some(b)] = pair
             && a != b
@@ -1222,7 +1437,7 @@ impl<'a> Laws<'_, 'a> {
             let env = Env::from([(a, Val::Num(0.0, Num::Uint)), (b, Val::Num(1.0, Num::Uint))]);
             let outcome = self
                 .p
-                .settle((mi, fi), &env, true, &run)
+                .settle((mi, fi), &env, Claim::probe(Law::UnsignedUnderflow), &run)
                 .map(|(s, r)| match s {
                     Status::Proved => (
                         Status::Open,
@@ -1234,6 +1449,27 @@ impl<'a> Laws<'_, 'a> {
                 witness = format!("{a}=0, {b}=1");
                 best = outcome;
             }
+            let slot = |name: &str| f.params.iter().position(|p| p.name == name);
+            if matches!(best, Some((Status::Open, _)))
+                && let (Some(x), Some(y)) = (slot(a), slot(b))
+                && self.p.every_call((mi, fi), |cm, g, tok, args| {
+                    let given = [x, y].map(|k| match args.get(k) {
+                        Some(Arg::Given(r)) => Some(*r),
+                        _ => None,
+                    });
+                    matches!(given, [Some(x), Some(y)] if Facts::at(cm, g, tok).at_least(x, y))
+                })
+            {
+                let reason = format!("every caller establishes {a} >= {b}");
+                best = Some((Status::Discharged, reason));
+            }
+        }
+        // Signed and floating-point operands do not wrap at zero.
+        let signed =
+            (left.0..right.1).any(|k| m.text(k) == "as" && m.text(k + 1).starts_with(['i', 'f']));
+        if !signed && matches!(best, Some((Status::Open, _))) && facts.at_least(left, right) {
+            let reason = "a dominating condition keeps the minuend at least as large";
+            best = Some((Status::Discharged, reason.into()));
         }
         self.emit(Law::UnsignedUnderflow, mi, i, witness, best);
     }
@@ -1301,11 +1537,7 @@ impl<'a> Laws<'_, 'a> {
                 Val::Str(s) => s,
                 _ => return Local::Unrelated,
             };
-            let mut verdict = if arrival.existential {
-                Local::Open
-            } else {
-                Local::Safe("every offset falls on a character boundary".into())
-            };
+            let mut verdict = Local::Safe("every offset falls on a character boundary".into());
             // A return from either bound occurs before indexing, even when
             // the value itself has been consumed by an arithmetic operation.
             let mut evaluated = Vec::new();
@@ -1313,13 +1545,7 @@ impl<'a> Laws<'_, 'a> {
                 let mut eval = Eval::new(m, &arrival.env, &f.params);
                 let value = eval.range(r.0, r.1);
                 match eval.try_flow {
-                    TryFlow::Return => {
-                        return if arrival.existential {
-                            Local::Open
-                        } else {
-                            guard(m, m.toks[r.0].line)
-                        };
-                    }
+                    TryFlow::Return => return guard(m, m.toks[r.0].line),
                     TryFlow::Unknown => return Local::Open,
                     TryFlow::Continue => evaluated.push((value, inclusive)),
                 }
@@ -1357,6 +1583,7 @@ impl<'a> Laws<'_, 'a> {
             }
             verdict
         };
+        let samples = super::Samples::default();
         let mut best = None;
         let mut witness = String::new();
         for p in f
@@ -1365,9 +1592,12 @@ impl<'a> Laws<'_, 'a> {
             .filter(|p| p.class == Ty::Str && uses(m, &used, p.name))
         {
             for w in witnesses(m, f, Ty::Str) {
+                // Strings are never exhausted by examples.
+                let env = witness_env(f, p.name, &w);
+                let claim = Claim::probe(Law::Utf8Slice);
                 let outcome = self
                     .p
-                    .settle((mi, fi), &witness_env(f, p.name, &w), true, &run);
+                    .settle_sampling((mi, fi), &env, claim, &run, &samples);
                 let improved = stronger(best.clone(), outcome);
                 if improved != best {
                     witness = format!("{}={}", p.name, show(&w));
@@ -1400,17 +1630,10 @@ impl<'a> Laws<'_, 'a> {
                         for k in [1.0f64, 2.0f64] {
                             let mut env = witness_env(f, p.name, &w);
                             env.insert(q_name, Val::Num(k, q_num));
-                            let outcome = self.p.settle((mi, fi), &env, true, &run);
-                            // Probing finite offsets `{1, 2}` can existentially prove a bug, NEVER
-                            // universally discharge all `usize` offsets (e.g. `if n < 3 { return ""; }`).
-                            let outcome = match outcome {
-                                Some((Status::Discharged, _)) => Some((
-                                    Status::Open,
-                                    "finite offset probe did not hit; larger offsets not modelled"
-                                        .into(),
-                                )),
-                                other => other,
-                            };
+                            let claim = Claim::probe(Law::Utf8Slice);
+                            let outcome =
+                                self.p
+                                    .settle_sampling((mi, fi), &env, claim, &run, &samples);
                             let improved = stronger(best.clone(), outcome);
                             if improved != best {
                                 witness =
@@ -1425,9 +1648,25 @@ impl<'a> Laws<'_, 'a> {
                 }
             }
         }
-        // Do NOT heuristically upgrade unmodeled UTF-8 boundary APIs from `Status::Open` to
-        // `Status::Discharged`: `replay` already discharges modeled `find`/`rfind`/`is_char_boundary`
-        // paths cleanly, while unmodeled APIs stay honestly `Status::Open` (zero unsound discharges).
+        // Only a boundary that holds for every string closes the obligation.
+        if matches!(best, Some((Status::Open, _))) {
+            let facts = Facts::at(m, f, open);
+            let safe = bounds
+                .iter()
+                .all(|&(r, inclusive)| !inclusive && facts.boundary(receiver, r));
+            let ordered = match bounds[..] {
+                [(start, _), (end, _)] => {
+                    facts.is_zero(start)
+                        || facts.is_length(receiver, end)
+                        || facts.at_least(end, start)
+                }
+                _ => true,
+            };
+            if safe && ordered {
+                let reason = "every offset is a proven character boundary";
+                best = Some((Status::Discharged, reason.into()));
+            }
+        }
         // A subtraction defining the slice offset and its invalid byte use
         // share a data dependency. Retain both witnesses in one site trace.
         if let Some((Status::Proved, reason)) = &mut best {
@@ -1454,6 +1693,7 @@ impl<'a> Laws<'_, 'a> {
 
     // ---- L5: Python defaults -------------------------------------------------------------------
 
+    /// A default object is shared by all calls. It is harmless only while every use is a read.
     fn mutable_default(&mut self, mi: usize, fi: usize) {
         let m = &self.p.modules[mi];
         let f = &m.funcs[fi];
@@ -1461,13 +1701,27 @@ impl<'a> Laws<'_, 'a> {
             let Some((a, b)) = p.default else {
                 continue;
             };
-            let empty_call = matches!(m.text(a), "list" | "dict" | "set") && m.text(a + 1) == "(";
-            if !(empty_call || matches!(m.text(a), "[" | "{")) {
+            let Some(shared) = Shared::of(m, f, (a, b)) else {
                 continue;
-            }
-            let uses: Vec<usize> = (f.body.0..f.body.1)
-                .filter(|&i| m.ident(i) == Some(p.name) && m.text(i.wrapping_sub(1)) != ".")
+            };
+            // Code inside an f-string is part of its token.
+            let interpolated = (f.body.0..f.body.1).filter(|&i| {
+                scan::interpolated_effects(m, i)
+                    .iter()
+                    .any(|(name, _)| *name == p.name)
+            });
+            let mut uses: Vec<usize> = m
+                .occurrences(p.name, f.body)
+                .iter()
+                .copied()
+                .filter(|&i| m.text(i.wrapping_sub(1)) != ".")
+                // `helper(items=..)` names a parameter of the callee.
+                .filter(|&i| {
+                    m.text(i + 1) != "=" || !matches!(m.text(i.wrapping_sub(1)), "(" | ",")
+                })
+                .chain(interpolated)
                 .collect();
+            uses.sort_unstable();
             // Sharing is only wrong if a later call can observe an earlier one by accident.
             let keyed = uses.iter().all(|&i| {
                 m.text(i + 1) == "["
@@ -1483,82 +1737,91 @@ impl<'a> Laws<'_, 'a> {
             } else {
                 None
             };
+            let empty = match (shared.holds, shared.container) {
+                (Holds::Nothing, Container::Dict) => Val::EmptyMap,
+                (Holds::Nothing, _) => Val::Empty,
+                _ => Val::Tainted,
+            };
             let mut outcome = (
                 Status::Discharged,
                 "the default is never mutated and never escapes".to_string(),
             );
             let mut site = f.sig;
+            let mut reassigned: Vec<usize> = Vec::new();
             for i in uses {
-                if m.text(i + 1) == "="
-                    && m.text(i.wrapping_sub(1)) != ","
-                    && at_top_level_stmt(m, f.body.0, i)
-                {
-                    outcome.1 = "rebound to a fresh object before use".into();
-                    break;
+                let end = statement_end(m, i, f.body.1);
+                let assigned = m.text(i + 1) == "=" && at_statement(m, i);
+                if assigned {
+                    if shared.fresh((i + 2, end), p.name) {
+                        if at_top_level_stmt(m, f.body.0, i) {
+                            if outcome.0 == Status::Discharged {
+                                outcome.1 = "rebound to a fresh object before use".into();
+                            }
+                            break;
+                        }
+                    } else if outcome.0 == Status::Discharged {
+                        outcome = (
+                            Status::Open,
+                            "reassigned to a value that may still be the default".into(),
+                        );
+                        site = i;
+                    }
+                    reassigned.push(i);
+                    continue;
                 }
                 let kept = m.text(i.wrapping_sub(1)) == "="
                     && m.text(i + 1) == ";"
                     && m.text(i.wrapping_sub(3)) == ".";
-                let how = if kept {
+                let attribute_changes = || {
                     let attribute = m.text(i - 2);
-                    let mutated = (0..m.toks.len()).any(|k| {
+                    (0..m.toks.len()).any(|k| {
                         m.ident(k) == Some(attribute)
                             && m.text(k.wrapping_sub(1)) == "."
-                            && mutates(m, k)
-                    });
-                    if !mutated {
-                        outcome = (
-                            Status::Open,
-                            "stored on the instance, but nothing in this module mutates it".into(),
-                        );
-                        site = i;
-                        continue;
-                    }
+                            && shared.at(k) == Use::Changes
+                    })
+                };
+                let used = if m.toks[i].kind == Kind::Template {
+                    Use::Escapes
+                } else {
+                    shared.at(i)
+                };
+                let how = if kept && attribute_changes() {
                     "mutated through the instance that keeps it"
-                } else if mutates(m, i) {
+                } else if used == Use::Changes {
                     "mutated in place"
                 } else {
                     ""
                 };
-                if !how.is_empty() {
-                    outcome = match doubt {
-                        Some(reason) => (Status::Open, reason.into()),
-                        None => (
-                            Status::Proved,
-                            format!("one object is created at definition time and {how}"),
-                        ),
-                    };
-                    site = i;
-                    break;
+                if how.is_empty() {
+                    if outcome.0 == Status::Discharged && used == Use::Escapes {
+                        let reason = if kept {
+                            "stored on the instance, but nothing in this module mutates it"
+                        } else {
+                            "the shared default escapes to code that may mutate it"
+                        };
+                        outcome = (Status::Open, reason.into());
+                        site = i;
+                    }
+                    continue;
                 }
-                let passed = matches!(m.text(i.wrapping_sub(1)), "(" | "," | "return" | "yield")
-                    && matches!(m.text(i + 1), ")" | "," | ";")
-                    && !matches!(
-                        m.text(i.wrapping_sub(2)),
-                        "len"
-                            | "list"
-                            | "dict"
-                            | "set"
-                            | "tuple"
-                            | "sorted"
-                            | "sum"
-                            | "enumerate"
-                            | "iter"
-                            | "any"
-                            | "all"
-                            | "bool"
-                            | "max"
-                            | "min"
-                            | "copy"
-                            | "deepcopy"
-                    );
-                if passed && outcome.0 == Status::Discharged {
-                    outcome = (
-                        Status::Open,
-                        "the shared default escapes to code that may mutate it".into(),
-                    );
-                    site = i;
+                let env = Env::from([(p.name, empty.clone())]);
+                site = i;
+                if let Some(reason) = doubt {
+                    outcome = (Status::Open, reason.into());
+                    continue;
                 }
+                // A path that replaces the default first says nothing about the default.
+                let Some(chosen) = self.p.reaches((mi, fi), i, &env, &reassigned) else {
+                    let reason =
+                        "whether the default reaches the mutation is not decided by the model";
+                    outcome = (Status::Open, reason.into());
+                    continue;
+                };
+                outcome = (
+                    Status::Proved,
+                    format!("one object is created at definition time and {how}{chosen}"),
+                );
+                break;
             }
             let default = join(&m.toks, a, b);
             let witness = format!("{0}(); {0}() share one `{1}={default}`", f.name, p.name);
@@ -1585,10 +1848,12 @@ impl<'a> Laws<'_, 'a> {
             k -= 1;
         }
         let mut at = k + 1;
+        let mut field = false;
         while matches!(
             m.text(at),
             "private" | "public" | "readonly" | "static" | "protected" | "this" | "."
         ) {
+            field = true;
             at += 1;
         }
         let Some(name) = m.ident(at) else {
@@ -1745,7 +2010,11 @@ impl<'a> Laws<'_, 'a> {
             (0, m.toks.len())
         };
         let module_scoped = scope == (0, m.toks.len());
-        let mention = |i: usize| m.ident(i) == Some(name);
+        // `other.opts` is another object than the local `opts`, and a field is read through `this`.
+        let mention = |i: usize| {
+            let member = matches!(m.text(i.wrapping_sub(1)), "." | "?.");
+            m.ident(i) == Some(name) && (!member || (field && m.text(i.wrapping_sub(2)) == "this"))
+        };
         // For non-module-scoped `= {}`, only inspect lookups AFTER the assignment (`eq + 3`)
         // so `let opts = Object.create(null); const v = opts[k]; opts = {};` is never flagged!
         let lookup_lo = if module_scoped {
@@ -1760,8 +2029,25 @@ impl<'a> Laws<'_, 'a> {
             };
             let start = receiver_start(m, i + 1);
             let write = m.text(close) == "=" || m.text(start.wrapping_sub(1)) == "delete";
-            let typed_check = m.text(i.wrapping_sub(1)) == "typeof"
-                || (m.text(i.wrapping_sub(1)) == "(" && m.text(i.wrapping_sub(2)) == "isArray");
+            // Inherited members are functions or objects. Only a comparison with another type tells
+            // them from own entries.
+            let other_type = |k: usize| {
+                m.toks.get(k).is_some_and(|t| {
+                    t.kind == Kind::Str
+                        && matches!(
+                            t.text,
+                            "number" | "string" | "boolean" | "bigint" | "symbol"
+                        )
+                })
+            };
+            let equality = |k: usize| matches!(m.text(k), "===" | "!==" | "==" | "!=");
+            let typeof_lookup = m.text(start.wrapping_sub(1)) == "typeof";
+            let array_check =
+                m.text(start.wrapping_sub(1)) == "(" && m.text(start.wrapping_sub(2)) == "isArray";
+            let typed_check = array_check
+                || (typeof_lookup
+                    && ((equality(close) && other_type(close + 1))
+                        || (equality(start.wrapping_sub(2)) && other_type(start.wrapping_sub(3)))));
             let key = (i + 2, close - 1);
             if write || key.1 - key.0 != 1 {
                 continue;
@@ -1823,8 +2109,28 @@ impl<'a> Laws<'_, 'a> {
                 ) && ((k..k + 6).any(mention) || mention(k.wrapping_sub(2)))
             });
             let origin = key_origin(m, f, i, word, name);
+            let facts = Facts::at(m, f, i);
+            let inherited = |s: &str| OBJECT_MEMBERS.contains(&s);
+            let excluded = if facts.owns(name, key) {
+                Some("the key is an own property on every path to the lookup")
+            } else if facts
+                .allowed(key)
+                .is_some_and(|names| !names.iter().any(|s| inherited(s)))
+            {
+                Some("the key is one of a fixed set of names on every path to the lookup")
+            } else {
+                None
+            };
             let outcome = if typed_check {
-                Some((Status::Discharged, "type check on the lookup".into()))
+                let reason = "inherited members have another type than the one tested for";
+                Some((Status::Discharged, reason.into()))
+            } else if let Some(reason) = excluded {
+                Some((Status::Discharged, reason.into()))
+            } else if typeof_lookup {
+                Some((
+                    Status::Open,
+                    "an inherited function passes this type check; its use is not modelled".into(),
+                ))
             } else if owned_before {
                 Some((
                     Status::Open,
@@ -1844,11 +2150,11 @@ impl<'a> Laws<'_, 'a> {
                         // path. The loop binds the witness in its own scope without
                         // resetting earlier assumptions, taint or branch choices.
                         let env = Env::from([(source, Val::Tainted)]);
-                        let entry =
-                            f.public && self.p.callers(mi, fi).as_ref().is_none_or(Vec::is_empty);
+                        let callers = self.p.callers(mi, fi);
+                        let entry = f.public && callers.as_ref().is_none_or(|c| c.sites.is_empty());
                         let run = |e: &Env<'a>| {
                             let mut unresolved = false;
-                            for &proto in PROTOTYPE_KEYS {
+                            for &proto in OBJECT_MEMBERS {
                                 let element = Some((loop_at, word, Val::Str(proto.into())));
                                 let arrival = replay_with_element(m, f.body, i, e.clone(), element);
                                 match arrival.reach {
@@ -1860,8 +2166,7 @@ impl<'a> Laws<'_, 'a> {
                                         {
                                             return if entry { Local::Hit } else { Local::Open };
                                         }
-                                        Some(Val::Str(_) | Val::Num(..))
-                                            if !arrival.existential => {}
+                                        Some(Val::Str(s)) if !inherited(s) => {}
                                         _ => unresolved = true,
                                     },
                                 }
@@ -1874,10 +2179,15 @@ impl<'a> Laws<'_, 'a> {
                                 )
                             }
                         };
-                        self.p.settle((mi, fi), &env, false, &run)
+                        // All inherited names were tried. That covers every key as long as the
+                        // loop variable is looked up unchanged.
+                        let claim = Claim {
+                            law: Law::PrototypeKey,
+                            exact: facts.term(key).is_some(),
+                        };
+                        self.p.settle((mi, fi), &env, claim, &run)
                     }
                     KeyOrigin::Parameter(param) => {
-                        let env = Env::from([(param, Val::Str("constructor".into()))]);
                         let run = |e: &Env<'a>| {
                             let arrival = replay(m, f.body, i, e.clone());
                             match arrival.reach {
@@ -1886,16 +2196,103 @@ impl<'a> Laws<'_, 'a> {
                                 Reach::Yes => {}
                             }
                             match Eval::new(m, &arrival.env, &f.params).range(key.0, key.1) {
-                                Val::Str(s) if PROTOTYPE_KEYS.contains(&s.as_str()) => Local::Hit,
-                                Val::Str(_) | Val::Num(..) if !arrival.existential => {
+                                Val::Str(s) if inherited(&s) => Local::Hit,
+                                Val::Str(_) | Val::Num(..) => {
                                     Local::Safe("the key is not an inherited name".into())
                                 }
                                 _ => Local::Open,
                             }
                         };
-                        self.p.settle((mi, fi), &env, false, &run)
+                        // An untyped key may be an array or an object that converts to one of the
+                        // names and still passes a comparison with them.
+                        let typed = f
+                            .params
+                            .iter()
+                            .any(|p| p.name == param && p.class == Ty::Str);
+                        let claim = Claim {
+                            law: Law::PrototypeKey,
+                            exact: typed && facts.parameter(key) == Some(param),
+                        };
+                        let settle = |proto: &str| {
+                            let env = Env::from([(param, Val::Str(proto.into()))]);
+                            self.p.settle((mi, fi), &env, claim, &run)
+                        };
+                        let main = settle("constructor");
+                        if matches!(main, Some((Status::Discharged, _))) {
+                            let rest = OBJECT_MEMBERS.iter().map(|proto| {
+                                let reason = format!("{word}={proto:?} is not excluded");
+                                unproved(settle(proto), &reason)
+                            });
+                            every(std::iter::once(main).chain(rest))
+                        } else {
+                            main
+                        }
                     }
                 }
+            };
+            // Another object, or a changed prototype, may stand behind the name at the lookup.
+            // A block that declares the same name again talks about its own variable.
+            let hidden: Vec<Range> = (scope.0..scope.1)
+                .filter(|&j| j != at && mention(j))
+                .filter(|&j| matches!(m.text(j.wrapping_sub(1)), "const" | "let" | "var"))
+                .filter_map(|j| {
+                    let open = (scope.0..j).rev().find(|&k| {
+                        m.text(k) == "{" && close_of(&m.toks, k).is_some_and(|end| end > j)
+                    })?;
+                    Some((open, close_of(&m.toks, open)?))
+                })
+                .collect();
+            let mention = |j: usize| mention(j) && !hidden.iter().any(|&(a, b)| a < j && j < b);
+            let replaced = (scope.0..scope.1).any(|j| {
+                let member = matches!(m.text(j + 1), "[" | "." | "?.");
+                let prototype_set = m.text(j) == "setPrototypeOf" && mention(j + 2);
+                let assigned = j != at && mention(j) && !member && writes(m, j, scope.1);
+                let in_template = scan::interpolated_effects(m, j)
+                    .iter()
+                    .any(|(n, written)| *n == name && *written);
+                prototype_set || assigned || in_template
+            });
+            let lent = (eq..i).any(|j| mention(j) && scan::passed_on(m, j));
+            let keyed = |j: usize| {
+                mention(j)
+                    && m.text(j + 1) == "["
+                    && close_of(&m.toks, j + 1)
+                        .is_some_and(|c| join(&m.toks, j + 2, c - 1) == join(&m.toks, key.0, key.1))
+            };
+            let witness_env = match origin {
+                KeyOrigin::Parameter(param) => Env::from([(param, Val::Str("constructor".into()))]),
+                _ => Env::new(),
+            };
+            // After `m[k] = 1` the key is an own property, whatever it is called.
+            let owned = (eq..i).filter(|&j| keyed(j) && f.contains(j)).any(|j| {
+                let Some(close) = close_of(&m.toks, j + 1).filter(|&c| m.text(c) == "=") else {
+                    return false;
+                };
+                let end = statement_end(m, close + 1, f.body.1);
+                if (close + 1..end).any(keyed) {
+                    return false;
+                }
+                match replay(m, f.body, j, witness_env.clone()).reach {
+                    Reach::Yes => true,
+                    Reach::No(_) => false,
+                    Reach::Unknown => !missing_entry(m, f.body, j, &keyed, &mention),
+                }
+            });
+            let tested = tested_later(m, i, close, f.body.1);
+            let outcome = match outcome {
+                Some((Status::Proved, _)) if replaced || lent => Some((
+                    Status::Open,
+                    "the object may be replaced or changed before the lookup".into(),
+                )),
+                Some((Status::Proved, _)) if owned => Some((
+                    Status::Open,
+                    "the key may have been written before the lookup".into(),
+                )),
+                Some((Status::Proved, _)) if tested => Some((
+                    Status::Open,
+                    "the type of the value is tested after the lookup".into(),
+                )),
+                other => other,
             };
             let witness =
                 format!("{word}=\"constructor\": {name}[{word}] is the inherited Object function");
@@ -1928,10 +2325,7 @@ impl<'a> Laws<'_, 'a> {
             }
             match arrival.env.get(name) {
                 Some(Val::Nil) => Local::Hit,
-                Some(Val::Tainted) => Local::Open,
-                Some(_) if !arrival.existential => {
-                    Local::Safe("the map is allocated before the write".into())
-                }
+                Some(Val::EmptyMap) => Local::Safe("the map is allocated before the write".into()),
                 Some(_) => Local::Open,
                 None => Local::Unrelated,
             }
@@ -1939,9 +2333,25 @@ impl<'a> Laws<'_, 'a> {
         let param = f.params.iter().find(|p| p.name == name);
         let outcome = match param {
             Some(p) if p.class == Ty::Map => {
-                let nil = self
-                    .p
-                    .settle((mi, fi), &Env::from([(p.name, Val::Nil)]), true, &run);
+                // Nil is the only bad argument, provided that the function itself assigns nothing
+                // but allocated maps.
+                let allocates = |from: usize| {
+                    let end = statement_end(m, from, f.body.1);
+                    (m.text(from) == "make" && m.text(from + 1) == "(")
+                        || (m.text(from) == "map" && m.text(end - 1) == "}")
+                };
+                let exact = m
+                    .occurrences(name, f.body)
+                    .iter()
+                    .filter(|&&k| m.text(k.wrapping_sub(1)) != "." && m.text(k + 1) != "[")
+                    .filter(|&&k| writes(m, k, f.body.1))
+                    .all(|&k| m.text(k + 1) == "=" && allocates(k + 2));
+                let claim = Claim {
+                    law: Law::NilMapWrite,
+                    exact,
+                };
+                let env = Env::from([(p.name, Val::Nil)]);
+                let nil = self.p.settle((mi, fi), &env, claim, &run);
                 // A nil-only replay can exit at the first guard. A subsequent
                 // assignment to nil also needs an initially allocated map.
                 if (f.body.0..open).any(|i| {
@@ -1949,7 +2359,12 @@ impl<'a> Laws<'_, 'a> {
                 }) {
                     let reset = self
                         .p
-                        .settle((mi, fi), &Env::from([(p.name, Val::EmptyMap)]), true, &run)
+                        .settle(
+                            (mi, fi),
+                            &Env::from([(p.name, Val::EmptyMap)]),
+                            Claim::probe(Law::NilMapWrite),
+                            &run,
+                        )
                         .map(|(s, r)| {
                             (
                                 s,
@@ -2062,24 +2477,12 @@ impl<'a> Laws<'_, 'a> {
             let Some(slot) = m.funcs[fi].params.iter().position(|p| p.name == u.name) else {
                 return false;
             };
-            let sites = self.p.callers(u.module, fi).unwrap_or_default();
-            !sites.is_empty()
-                && sites.len() <= super::MAX_CALLERS
-                && sites.iter().all(|&(cm, tok)| {
-                    let c = &self.p.modules[cm];
-                    let body = self
-                        .p
-                        .func_at(cm, tok)
-                        .map_or((tok, tok), |g| c.funcs[g].body);
-                    call_open(c, tok).is_some_and(|(a, b)| {
-                        split_commas(&c.toks, a + 1, b - 1, false)
-                            .get(slot)
-                            .is_some_and(|&arg| {
-                                flow(c, body, arg)
-                                    .iter()
-                                    .any(|&k| c.ident(k).is_some_and(is_escape))
-                            })
-                    })
+            // The argument must be the escaped value itself. A mention of an escaping function near
+            // the call, or after it, says nothing about what is passed.
+            self.p
+                .every_call((u.module, fi), |c, g, tok, args| match args.get(slot) {
+                    Some(Arg::Given(r)) => is_escaped(&Facts::at(c, g, tok), c, *r),
+                    _ => false,
                 })
         });
         let outcome = if callers_escape {
@@ -2114,6 +2517,136 @@ impl<'a> Laws<'_, 'a> {
     }
 }
 
+/// A value other than the main witness gets past every guard. That leaves the claim open.
+fn unproved(outcome: Option<Outcome>, reason: &str) -> Option<Outcome> {
+    outcome.map(|(status, text)| match status {
+        Status::Proved => (Status::Open, reason.to_string()),
+        _ => (status, text),
+    })
+}
+
+/// Every value of a parameter whose length is zero.
+fn empties(lang: Lang, class: Ty) -> Vec<Val> {
+    match class {
+        Ty::Seq | Ty::StrSeq | Ty::FloatSeq => vec![Val::Empty],
+        Ty::Str => vec![Val::Str(String::new())],
+        Ty::Map if lang == Lang::Go => vec![Val::Nil, Val::EmptyMap],
+        Ty::Map => vec![Val::EmptyMap],
+        Ty::Untyped => vec![Val::Empty, Val::EmptyMap, Val::Str(String::new())],
+        _ => Vec::new(),
+    }
+}
+
+/// End of the operand that starts at `at`, through operators that bind tighter than its parent.
+fn operand_end(m: &Module<'_>, at: usize, operators: &[&str]) -> usize {
+    let mut end = chain_end(m, at);
+    while operators.contains(&m.text(end)) {
+        end = chain_end(m, end + 1);
+    }
+    end
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FloatSource<'a> {
+    /// Never NaN.
+    Clean,
+    /// Invalid exactly when this parameter is.
+    Parameter(&'a str),
+}
+
+/// Where a float operand gets its NaN (or infinity, when `infinite` is set) from. Arithmetic can
+/// produce both out of finite numbers, so only operations that cannot are looked through.
+fn float_source<'a>(facts: &Facts<'_, 'a>, r: Range, infinite: bool) -> Option<FloatSource<'a>> {
+    source_of(facts, &facts.term(r)?, infinite)
+}
+
+fn source_of<'a>(facts: &Facts<'_, 'a>, t: &Term<'a>, infinite: bool) -> Option<FloatSource<'a>> {
+    if let Some(name) = facts.parameter_named(t) {
+        return Some(FloatSource::Parameter(name));
+    }
+    match t {
+        Term::Num(n) => n.is_finite().then_some(FloatSource::Clean),
+        Term::Neg(inner) => source_of(facts, inner, infinite),
+        Term::Method(owner, method, args) => {
+            let literal = args.iter().all(|a| a.number().is_some_and(f64::is_finite));
+            match (*method, args.len()) {
+                ("abs" | "floor" | "ceil" | "round" | "trunc", 0) => {}
+                ("clamp", 2) if literal => {}
+                // `NaN.max(0.0)` is 0.0, but infinity stays.
+                ("max" | "min", 1) if literal && !infinite => return Some(FloatSource::Clean),
+                ("max" | "min", 1) if literal => {}
+                _ => return None,
+            }
+            source_of(facts, owner, infinite)
+        }
+        _ => None,
+    }
+}
+
+/// The expression is the result of an escaping function, directly or through one local.
+fn is_escaped(facts: &Facts<'_, '_>, m: &Module<'_>, r: Range) -> bool {
+    let (mut lo, mut hi) = facts.definition(r);
+    while m.text(lo) == "&" {
+        lo += 1;
+    }
+    while hi >= lo + 4
+        && m.text(hi - 4) == "."
+        && matches!(m.text(hi - 3), "to_string" | "into_owned" | "collect")
+    {
+        hi -= 4;
+    }
+    let Some(open) = top_level(m, (lo, hi), |t| t == "(") else {
+        return false;
+    };
+    let path = (lo..open).all(|k| m.ident(k).is_some() || matches!(m.text(k), "." | "::"));
+    path && m.ident(open - 1).is_some_and(is_escape) && close_of(&m.toks, open) == Some(hi)
+}
+
+/// The write at `at` runs only when the entry is missing: `if (!m[k]) m[k] = ..`. An inherited
+/// member is neither missing nor falsy.
+fn missing_entry(
+    m: &Module<'_>,
+    body: Range,
+    at: usize,
+    keyed: &dyn Fn(usize) -> bool,
+    mention: &dyn Fn(usize) -> bool,
+) -> bool {
+    (body.0..at)
+        .rev()
+        .filter(|&k| m.text(k) == "if")
+        .filter_map(|k| if_chain(m, k))
+        .flat_map(|chain| chain.branches)
+        .filter(|(_, block)| block.0 <= at && at < block.1)
+        .filter_map(|(cond, _)| cond)
+        .any(|(a, b)| {
+            let own = |k: usize| matches!(m.text(k), "hasOwn" | "hasOwnProperty" | "has");
+            (a..b).any(|k| keyed(k) || (m.text(k) == "in" && mention(k + 1))) && !(a..b).any(own)
+        })
+}
+
+/// `const v = m[k];` and later a test that tells an inherited member from an entry.
+fn tested_later(m: &Module<'_>, lookup: usize, close: usize, end: usize) -> bool {
+    if m.text(lookup.wrapping_sub(1)) != "=" {
+        return false;
+    }
+    let name = (lookup.saturating_sub(12)..lookup)
+        .rev()
+        .find(|&k| matches!(m.text(k), "const" | "let" | "var"))
+        .and_then(|k| m.ident(k + 1));
+    let Some(name) = name else {
+        return false;
+    };
+    (close..end).filter(|&k| m.ident(k) == Some(name)).any(|k| {
+        m.text(k - 1) == "typeof"
+            || m.text(k + 1) == "instanceof"
+            || (m.text(k - 1) == "("
+                && matches!(
+                    m.text(k - 2),
+                    "isArray" | "isFinite" | "isInteger" | "isSafeInteger" | "isNaN"
+                ))
+    })
+}
+
 /// Is the Python function wrapped by a decorator that could change how it is called?
 fn decorated(m: &Module<'_>, f: &Func<'_>) -> bool {
     m.lines[..f.line.min(m.lines.len())]
@@ -2133,35 +2666,6 @@ fn decorated(m: &Module<'_>, f: &Func<'_>) -> bool {
                     | "override"
             )
         })
-}
-
-/// Does the statement around token `i` change the Python object named there in place?
-fn mutates(m: &Module<'_>, i: usize) -> bool {
-    let method = m.text(i + 1) == "."
-        && m.text(i + 3) == "("
-        && matches!(
-            m.text(i + 2),
-            "append"
-                | "extend"
-                | "insert"
-                | "add"
-                | "update"
-                | "setdefault"
-                | "pop"
-                | "remove"
-                | "clear"
-                | "sort"
-                | "discard"
-                | "popitem"
-        );
-    let store = m.text(i + 1) == "["
-        && close_of(&m.toks, i + 1)
-            .is_some_and(|c| matches!(m.text(c), "=" | "+=" | "-=" | "|=") || deleted(m, i));
-    method || store || matches!(m.text(i + 1), "+=" | "|=")
-}
-
-fn deleted(m: &Module<'_>, i: usize) -> bool {
-    m.text(receiver_start(m, i + 1).wrapping_sub(1)) == "del"
 }
 
 fn at_statement(m: &Module<'_>, i: usize) -> bool {
@@ -2195,10 +2699,7 @@ fn arithmetic<'a>(
     match arrival.reach {
         Reach::No(line) => guard(m, line),
         Reach::Unknown => Local::Open,
-        Reach::Yes => match check(operands(m, op, f.body.1, &arrival.env)) {
-            Local::Safe(_) if arrival.existential => Local::Open,
-            other => other,
-        },
+        Reach::Yes => check(operands(m, op, f.body.1, &arrival.env)),
     }
 }
 
@@ -2236,7 +2737,21 @@ fn materialize_joined_alt(
     fi: Option<usize>,
     tok_idx: usize,
     raw: &str,
-) -> Option<String> {
+) -> Option<(String, bool)> {
+    let facts = fi.map(|f| Facts::at(m, &m.funcs[f], tok_idx));
+    let mut guarded = false;
+    // A single alternative needs no grouping, so a condition on the list can make the pattern safe.
+    let mut joined = |name: &str, range: Option<Range>| {
+        let mut names = vec![name];
+        names.extend(
+            range
+                .into_iter()
+                .flat_map(|(lo, hi)| lo..hi)
+                .filter_map(|k| m.ident(k)),
+        );
+        guarded |= facts.as_ref().is_some_and(|f| f.conditioned_on(&names));
+        range.is_some()
+    };
     let (start, end) = fi.map_or((0, tok_idx), |f| {
         (m.funcs[f].body.0, tok_idx.min(m.funcs[f].body.1))
     });
@@ -2275,13 +2790,14 @@ fn materialize_joined_alt(
                             && m.text(a + 1) == "="
                             && (is_pipe_joined_expr(m, a + 2, b)
                                 || (b == a + 3
-                                    && m.ident(a + 2)
-                                        .is_some_and(|v| is_pipe_joined_binding(m, start, end, v))))
+                                    && m.ident(a + 2).is_some_and(|v| {
+                                        joined(v, is_pipe_joined_binding(m, start, end, v))
+                                    })))
                     })
             } else {
                 !ident.is_empty()
                     && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && is_pipe_joined_binding(m, start, end, ident)
+                    && joined(ident, is_pipe_joined_binding(m, start, end, ident))
             };
             if matches_pipe {
                 let placeholder = &raw[marker_start..name_start + rel_close + 1];
@@ -2293,7 +2809,7 @@ fn materialize_joined_alt(
             break;
         }
     }
-    replaced.then_some(out)
+    replaced.then_some((out, guarded))
 }
 
 fn is_pipe_joined_expr(m: &Module<'_>, mut lo: usize, mut hi: usize) -> bool {
@@ -2339,10 +2855,10 @@ fn is_pipe_joined_expr(m: &Module<'_>, mut lo: usize, mut hi: usize) -> bool {
 }
 
 /// Conservative straight-line binding check for dynamic `'|'.join(...)` regex variables.
-/// Returns `true` ONLY when the last top-level unconditional assignment to `name` in `start..end`
-/// is a raw pipe-joined expression AND `name` is never reassigned in any subsequent block,
-/// arrow, or conditional before `end` (fail-closed to `false` / `Status::Open` on ambiguity).
-fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) -> bool {
+/// Returns the joined expression ONLY when the last top-level unconditional assignment to `name` in
+/// `start..end` is a raw pipe-joined expression AND `name` is never reassigned in any subsequent
+/// block, arrow, or conditional before `end`. Anything ambiguous yields `None`.
+fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) -> Option<Range> {
     // Work backwards from the use. Only a plain top-level assignment can
     // establish the fact. Any other write (also in a closure, default,
     // loop header or destructuring pattern) kills it.
@@ -2355,7 +2871,7 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                 .take_while(|&i| !matches!(m.text(i), ";" | "}"))
                 .any(|i| m.text(i) == "=")
         {
-            return false;
+            return None;
         }
         if !writes(m, k, end) {
             continue;
@@ -2366,7 +2882,7 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
             k
         };
         if m.text(k + 1) != "=" || !at_top_level_stmt(m, start, head) {
-            return false;
+            return None;
         }
         let mut stop = k + 2;
         while stop < end && m.text(stop) != ";" {
@@ -2376,9 +2892,9 @@ fn is_pipe_joined_binding(m: &Module<'_>, start: usize, end: usize, name: &str) 
                 _ => stop + 1,
             };
         }
-        return is_pipe_joined_expr(m, k + 2, stop);
+        return is_pipe_joined_expr(m, k + 2, stop).then_some((k + 2, stop));
     }
-    false
+    None
 }
 
 /// How the regex literal at `i` is used, or `None` when it is an ordinary string.
@@ -2552,6 +3068,7 @@ fn is_key_use(p: &Program<'_>, mi: usize, built: &Built) -> bool {
         && ends
         && p.callers(mi, fi)
             .unwrap_or_default()
+            .sites
             .iter()
             .any(|&(cm, tok)| {
                 let c = &p.modules[cm];
@@ -2758,7 +3275,7 @@ fn url_parts(p: &Program<'_>, mi: usize, tok: usize, built: &Built) -> Vec<UrlPa
     for part in &built.parts {
         match part {
             Part::Lit(s) => before.push_str(s),
-            Part::Arg { text, closed } => {
+            Part::Arg { text, verb } => {
                 let query = before.ends_with('=') && before.contains(['?', '&']);
                 let segment = before.ends_with('/') && !before.ends_with("//");
                 let bare = text.trim_start_matches(['&', '*']);
@@ -2786,8 +3303,8 @@ fn url_parts(p: &Program<'_>, mi: usize, tok: usize, built: &Built) -> Vec<UrlPa
                     });
                 }
                 let param = func.and_then(|f| f.params.iter().find(|q| q.name == bare));
-                let numeric =
-                    *closed || param.is_some_and(|q| !matches!(q.class, Ty::Str | Ty::Untyped));
+                let numeric = verb.is_some()
+                    || param.is_some_and(|q| !matches!(q.class, Ty::Str | Ty::Untyped));
                 if (query || segment) && !numeric && !name.is_empty() {
                     let key = before.rsplit(['?', '&']).next().unwrap_or("");
                     out.push(UrlPart {

@@ -14,6 +14,7 @@ enum Item {
     Digit(bool),
     Word(bool),
     Space(bool),
+    Punct(bool),
     /// `\p{..}` and friends: accepted, not modelled.
     Other,
 }
@@ -249,11 +250,41 @@ impl Parser {
             }
             first = false;
             if c == '[' && self.eat(":") {
+                let mut posix = String::new();
                 while !self.eat(":]") {
-                    self.peek()?;
+                    let ch = self.peek()?;
+                    posix.push(ch);
                     self.pos += 1;
                 }
-                items.push(Item::Other);
+                match posix.as_str() {
+                    "digit" => items.push(Item::Digit(true)),
+                    "space" => items.push(Item::Space(true)),
+                    "word" => items.push(Item::Word(true)),
+                    "punct" => items.push(Item::Punct(true)),
+                    "lower" => items.push(Item::Span('a', 'z')),
+                    "upper" => items.push(Item::Span('A', 'Z')),
+                    "alpha" => {
+                        items.push(Item::Span('a', 'z'));
+                        items.push(Item::Span('A', 'Z'));
+                    }
+                    "alnum" => {
+                        items.push(Item::Span('a', 'z'));
+                        items.push(Item::Span('A', 'Z'));
+                        items.push(Item::Digit(true));
+                    }
+                    "xdigit" => {
+                        items.push(Item::Digit(true));
+                        items.push(Item::Span('a', 'f'));
+                        items.push(Item::Span('A', 'F'));
+                    }
+                    "blank" => {
+                        items.push(Item::One(' '));
+                        items.push(Item::One('\t'));
+                    }
+                    // W3-S2: Unmodelled POSIX classes (e.g. negated `^digit`, `cntrl`, `graph`)
+                    // must abstain rather than collapsing to `Item::Other`.
+                    _ => return None,
+                }
                 continue;
             }
             let item = self.class_item(c)?;
@@ -327,6 +358,7 @@ fn item_matches(item: &Item, c: char) -> bool {
         Item::Digit(yes) => c.is_ascii_digit() == *yes,
         Item::Word(yes) => is_word(c) == *yes,
         Item::Space(yes) => c.is_whitespace() == *yes,
+        Item::Punct(yes) => c.is_ascii_punctuation() == *yes,
         Item::Other => c.is_alphabetic(),
     }
 }
@@ -533,7 +565,7 @@ fn has_words(node: &Node) -> bool {
         Node::Class { items, .. } => items.iter().any(|i| match i {
             Item::One(c) | Item::Span(c, _) => c.is_alphanumeric(),
             Item::Digit(_) | Item::Word(_) | Item::Other => true,
-            Item::Space(_) => false,
+            Item::Space(_) | Item::Punct(_) => false,
         }),
         Node::Group(n) => has_words(n),
         Node::Repeat { node, .. } => has_words(node),
@@ -670,7 +702,11 @@ pub fn anchor_precedence(pattern: &str, implicit: Implicit) -> Option<Precedence
         return Some(Precedence::Consistent);
     }
     let (first, last) = (branches.first()?, branches.last()?);
-    if n == 2 && first.core == last.core {
+    // W3-S1: Require strict opposite-edge anchors (`^X|X$` or `X$|^X`); same-core
+    // `/^admin|admin/` or `/^admin$|admin/` are NOT symmetric!
+    let opposite_edges = (first.lead && !first.trail && !last.lead && last.trail)
+        || (!first.lead && first.trail && last.lead && !last.trail);
+    if n == 2 && opposite_edges && first.core == last.core {
         return Some(Precedence::Symmetric);
     }
     let cores: Vec<Node> = branches

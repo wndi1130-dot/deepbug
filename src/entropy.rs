@@ -101,16 +101,44 @@ pub fn jensen_shannon_divergence(p: &[f64], q: &[f64]) -> f64 {
     if p.len() != q.len() || p.is_empty() {
         return 0.0;
     }
-    let sum_p: f64 = p.iter().copied().filter(|x| *x > 0.0).sum();
-    let sum_q: f64 = q.iter().copied().filter(|x| *x > 0.0).sum();
-    if sum_p <= 0.0 || sum_q <= 0.0 {
+    // W3-S7: Reject non-finite weights (`Inf`/`NaN`) and normalize by per-vector finite max
+    // before summing so large finite distributions like `[1e308, 1e308, 0.0]` never overflow.
+    if p.iter().any(|x| !x.is_finite()) || q.iter().any(|x| !x.is_finite()) {
+        return 0.0;
+    }
+    let max_p = p.iter().copied().fold(0.0_f64, f64::max);
+    let max_q = q.iter().copied().fold(0.0_f64, f64::max);
+    if max_p <= 0.0 || max_q <= 0.0 {
+        return 0.0;
+    }
+    let sum_p: f64 = p
+        .iter()
+        .copied()
+        .filter(|x| *x > 0.0)
+        .map(|x| x / max_p)
+        .sum();
+    let sum_q: f64 = q
+        .iter()
+        .copied()
+        .filter(|x| *x > 0.0)
+        .map(|x| x / max_q)
+        .sum();
+    if !sum_p.is_finite() || !sum_q.is_finite() || sum_p <= 0.0 || sum_q <= 0.0 {
         return 0.0;
     }
     let mut kl_pm = 0.0_f64;
     let mut kl_qm = 0.0_f64;
     for (&pi_raw, &qi_raw) in p.iter().zip(q.iter()) {
-        let pi = (pi_raw.max(0.0)) / sum_p;
-        let qi = (qi_raw.max(0.0)) / sum_q;
+        let pi = if pi_raw > 0.0 {
+            (pi_raw / max_p) / sum_p
+        } else {
+            0.0
+        };
+        let qi = if qi_raw > 0.0 {
+            (qi_raw / max_q) / sum_q
+        } else {
+            0.0
+        };
         let mi = 0.5 * (pi + qi);
         if mi > 0.0 {
             if pi > 0.0 {

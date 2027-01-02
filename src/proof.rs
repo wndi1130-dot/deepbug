@@ -32,6 +32,7 @@ use std::path::Path;
 use crate::bayesian::FormalStatus;
 use crate::json;
 use crate::slicer::{self, SourceFile};
+use crate::symbolic::Coverage;
 
 /// Universal mathematical, algebraic, type-domain, and temporal failure laws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -401,11 +402,9 @@ fn rust_char_literal_len(chars: &[char], i: usize) -> Option<usize> {
 #[derive(Debug, Clone)]
 struct FnBlock {
     name: String,
-    is_public: bool,
     start_line: usize, // 0-based
     end_line: usize,   // exclusive
     header: String,
-    params: Vec<(String, String)>, // (name, type_or_default)
 }
 
 fn is_comment_line(trimmed: &str, lang: &str) -> bool {
@@ -743,7 +742,6 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                     .take_while(|c| c.is_alphanumeric() || *c == '_')
                     .collect();
                 if !name.is_empty() {
-                    let is_public = !name.starts_with('_');
                     // Accumulate multi-line Python `def` signature until first unquoted `:`
                     // after parameter parens close (handles single-line `def noop(): pass` cleanly!)
                     let mut sig_end = i;
@@ -808,11 +806,6 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                         }
                         sig_end += 1;
                     }
-                    let after_full = full_header
-                        .strip_prefix("async def ")
-                        .or_else(|| full_header.strip_prefix("def "))
-                        .unwrap_or(&full_header);
-                    let params = parse_params_between_parens(after_full, "python");
                     let mut end = (sig_end + 1).min(n);
                     if !has_inline_body {
                         while end < n {
@@ -829,11 +822,9 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                     }
                     out.push(FnBlock {
                         name,
-                        is_public,
                         start_line: i,
                         end_line: end,
                         header: full_header,
-                        params,
                     });
                     i = (sig_end + 1).min(n);
                     continue;
@@ -852,7 +843,7 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
             "typescript" | "javascript" => extract_ts_fn_name(header_trimmed),
             _ => None,
         };
-        if let Some((name, is_public)) = fn_header
+        if let Some(name) = fn_header
             && let Some((ol, open_col, full_header)) =
                 find_brace_body_open(&file.lines, i, file.lang, &name)
         {
@@ -870,14 +861,11 @@ fn extract_functions(file: &SourceFile) -> Vec<FnBlock> {
                     break;
                 }
             }
-            let params = parse_params_between_parens(&full_header, file.lang);
             out.push(FnBlock {
                 name,
-                is_public,
                 start_line: i,
                 end_line: end,
                 header: full_header,
-                params,
             });
             i = ol + 1;
             continue;
@@ -935,8 +923,7 @@ fn count_brace_delta(line: &str, lang: &str) -> i32 {
     delta
 }
 
-fn extract_rust_fn_name(trimmed: &str) -> Option<(String, bool)> {
-    let is_pub = trimmed.starts_with("pub ") || trimmed.starts_with("pub(");
+fn extract_rust_fn_name(trimmed: &str) -> Option<String> {
     let pos = trimmed.find("fn ")?;
     let before = &trimmed[..pos];
     if !before.is_empty()
@@ -951,14 +938,10 @@ fn extract_rust_fn_name(trimmed: &str) -> Option<(String, bool)> {
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
-    if name.is_empty() {
-        None
-    } else {
-        Some((name, is_pub))
-    }
+    if name.is_empty() { None } else { Some(name) }
 }
 
-fn extract_go_fn_name(trimmed: &str) -> Option<(String, bool)> {
+fn extract_go_fn_name(trimmed: &str) -> Option<String> {
     let rest = trimmed.strip_prefix("func ")?;
     let after_recv = if rest.starts_with('(') {
         let close = rest.find(')')?;
@@ -973,12 +956,10 @@ fn extract_go_fn_name(trimmed: &str) -> Option<(String, bool)> {
     if name.is_empty() {
         return None;
     }
-    let is_pub = name.chars().next().is_some_and(|c| c.is_uppercase());
-    Some((name, is_pub))
+    Some(name)
 }
 
-fn extract_ts_fn_name(trimmed: &str) -> Option<(String, bool)> {
-    let is_pub = trimmed.starts_with("export ");
+fn extract_ts_fn_name(trimmed: &str) -> Option<String> {
     let s = trimmed
         .strip_prefix("export default ")
         .or_else(|| trimmed.strip_prefix("export "))
@@ -990,7 +971,7 @@ fn extract_ts_fn_name(trimmed: &str) -> Option<(String, bool)> {
             .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
             .collect();
         if !name.is_empty() {
-            return Some((name, is_pub));
+            return Some(name);
         }
     }
     if let Some(after_const) = s.strip_prefix("const ")
@@ -1001,7 +982,7 @@ fn extract_ts_fn_name(trimmed: &str) -> Option<(String, bool)> {
             .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
             .collect();
         if !name.is_empty() {
-            return Some((name, is_pub));
+            return Some(name);
         }
     }
     // Class method `foo(x: string) {` (exact keyword exclusion so `formatKey`/`returnPath` work)
@@ -1024,206 +1005,10 @@ fn extract_ts_fn_name(trimmed: &str) -> Option<(String, bool)> {
                 "if" | "for" | "while" | "switch" | "catch" | "return"
             )
         {
-            return Some((name, !s.starts_with("private ")));
+            return Some(name);
         }
     }
     None
-}
-
-fn parse_params_between_parens(header: &str, lang: &str) -> Vec<(String, String)> {
-    // For Go methods `func (r *Recv) Name(a int, b map[string]int)`, skip receiver parens.
-    // For Rust `pub(crate) fn f<F: Fn(usize)>(a: &str)`, skip visibility parens, fn name, and `<...>`.
-    let search_from = if lang == "go" {
-        if let Some(after_func) = header.strip_prefix("func ")
-            && after_func.starts_with('(')
-            && let Some(close) = after_func.find(')')
-        {
-            5 + close + 1
-        } else {
-            0
-        }
-    } else if lang == "rust" {
-        if let Some(fn_pos) = header.find("fn ") {
-            let mut idx = fn_pos + 3;
-            let bytes = header.as_bytes();
-            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            for (off, ch) in header[idx..].char_indices() {
-                if !(ch.is_alphanumeric() || ch == '_') {
-                    idx += off;
-                    break;
-                }
-                if idx + off + ch.len_utf8() == header.len() {
-                    idx = header.len();
-                }
-            }
-            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            // Skip balanced `<...>` generic bounds (ignoring `->` in `Fn(usize) -> bool`)
-            if header[idx..].starts_with('<') {
-                let mut adepth = 0i32;
-                let mut prev = '\0';
-                for (off, ch) in header[idx..].char_indices() {
-                    if ch == '<' {
-                        adepth += 1;
-                    } else if ch == '>' && prev != '-' {
-                        adepth -= 1;
-                        if adepth == 0 {
-                            idx += off + 1;
-                            break;
-                        }
-                    }
-                    prev = ch;
-                }
-            }
-            idx
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    let slice = &header[search_from..];
-    let Some(open) = slice.find('(') else {
-        return Vec::new();
-    };
-    let mut depth = 0i32;
-    let mut close = None;
-    for (idx, ch) in slice[open..].char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(open + idx);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(cpos) = close else {
-        return Vec::new();
-    };
-    let inner = &slice[open + 1..cpos];
-    let mut out = Vec::new();
-    // Split on top-level commas (respecting nested `[]`, `{}`, `()`, strings, and `<>` only
-    // in angle-generic languages while ignoring `->`/`=>` arrows and Go `<-` channel ops!).
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut nest = 0i32;
-    let mut in_str = false;
-    let mut quote = '\0';
-    let mut esc = false;
-    let mut prev_ch = '\0';
-    let angle_generics = matches!(lang, "rust" | "typescript" | "javascript");
-    let inner_chars: Vec<char> = inner.chars().collect();
-    let mut k = 0;
-    while k < inner_chars.len() {
-        let ch = inner_chars[k];
-        if in_str {
-            cur.push(ch);
-            if esc {
-                esc = false;
-            } else if ch == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript")) {
-                esc = true;
-            } else if ch == quote {
-                in_str = false;
-            }
-            prev_ch = ch;
-            k += 1;
-            continue;
-        }
-        if matches!(ch, '"' | '\'' | '`') {
-            if ch == '\'' && lang == "rust" {
-                if let Some(clen) = rust_char_literal_len(&inner_chars, k) {
-                    for &c2 in &inner_chars[k..k + clen] {
-                        cur.push(c2);
-                    }
-                    prev_ch = '\'';
-                    k += clen;
-                    continue;
-                }
-                cur.push(ch);
-                prev_ch = ch;
-                k += 1;
-                continue;
-            }
-            in_str = true;
-            quote = ch;
-            cur.push(ch);
-            prev_ch = ch;
-            k += 1;
-            continue;
-        }
-        match ch {
-            '[' | '{' | '(' => {
-                nest += 1;
-                cur.push(ch);
-            }
-            '<' if angle_generics => {
-                nest += 1;
-                cur.push(ch);
-            }
-            ']' | '}' | ')' => {
-                nest = (nest - 1).max(0);
-                cur.push(ch);
-            }
-            '>' if angle_generics && prev_ch != '-' && prev_ch != '=' => {
-                nest = (nest - 1).max(0);
-                cur.push(ch);
-            }
-            ',' if nest == 0 => {
-                parts.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(ch),
-        }
-        prev_ch = ch;
-        k += 1;
-    }
-    if !cur.trim().is_empty() {
-        parts.push(cur);
-    }
-
-    for p in parts {
-        let p = p.trim();
-        if p.is_empty() || p == "self" || p == "&self" || p == "&mut self" || p == "cls" {
-            continue;
-        }
-        if lang == "go" {
-            let mut ws = p.splitn(2, char::is_whitespace);
-            if let Some(name) = ws.next() {
-                let ty = ws.next().unwrap_or("").trim().to_string();
-                out.push((name.trim().to_string(), ty));
-            }
-        } else if let Some((lhs, rhs)) = p.split_once(':') {
-            let name = lhs
-                .trim()
-                .trim_start_matches("mut ")
-                .trim_end_matches('?')
-                .to_string();
-            out.push((name, rhs.trim().to_string()));
-        } else if let Some((lhs, rhs)) = p.split_once('=') {
-            let name = lhs.trim().to_string();
-            out.push((name, format!("={}", rhs.trim())));
-        } else {
-            out.push((p.to_string(), String::new()));
-        }
-    }
-    // Go language spec: `func F(a, b map[string]string)` shares trailing type across preceding untyped params.
-    if lang == "go" {
-        let mut last_ty = String::new();
-        for (_, ty) in out.iter_mut().rev() {
-            if !ty.is_empty() {
-                last_ty = ty.clone();
-            } else if !last_ty.is_empty() {
-                *ty = last_ty.clone();
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1301,29 +1086,151 @@ fn extract_js_regex_literals(line: &str) -> Vec<String> {
     out
 }
 
-/// Extract the lower bound `K` from a `.max(K)` expression if present.
+/// Extract the lower bound `K` ONLY when the entire expression is `<simple_receiver>.max(K)`
+/// (with no outer `.min(0)`, multiplication `0 * w.max(10)`, subtraction, or extra operations).
 fn parse_dot_max_constant(expr: &str) -> Option<i64> {
-    let max_pos = expr.find(".max(")?;
-    let after = &expr[max_pos + 5..];
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<i64>().ok()
+    let mut s = expr.trim().trim_end_matches([',', ';']).trim();
+    while s.starts_with('(') && s.ends_with(')') {
+        let inner = &s[1..s.len() - 1];
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && depth == 0 {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    let body = s.strip_suffix(')')?;
+    let max_pos = body.rfind(".max(")?;
+    let lhs = body[..max_pos].trim();
+    let rhs = body[max_pos + 5..].trim();
+    if lhs.is_empty()
+        || rhs.is_empty()
+        || rhs.contains(['(', ')', ','])
+        // Reject compound expressions like `0 * w.max(10)`, `if c { 0 } else { w.max(10) }`,
+        // `w.max(10).min(0)` (already excluded by rfind + suffix), or arithmetic ops in lhs.
+        || !lhs
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':'))
+    {
+        return None;
+    }
+    let clean_rhs = rhs
+        .trim_end_matches("usize")
+        .trim_end_matches("u128")
+        .trim_end_matches("u64")
+        .trim_end_matches("u32")
+        .trim_end_matches("u16")
+        .trim_end_matches("u8")
+        .replace('_', "");
+    if clean_rhs.is_empty() || !clean_rhs.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    clean_rhs.parse::<i64>().ok()
+}
+
+/// True if `field` is declared with `pub` or `pub(...)` visibility anywhere in the file.
+fn is_non_private_field(full_text: &str, field: &str) -> bool {
+    let target = format!("{field}:");
+    full_text.lines().any(|line| {
+        let t = line.trim();
+        let Some(after_pub) = t.strip_prefix("pub") else {
+            return false;
+        };
+        let rest = if let Some(after_paren) = after_pub.strip_prefix('(') {
+            match after_paren.split_once(')') {
+                Some((_, after_close)) => after_close.trim_start(),
+                None => return false,
+            }
+        } else if after_pub.starts_with(char::is_whitespace) {
+            after_pub.trim_start()
+        } else {
+            return false;
+        };
+        rest.starts_with(&target)
+    })
 }
 
 /// Collect constructor lower-bound invariants for private Rust struct fields (`field: arg.max(K)`).
-/// Soundness guards (AIS Audit §2 + Neon XHigh review):
-/// - Never discharge if struct derives `Default`/`Deserialize` or exposes the field as `pub`.
+/// Soundness guards (AIS Audit §2 + Neon XHigh review + Math Lab S-01..S-03):
+/// - Never discharge if struct derives `Default`/`Deserialize` or exposes the field as `pub`/`pub(...)`.
 /// - Combine bounds across constructors/branches with `.min(k)` (greatest common lower bound).
-/// - Invalidate any field initialized or assigned anywhere without a `.max(K)` lower bound.
+/// - Invalidate any field initialized (including Rust field-init shorthand `Self { width }` or
+///   `..base`), assigned, or mutably borrowed (`&mut self.field`, even inside `let` / `mem::take`)
+///   anywhere without a strict `<lhs>.max(K)` lower bound.
 fn collect_constructor_min_invariants(file: &SourceFile, fns: &[FnBlock]) -> BTreeMap<String, i64> {
     let mut mins: BTreeMap<String, i64> = BTreeMap::new();
     let mut invalidated: BTreeSet<String> = BTreeSet::new();
     let full_text = file.lines.join("\n");
+    let mut struct_names: BTreeSet<String> = BTreeSet::new();
+    let file_toks = crate::symbolic::lex::lex(&full_text, crate::symbolic::lex::Lang::Rust);
+    for (i, tok) in file_toks.iter().enumerate() {
+        if tok.is("struct")
+            && let Some(name_tok) = file_toks.get(i + 1)
+            && name_tok.is_ident()
+        {
+            struct_names.insert(name_tok.text.to_string());
+        }
+    }
+    if struct_names.len() > 1 {
+        return mins;
+    }
     if full_text.contains("Deserialize")
         || full_text.contains("derive(Default")
         || full_text.contains(", Default")
     {
         return mins;
     }
+
+    // Pass-15 P0-3 + R2: Token-level pass over every function body so multi-statement lines,
+    // `>>=` (3 tokens `[">", ">", "="]` in Rust lex), non-constructor `.max(smaller_k)` lowering,
+    // and generic turbofish struct literals (`W::<u8> { ... }`) never bypass invalidation.
+    let mut all_caps: BTreeMap<String, i64> = BTreeMap::new();
+    let is_rust_assign_op = |toks: &[crate::symbolic::lex::Tok<'_>], k: usize| -> Option<bool> {
+        let t = toks.get(k)?;
+        if t.is("=") {
+            Some(true)
+        } else if matches!(
+            t.text,
+            "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<="
+        ) || (t.is(">")
+            && toks.get(k + 1).is_some_and(|n| n.is(">"))
+            && toks.get(k + 2).is_some_and(|n| n.is("=")))
+        {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let join_toks = |slice: &[crate::symbolic::lex::Tok<'_>]| -> String {
+        let mut s = String::new();
+        for tok in slice {
+            if !s.is_empty()
+                && tok.text != "."
+                && tok.text != "("
+                && tok.text != ")"
+                && !s.ends_with('.')
+                && !s.ends_with('(')
+            {
+                s.push(' ');
+            }
+            s.push_str(tok.text);
+        }
+        s
+    };
 
     for f in fns {
         let is_ctor = matches!(
@@ -1332,36 +1239,89 @@ fn collect_constructor_min_invariants(file: &SourceFile, fns: &[FnBlock]) -> BTr
         ) || f.name.starts_with("with_")
             || f.name.starts_with("new_")
             || f.name.starts_with("from_");
-        let clean_lines = strip_comments_only_lines(&file.lines[f.start_line..f.end_line], "rust");
-        for (off, l) in clean_lines.iter().enumerate() {
-            // For single-line functions, skip the signature before the body `{`.
-            let slice = if off == 0 {
-                match l.find('{') {
-                    Some(pos) => &l[pos + 1..],
-                    None => continue,
+        let fn_src = file.lines[f.start_line..f.end_line].join("\n");
+        let toks = crate::symbolic::lex::lex(&fn_src, crate::symbolic::lex::Lang::Rust);
+        // Find opening `{` of the function body (at paren/bracket depth 0).
+        let mut sig_depth = 0usize;
+        let mut body_open = None;
+        for (i, tok) in toks.iter().enumerate() {
+            match tok.text {
+                "(" | "[" => sig_depth += 1,
+                ")" | "]" => sig_depth = sig_depth.saturating_sub(1),
+                "{" if sig_depth == 0 => {
+                    body_open = Some(i);
+                    break;
                 }
-            } else {
-                l.as_str()
-            };
-            let t = slice.trim();
-            if t.is_empty()
-                || t.starts_with("let ")
-                || t.starts_with("const ")
-                || t.starts_with("static ")
+                _ => {}
+            }
+        }
+        let Some(open) = body_open else {
+            continue;
+        };
+        let body_end =
+            crate::symbolic::lex::close_of(&toks, open).map_or(toks.len(), |c| c.saturating_sub(1));
+
+        let mut i = open + 1;
+        while i < body_end {
+            // 1. `*self =` (or compound assign including `>>=`) or `&mut self` / `&mut self.<field>`
+            if toks[i].is("*")
+                && toks.get(i + 1).is_some_and(|t| t.is("self"))
+                && is_rust_assign_op(&toks, i + 2).is_some()
             {
-                continue;
+                return BTreeMap::new();
+            }
+            if toks[i].is("&") && toks.get(i + 1).is_some_and(|t| t.is("mut")) {
+                let mut k = i + 2;
+                while k < body_end && toks[k].is("(") {
+                    k += 1;
+                }
+                if toks.get(k).is_some_and(|t| t.is("self")) {
+                    if toks.get(k + 1).is_some_and(|t| t.is("."))
+                        && let Some(field) = toks.get(k + 2).filter(|t| t.is_ident())
+                    {
+                        invalidated.insert(field.text.to_string());
+                    } else {
+                        return BTreeMap::new();
+                    }
+                }
             }
 
-            // Pattern A: `self.field = expr` (without `==`)
-            if let Some((lhs, rhs)) = t.split_once('=')
-                && !rhs.starts_with('=')
-                && !lhs.ends_with(['!', '<', '>'])
-                && let Some(raw_field) = lhs.trim().strip_prefix("self.")
+            // 2. Pattern A: ANY `<recv>.<field> <assign_op> <rhs>` anywhere in the body
+            if toks[i].is(".")
+                && i > open + 1
+                && let Some(field_tok) = toks.get(i + 1).filter(|t| t.is_ident())
+                && let Some(is_plain_eq) = is_rust_assign_op(&toks, i + 2)
             {
-                let field = raw_field.trim();
-                if !field.is_empty() && field.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                    if let Some(k) = parse_dot_max_constant(rhs) {
-                        if is_ctor && !full_text.contains(&format!("pub {field}:")) {
+                let is_self_recv =
+                    toks[i - 1].is("self") && !(i >= 2 && matches!(toks[i - 2].text, "." | "::"));
+                let field = field_tok.text;
+                if !is_self_recv || !is_plain_eq {
+                    invalidated.insert(field.to_string());
+                } else {
+                    // Collect RHS tokens up to top-level `;`, `,`, or closing `}`/`]`/`)`.
+                    let mut rhs_end = i + 3;
+                    let mut depth = 0usize;
+                    while rhs_end < body_end {
+                        match toks[rhs_end].text {
+                            "(" | "[" | "{" => depth += 1,
+                            ")" | "]" | "}" => {
+                                if depth == 0 {
+                                    break;
+                                }
+                                depth -= 1;
+                            }
+                            ";" | "," if depth == 0 => break,
+                            _ => {}
+                        }
+                        rhs_end += 1;
+                    }
+                    let rhs_str = join_toks(&toks[i + 3..rhs_end]);
+                    if let Some(k) = parse_dot_max_constant(&rhs_str) {
+                        all_caps
+                            .entry(field.to_string())
+                            .and_modify(|v| *v = (*v).min(k))
+                            .or_insert(k);
+                        if is_ctor && !is_non_private_field(&full_text, field) {
                             mins.entry(field.to_string())
                                 .and_modify(|v| *v = (*v).min(k))
                                 .or_insert(k);
@@ -1370,328 +1330,99 @@ fn collect_constructor_min_invariants(file: &SourceFile, fns: &[FnBlock]) -> BTr
                         invalidated.insert(field.to_string());
                     }
                 }
-                continue;
             }
 
-            // Pattern B: struct literal initializers `Self { field: expr, ... }` or `field: expr,`
-            let inner = if let Some((_, after_brace)) = t.split_once('{') {
-                after_brace.split('}').next().unwrap_or(after_brace)
-            } else {
-                t.split('}').next().unwrap_or(t)
-            };
-            for part in inner.split(',') {
-                let seg = part.trim();
-                if let Some((lhs, rhs)) = seg.split_once(':')
-                    && !rhs.starts_with(':')
+            // 3. Pattern B: ANY struct literal `Self { ... }`, `StructName { ... }`,
+            // or generic turbofish `StructName::<T> { ... }`
+            if toks[i].is_ident() && (toks[i].is("Self") || struct_names.contains(toks[i].text)) {
+                let mut brace_idx = i + 1;
+                if brace_idx + 1 < body_end
+                    && toks[brace_idx].is("::")
+                    && toks[brace_idx + 1].is("<")
                 {
-                    let field = lhs.trim();
-                    let rhs_t = rhs.trim();
-                    if field.is_empty()
-                        || !field.chars().all(|c| c.is_alphanumeric() || c == '_')
-                        || matches!(field, "pub" | "crate" | "super" | "self" | "Self")
-                    {
-                        continue;
-                    }
-                    if let Some(k) = parse_dot_max_constant(rhs_t) {
-                        if is_ctor && !full_text.contains(&format!("pub {field}:")) {
-                            mins.entry(field.to_string())
-                                .and_modify(|v| *v = (*v).min(k))
-                                .or_insert(k);
+                    let mut angle_depth = 0usize;
+                    let mut k = brace_idx + 1;
+                    while k < body_end {
+                        match toks[k].text {
+                            "<" => angle_depth += 1,
+                            ">" => {
+                                angle_depth -= 1;
+                                if angle_depth == 0 {
+                                    k += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
                         }
-                    } else if !rhs_t.is_empty() {
-                        invalidated.insert(field.to_string());
+                        k += 1;
+                    }
+                    if angle_depth == 0 {
+                        brace_idx = k;
+                    }
+                }
+                if brace_idx < body_end
+                    && toks[brace_idx].is("{")
+                    && let Some(close) = crate::symbolic::lex::close_of(&toks, brace_idx)
+                {
+                    let mut cur = brace_idx + 1;
+                    let end_inner = close.saturating_sub(1);
+                    while cur < end_inner {
+                        // Find next top-level `,` inside the struct literal.
+                        let mut part_end = cur;
+                        let mut depth = 0usize;
+                        while part_end < end_inner {
+                            match toks[part_end].text {
+                                "(" | "[" | "{" => depth += 1,
+                                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                                "," if depth == 0 => break,
+                                _ => {}
+                            }
+                            part_end += 1;
+                        }
+                        if cur < part_end {
+                            if toks[cur].is("..") {
+                                return BTreeMap::new();
+                            }
+                            if toks[cur].is_ident() {
+                                let field = toks[cur].text;
+                                if cur + 1 < part_end && toks[cur + 1].is(":") {
+                                    let rhs_str = join_toks(&toks[cur + 2..part_end]);
+                                    if let Some(k) = parse_dot_max_constant(&rhs_str) {
+                                        all_caps
+                                            .entry(field.to_string())
+                                            .and_modify(|v| *v = (*v).min(k))
+                                            .or_insert(k);
+                                        if is_ctor && !is_non_private_field(&full_text, field) {
+                                            mins.entry(field.to_string())
+                                                .and_modify(|v| *v = (*v).min(k))
+                                                .or_insert(k);
+                                        }
+                                    } else {
+                                        invalidated.insert(field.to_string());
+                                    }
+                                } else if cur + 1 == part_end {
+                                    // Field-init shorthand `Self { width }` without `.max(K)`.
+                                    invalidated.insert(field.to_string());
+                                }
+                            }
+                        }
+                        cur = part_end + 1;
                     }
                 }
             }
+            i += 1;
         }
     }
 
+    for (field, cap) in all_caps {
+        if let Some(v) = mins.get_mut(&field) {
+            *v = (*v).min(cap);
+        }
+    }
     for bad in invalidated {
         mins.remove(&bad);
     }
     mins
-}
-
-/// Extract the balanced argument substring inside `(...)` starting right after `(`.
-fn extract_balanced_paren_args(after_open: &str, lang: &str) -> Option<String> {
-    let mut depth = 1i32;
-    let mut in_str = false;
-    let mut quote = '\0';
-    let mut esc = false;
-    let chars: Vec<char> = after_open.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if in_str {
-            out.push(c);
-            if esc {
-                esc = false;
-            } else if c == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript")) {
-                esc = true;
-            } else if c == quote {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if matches!(c, '"' | '\'' | '`') {
-            if c == '\'' && lang == "rust" {
-                if i + 2 < chars.len() && chars[i + 2] == '\'' {
-                    out.push(chars[i]);
-                    out.push(chars[i + 1]);
-                    out.push(chars[i + 2]);
-                    i += 3;
-                    continue;
-                }
-                if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
-                    out.push(chars[i]);
-                    out.push(chars[i + 1]);
-                    out.push(chars[i + 2]);
-                    out.push(chars[i + 3]);
-                    i += 4;
-                    continue;
-                }
-                out.push(c);
-                i += 1;
-                continue;
-            }
-            in_str = true;
-            quote = c;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == '(' {
-            depth += 1;
-            out.push(c);
-        } else if c == ')' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(out);
-            }
-            out.push(c);
-        } else {
-            out.push(c);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Split an argument list on top-level commas (outside quotes and nested brackets).
-fn split_top_level_call_args(args: &str, lang: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut nest = 0i32;
-    let mut in_str = false;
-    let mut quote = '\0';
-    let mut esc = false;
-    let chars: Vec<char> = args.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if in_str {
-            cur.push(c);
-            if esc {
-                esc = false;
-            } else if c == '\\' && (quote != '`' || matches!(lang, "typescript" | "javascript")) {
-                esc = true;
-            } else if c == quote {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if matches!(c, '"' | '\'' | '`') {
-            if c == '\'' && lang == "rust" {
-                if i + 2 < chars.len() && chars[i + 2] == '\'' {
-                    cur.push(chars[i]);
-                    cur.push(chars[i + 1]);
-                    cur.push(chars[i + 2]);
-                    i += 3;
-                    continue;
-                }
-                if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
-                    cur.push(chars[i]);
-                    cur.push(chars[i + 1]);
-                    cur.push(chars[i + 2]);
-                    cur.push(chars[i + 3]);
-                    i += 4;
-                    continue;
-                }
-                cur.push(c);
-                i += 1;
-                continue;
-            }
-            in_str = true;
-            quote = c;
-            cur.push(c);
-            i += 1;
-            continue;
-        }
-        match c {
-            '(' | '[' | '{' => {
-                nest += 1;
-                cur.push(c);
-            }
-            ')' | ']' | '}' => {
-                nest = (nest - 1).max(0);
-                cur.push(c);
-            }
-            ',' if nest == 0 => {
-                out.push(std::mem::take(&mut cur).trim().to_string());
-            }
-            _ => cur.push(c),
-        }
-        i += 1;
-    }
-    let tail = cur.trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
-    }
-    out
-}
-
-/// Return true iff `expr` is a standalone quoted ASCII string literal with no surrounding calls,
-/// operators, or variables (e.g. `"hello"` -> true, `user.trim_start_matches("a")` -> false).
-fn is_standalone_ascii_string_literal(expr: &str) -> bool {
-    let t = expr.trim();
-    if t.len() < 2 {
-        return false;
-    }
-    let inner = if let Some(rest) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        rest
-    } else if let Some(rest) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        rest
-    } else {
-        return false;
-    };
-    let quote = t.chars().next().unwrap_or('"');
-    // Verify no unescaped closing quote occurs before the end (rejects `"a" + "b"`).
-    let mut esc = false;
-    for ch in inner.chars() {
-        if !ch.is_ascii() {
-            return false;
-        }
-        if esc {
-            esc = false;
-        } else if ch == '\\' {
-            esc = true;
-        } else if ch == quote {
-            return false;
-        }
-    }
-    !esc
-}
-
-/// Check across all files whether every call site to `fn_name` passes only standalone ASCII string
-/// literals to string parameters (or all parameters when `str_param_indices` is empty),
-/// or guards a numeric argument against `<= 0` / `== 0`.
-struct InterproceduralCallerInfo {
-    callsite_count: usize,
-    all_string_args_ascii_literal: bool,
-    all_callers_guard_positive_or_nonzero: bool,
-}
-
-fn inspect_repo_callers(
-    files: &[SourceFile],
-    target_fn: &str,
-    target_file_idx: usize,
-    target_fn_start: usize,
-    target_fn_end: usize,
-    str_param_indices: &[usize],
-) -> InterproceduralCallerInfo {
-    let needle = format!("{target_fn}(");
-    let mut callsite_count = 0usize;
-    let mut all_ascii = true;
-    let mut all_guarded = true;
-
-    for (fidx, f) in files.iter().enumerate() {
-        for (lidx, raw) in f.lines.iter().enumerate() {
-            if fidx == target_file_idx && lidx >= target_fn_start && lidx < target_fn_end {
-                continue;
-            }
-            if !raw.contains(&needle) || !contains_word(raw, target_fn) {
-                continue;
-            }
-            let code_line = strip_inline_comment(raw, f.lang);
-            let t = code_line.trim();
-            if t.is_empty() || is_comment_line(t, f.lang) {
-                continue;
-            }
-            let is_decl = t.starts_with("fn ")
-                || t.starts_with("pub fn ")
-                || t.starts_with("pub(")
-                || t.starts_with("def ")
-                || t.starts_with("async def ")
-                || t.starts_with("func ")
-                || t.starts_with("function ")
-                || t.starts_with("export function ");
-            if is_decl {
-                continue;
-            }
-            // Scan EVERY occurrence of `target_fn(` on the line
-            let mut search_from = 0usize;
-            while let Some(rel_pos) = t[search_from..].find(&needle) {
-                let pos = search_from + rel_pos;
-                let step = t[pos..].chars().next().map_or(1, char::len_utf8);
-                search_from = pos + step;
-
-                let prev_ok = t[..pos]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-                if !prev_ok {
-                    continue;
-                }
-                callsite_count += 1;
-                let after = &t[pos + needle.len()..];
-                match extract_balanced_paren_args(after, f.lang) {
-                    Some(arg_slice) => {
-                        let args = split_top_level_call_args(&arg_slice, f.lang);
-                        if str_param_indices.is_empty() {
-                            if args.is_empty()
-                                || !args.iter().all(|a| is_standalone_ascii_string_literal(a))
-                            {
-                                all_ascii = false;
-                            }
-                        } else {
-                            let ok = str_param_indices.iter().all(|&pi| {
-                                args.get(pi)
-                                    .is_some_and(|a| is_standalone_ascii_string_literal(a))
-                            });
-                            if !ok {
-                                all_ascii = false;
-                            }
-                        }
-                    }
-                    None => {
-                        all_ascii = false;
-                    }
-                }
-                // Check dominating 6-line caller window for non-zero / positive guard
-                let ctx_start = lidx.saturating_sub(6);
-                let ctx = strip_comments_only_lines(&f.lines[ctx_start..=lidx], f.lang).join("\n");
-                let has_guard = ctx.contains("<= 0")
-                    || ctx.contains("== 0")
-                    || ctx.contains("> 0")
-                    || ctx.contains("!= 0")
-                    || ctx.contains(".is_empty()")
-                    || ctx.contains("max(1")
-                    || (ctx.contains("len(") && ctx.contains("== 0"));
-                if !has_guard {
-                    all_guarded = false;
-                }
-            }
-        }
-    }
-
-    InterproceduralCallerInfo {
-        callsite_count,
-        all_string_args_ascii_literal: callsite_count > 0 && all_ascii,
-        all_callers_guard_positive_or_nonzero: callsite_count > 0 && all_guarded,
-    }
 }
 
 /// Detect local helper functions in the repo that enforce directory creation (`create_dir_all` /
@@ -1777,32 +1508,6 @@ fn file_non_string_lines(lines: &[String], lang: &str) -> Vec<String> {
         .collect()
 }
 
-/// Check if an identifier appears as a whole word in `haystack` (UTF-8 boundary safe).
-fn contains_word(haystack: &str, word: &str) -> bool {
-    if word.is_empty() {
-        return false;
-    }
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(word) {
-        let abs = start + pos;
-        let left_ok = haystack[..abs]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-        let right_idx = abs + word.len();
-        let right_ok = haystack[right_idx..]
-            .chars()
-            .next()
-            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-        if left_ok && right_ok {
-            return true;
-        }
-        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
-        start = abs + step;
-    }
-    false
-}
-
 /// Check if a code line invokes a local helper `qual(...)` without an external crate/module prefix
 /// (e.g. allows `fs::write(...)` and `crate::fs::write(...)`, rejects `std::fs::write(...)` and `tokio::fs::write(...)`).
 fn line_calls_local_helper(code_no_strings: &str, qual: &str) -> bool {
@@ -1860,6 +1565,11 @@ fn line_calls_local_helper(code_no_strings: &str, qual: &str) -> bool {
 /// Analyze a slice of `SourceFile`s and produce deterministic formal Proof Certificates
 /// (both `Proven` violations with RME/typestate verification AND `Discharged` negative controls).
 pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
+    analyze(files, Coverage::Repository)
+}
+
+/// Like [`analyze_files`], for sources that may be called from code that is not part of `files`.
+pub fn analyze(files: &[SourceFile], coverage: Coverage) -> RepoProofReport {
     let mut certs: Vec<ProofCertificate> = Vec::new();
     let mut seen_keys: BTreeSet<(String, usize, ProofLaw, bool)> = BTreeSet::new();
     let safe_fs_helpers = collect_safe_fs_helpers(files);
@@ -1876,7 +1586,7 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
         }
     };
 
-    for (fidx, file) in files.iter().enumerate() {
+    for file in files {
         let fns = extract_functions(file);
         let ctor_mins = if file.lang == "rust" {
             collect_constructor_min_invariants(file, &fns)
@@ -1922,234 +1632,8 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
 
             // -----------------------------------------------------------------
             // LAW 1 is handled by replay of both full tuples in symbolic.
-            // LAW 2: CharBoundaryViolation (Rust UTF-8 Byte-Index Slicing)
-            // -----------------------------------------------------------------
-            if file.lang == "rust" {
-                let has_explicit_boundary_guard = body.contains("is_char_boundary")
-                    || body.contains("floor_char_boundary")
-                    || body.contains("ceil_char_boundary");
-                let has_iter_guard = body.contains("char_indices") || body.contains(".chars()");
-                let str_param_indices: Vec<usize> = func
-                    .params
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (_, ty))| ty.contains("str") || ty.contains("String"))
-                    .map(|(idx, _)| idx)
-                    .collect();
-                for (off, raw) in body_lines.iter().enumerate() {
-                    let t = raw.trim();
-                    if is_comment_line(t, file.lang) {
-                        continue;
-                    }
-                    if let Some((target_var, slice_expr)) =
-                        detect_rust_str_slice(t, &func.params, &body)
-                    {
-                        let target_ascii_guard = body.contains(&format!("{target_var}.is_ascii()"));
-                        let slice_has_arith = slice_expr.contains('+')
-                            || slice_expr.contains('-')
-                            || slice_expr.contains('*')
-                            || slice_expr.contains('/');
-                        let has_utf8_guard = has_explicit_boundary_guard
-                            || target_ascii_guard
-                            || (has_iter_guard && !slice_has_arith);
-                        let caller_info = (!func.is_public).then(|| {
-                            inspect_repo_callers(
-                                files,
-                                &func.name,
-                                fidx,
-                                func.start_line,
-                                func.end_line,
-                                &str_param_indices,
-                            )
-                        });
-                        if has_utf8_guard {
-                            push_cert(ProofCertificate {
-                                law: ProofLaw::CharBoundaryViolation,
-                                status: FormalStatus::Discharged,
-                                file: file.rel_path.clone(),
-                                line: func.start_line + off + 1,
-                                symbol: func.name.clone(),
-                                summary: format!(
-                                    "String slice `&{target_var}[{slice_expr}]` guarded by UTF-8 char-boundary check"
-                                ),
-                                rme_verification: "DISCHARGED".into(),
-                                discharge_reason:
-                                    "Local char-boundary / ASCII / chars() guard present".into(),
-                            });
-                        } else if let Some(caller_info) =
-                            caller_info.filter(|c| c.all_string_args_ascii_literal)
-                        {
-                            push_cert(ProofCertificate {
-                                law: ProofLaw::CharBoundaryViolation,
-                                status: FormalStatus::Discharged,
-                                file: file.rel_path.clone(),
-                                line: func.start_line + off + 1,
-                                symbol: func.name.clone(),
-                                summary: format!(
-                                    "Private helper slice `&{target_var}[{slice_expr}]` discharged by ASCII-only callers"
-                                ),
-                                rme_verification: "INTERPROCEDURAL DISCHARGE".into(),
-                                discharge_reason: format!(
-                                    "All {} call sites pass ASCII-only string literals",
-                                    caller_info.callsite_count
-                                ),
-                            });
-                        } else {
-                            let w = Witness::CharBoundary {
-                                sample: "한글test".into(),
-                                byte_index: 1,
-                            };
-                            if let Ok(rme) = w.verify_rme() {
-                                push_cert(ProofCertificate {
-                                    law: ProofLaw::CharBoundaryViolation,
-                                    status: FormalStatus::Proven,
-                                    file: file.rel_path.clone(),
-                                    line: func.start_line + off + 1,
-                                    symbol: func.name.clone(),
-                                    summary: format!(
-                                        "UTF-8 byte-index slice `&{target_var}[{slice_expr}]` panics on multi-byte characters"
-                                    ),
-                                    rme_verification: rme,
-                                    discharge_reason: String::new(),
-                                });
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-
-            // -----------------------------------------------------------------
-            // LAW 3: PathContainmentEscape (Prefix String vs Segment Boundary)
-            // -----------------------------------------------------------------
-            let is_path_context = fn_low.contains("path")
-                || fn_low.contains("file")
-                || fn_low.contains("dir")
-                || fn_low.contains("resolve")
-                || fn_low.contains("serve")
-                || fn_low.contains("read")
-                || fn_low.contains("safe")
-                || fn_low.contains("inside")
-                || fn_low.contains("contain")
-                || body.contains("os.path")
-                || body.contains("pathlib")
-                || body.contains("Path(")
-                || body.contains("filepath.")
-                || body.contains("path.resolve")
-                || body.contains("canonicalize");
-            if is_path_context {
-                let has_segment_guard = body.contains("is_relative_to")
-                    || body.contains("commonpath")
-                    || body.contains("filepath.Rel")
-                    || body.contains("os.sep")
-                    || body.contains("path.sep")
-                    || body.contains("+ \"/\"")
-                    || body.contains("+ '/'")
-                    || body.contains("ends_with('/')")
-                    || body.contains("endsWith('/')")
-                    || body.contains("endsWith(path.sep)")
-                    || body.contains("HasSuffix(");
-                for (off, raw) in body_lines.iter().enumerate() {
-                    let t = raw.trim();
-                    if is_comment_line(t, file.lang) {
-                        continue;
-                    }
-                    let starts_with_literal_only = t
-                        .split_once(".starts_with(")
-                        .or_else(|| t.split_once(".startswith("))
-                        .or_else(|| t.split_once(".startsWith("))
-                        .is_some_and(|(_, after)| {
-                            let a = after.trim_start();
-                            a.starts_with('"') || a.starts_with('\'')
-                        });
-                    let uses_raw_string_prefix = !starts_with_literal_only
-                        && ((file.lang == "python"
-                            && t.contains(".startswith(")
-                            && (t.contains("str(")
-                                || body.contains("abspath")
-                                || body.contains("realpath")
-                                || body.contains("normpath")
-                                || body.contains("resolve(")))
-                            || ((file.lang == "typescript" || file.lang == "javascript")
-                                && t.contains(".startsWith(")
-                                && (body.contains("path.resolve") || body.contains("path.join")))
-                            // Go HasPrefix requires the traced base and target in symbolic.
-                            || (file.lang == "rust" && t.contains(".starts_with(") && {
-                                let recv: String = t
-                                    .split_once(".starts_with(")
-                                    .map(|(lhs, _)| {
-                                        lhs.trim_end()
-                                            .chars()
-                                            .rev()
-                                            .take_while(|c| c.is_alphanumeric() || *c == '_')
-                                            .collect::<String>()
-                                            .chars()
-                                            .rev()
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let recv_is_path = !recv.is_empty()
-                                    && (body.contains(&format!("let {recv} = fs::canonicalize"))
-                                        || body.contains(&format!(
-                                            "let {recv} = std::fs::canonicalize"
-                                        ))
-                                        || body.contains(&format!("let {recv}: &Path"))
-                                        || body.contains(&format!("let {recv}: PathBuf")));
-                                !recv_is_path
-                                    && (t.contains("to_string_lossy()")
-                                        || t.contains("to_str(")
-                                        || (!recv.is_empty()
-                                            && body.contains(&format!("let {recv} ="))
-                                            && (body.contains("to_string_lossy")
-                                                || body.contains("to_str("))))
-                            }));
-                    if uses_raw_string_prefix {
-                        if has_segment_guard {
-                            push_cert(ProofCertificate {
-                                law: ProofLaw::PathContainmentEscape,
-                                status: FormalStatus::Discharged,
-                                file: file.rel_path.clone(),
-                                line: func.start_line + off + 1,
-                                symbol: func.name.clone(),
-                                summary: "Path containment check enforces segment boundary".into(),
-                                rme_verification: "DISCHARGED".into(),
-                                discharge_reason: "Trailing path separator or segment-aware containment API present".into(),
-                            });
-                        } else {
-                            let w = Witness::PathEscape {
-                                base: "/srv/app".into(),
-                                payload: "/srv/app-secret/x".into(),
-                            };
-                            if let Ok(rme) = w.verify_rme() {
-                                push_cert(ProofCertificate {
-                                    law: ProofLaw::PathContainmentEscape,
-                                    status: FormalStatus::Proven,
-                                    file: file.rel_path.clone(),
-                                    line: func.start_line + off + 1,
-                                    symbol: func.name.clone(),
-                                    summary: "String-prefix path check allows sibling-directory traversal escape (e.g. `/srv/app-secret` matches `/srv/app`)".into(),
-                                    rme_verification: rme,
-                                    discharge_reason: String::new(),
-                                });
-                            }
-                        }
-                        break;
-                    }
-                    if body.contains("is_relative_to") || body.contains("filepath.Rel") {
-                        push_cert(ProofCertificate {
-                            law: ProofLaw::PathContainmentEscape,
-                            status: FormalStatus::Discharged,
-                            file: file.rel_path.clone(),
-                            line: func.start_line + 1,
-                            symbol: func.name.clone(),
-                            summary: "Path containment uses segment-aware API".into(),
-                            rme_verification: "DISCHARGED".into(),
-                            discharge_reason: "Segment-aware `is_relative_to` / `filepath.Rel` prevents sibling prefix bypass".into(),
-                        });
-                        break;
-                    }
-                }
-            }
+            // LAW 2 (slices), LAW 3 (path prefixes) and the comparisons and divisions of LAW 4 are
+            // decided by symbolic alone. Text around a site neither proves nor excludes a failure.
 
             // -----------------------------------------------------------------
             // LAW 4: DomainEmptiness (Float NaN clamp/partial_cmp, Div-by-Zero, Unsigned Underflow)
@@ -2159,83 +1643,62 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                     || func.header.contains("f32")
                     || body.contains("f64")
                     || body.contains("f32");
-                let has_nan_guard = body.contains("is_finite(")
-                    || body.contains("is_nan(")
-                    || body.contains("total_cmp(");
                 if has_float {
-                    for (off, raw) in body_lines.iter().enumerate() {
-                        let t = raw.trim();
-                        if is_comment_line(t, file.lang) {
-                            continue;
-                        }
-                        let is_int_literal_clamp = t
-                            .split_once(".clamp(")
-                            .and_then(|(_, after)| after.split(')').next())
-                            .is_some_and(|args| {
-                                !args.is_empty()
-                                    && !args.contains('.')
-                                    && args.chars().all(|c| {
-                                        c.is_ascii_digit() || matches!(c, ',' | ' ' | '-' | '_')
-                                    })
-                            });
-                        if (t.contains(".clamp(") && !is_int_literal_clamp)
-                            || (t.contains("partial_cmp(") && t.contains(".unwrap()"))
+                    let is_int_type_hint = |s: &str| {
+                        [
+                            "isize", "usize", "i8", "i16", "i32", "i64", "i128", "u8", "u16",
+                            "u32", "u64", "u128",
+                        ]
+                        .iter()
+                        .any(|ty| {
+                            s.contains(&format!("as {ty}"))
+                                || s.contains(&format!("{ty}::"))
+                                || s.ends_with(ty)
+                        })
+                    };
+                    let clamps = |t: &str| {
+                        let Some((recv, after)) = t.split_once(".clamp(") else {
+                            return false;
+                        };
+                        let recv_t = recv.trim_end().trim_end_matches(')');
+                        // C-02: Skip integer clamps like `(x as isize).clamp(lo, hi)` or `n.len().clamp(...)`
+                        if is_int_type_hint(recv_t)
+                            || recv_t.ends_with(".len()")
+                            || recv_t.ends_with(".count()")
                         {
-                            let op = if t.contains(".clamp(") {
-                                "float::clamp"
-                            } else {
-                                "float::partial_cmp().unwrap()"
-                            };
-                            if op == "float::clamp" && (!has_nan_guard || body.contains("assert!("))
-                            {
-                                // RME establishes propagation. Only replay can establish that
-                                // a consuming assertion or partial comparison actually fails.
-                                push_cert(ProofCertificate {
-                                    law: ProofLaw::DomainEmptiness,
-                                    status: FormalStatus::Neutral,
-                                    file:file.rel_path.clone(),
-                                    line:func.start_line+off+1,
-                                    symbol:func.name.clone(),
-                                    summary:"Float clamp preserves NaN; finite-output contract not established at this site".into(),
-                                    rme_verification:format!("NaN.clamp(0, 1).is_nan() = {}",f64::NAN.clamp(0.0,1.0).is_nan()),
-                                    discharge_reason:String::new(),
-                                });
-                            } else if has_nan_guard {
-                                push_cert(ProofCertificate {
-                                    law: ProofLaw::DomainEmptiness,
-                                    status: FormalStatus::Discharged,
-                                    file: file.rel_path.clone(),
-                                    line: func.start_line + off + 1,
-                                    symbol: func.name.clone(),
-                                    summary: format!("Float `{op}` guarded against NaN/Inf"),
-                                    rme_verification: "DISCHARGED".into(),
-                                    discharge_reason:
-                                        "`is_finite()` / `is_nan()` / `total_cmp()` guard present"
-                                            .into(),
-                                });
-                            } else {
-                                let w = Witness::FloatNan {
-                                    operation: op.into(),
-                                    observed: "NaN escapes clamp or panics partial_cmp().unwrap()"
-                                        .into(),
-                                };
-                                if let Ok(rme) = w.verify_rme() {
-                                    push_cert(ProofCertificate {
-                                        law: ProofLaw::DomainEmptiness,
-                                        status: FormalStatus::Proven,
-                                        file: file.rel_path.clone(),
-                                        line: func.start_line + off + 1,
-                                        symbol: func.name.clone(),
-                                        summary: format!(
-                                            "IEEE-754 `NaN` violates `{op}` invariant (returns `NaN` or panics)"
-                                        ),
-                                        rme_verification: rme,
-                                        discharge_reason: String::new(),
-                                    });
-                                }
-                            }
-                            break;
+                            return false;
                         }
+                        let Some(args) = after.split(')').next() else {
+                            return false;
+                        };
+                        if args.split(',').any(|a| is_int_type_hint(a.trim())) {
+                            return false;
+                        }
+                        args.is_empty()
+                            || args.contains('.')
+                            || !args
+                                .chars()
+                                .all(|c| c.is_ascii_digit() || matches!(c, ',' | ' ' | '-' | '_'))
+                    };
+                    let clamp = body_lines
+                        .iter()
+                        .position(|raw| !is_comment_line(raw.trim(), file.lang) && clamps(raw));
+                    if let Some(off) = clamp {
+                        // RME establishes propagation. Only replay can establish that
+                        // a consuming assertion or partial comparison actually fails.
+                        push_cert(ProofCertificate {
+                            law: ProofLaw::DomainEmptiness,
+                            status: FormalStatus::Neutral,
+                            file: file.rel_path.clone(),
+                            line: func.start_line + off + 1,
+                            symbol: func.name.clone(),
+                            summary: "Float clamp preserves NaN; finite-output contract not established at this site".into(),
+                            rme_verification: format!(
+                                "NaN.clamp(0, 1).is_nan() = {}",
+                                f64::NAN.clamp(0.0, 1.0).is_nan()
+                            ),
+                            discharge_reason: String::new(),
+                        });
                     }
                 }
 
@@ -2248,10 +1711,26 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                     for (field, &min_k) in &ctor_mins {
                         let pat = format!("self.{field} - ");
                         if let Some(pos) = t.find(&pat) {
+                            // N-01d: Refuse multi-subtraction lines so merge_symbolic never masks a 2nd `-`.
+                            if t.matches(" - ").count() > 1 {
+                                continue;
+                            }
+                            let before = t[..pos].trim_end();
+                            // S-02b / N-01a: Reject tighter/subtractive ops (`scale * self.field - 4`, `x - self.field - 4`).
+                            if before.ends_with(['*', '-', '/', '%', '&', '>']) {
+                                continue;
+                            }
                             let rhs = &t[pos + pat.len()..];
                             let digits: String =
                                 rhs.chars().take_while(|c| c.is_ascii_digit()).collect();
-                            if let Ok(sub_k) = digits.parse::<i64>()
+                            let after_digits = rhs[digits.len()..].trim_start();
+                            // S-02b / N-01d: Reject compound RHS (`self.height - 4 * 5`, `self.width - 4 - 4`)!
+                            let clean_rhs_end = after_digits.is_empty()
+                                || after_digits.starts_with([
+                                    ';', ',', ')', ']', '}', '+', '=', '!', '&', '|',
+                                ]);
+                            if clean_rhs_end
+                                && let Ok(sub_k) = digits.parse::<i64>()
                                 && sub_k <= min_k
                             {
                                 push_cert(ProofCertificate {
@@ -2274,127 +1753,13 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                 }
             }
 
-            // 4c: Division by parameter with Interprocedural Caller-Guard Discharge
-            for (pname, pty) in &func.params {
-                if pname.is_empty() || pname.len() < 2 {
-                    continue;
-                }
-                let numeric_hint = pty.contains("int")
-                    || pty.contains("float")
-                    || pty.contains("number")
-                    || pty.contains("usize")
-                    || pty.contains("i64")
-                    || pty.contains("i32")
-                    || pty.contains("u64")
-                    || pty.contains("u32")
-                    || pty.contains("f64")
-                    || pty.contains("f32")
-                    || file.lang == "python";
-                if !numeric_hint {
-                    continue;
-                }
-                let div_pat = format!(" / {pname}");
-                if let Some((off, _)) = body_lines
-                    .iter()
-                    .enumerate()
-                    .find(|(_, l)| !is_comment_line(l.trim(), file.lang) && l.contains(&div_pat))
-                {
-                    let local_guard = body.contains(&format!("{pname} == 0"))
-                        || body.contains(&format!("{pname} <= 0"))
-                        || body.contains(&format!("{pname} != 0"))
-                        || body.contains(&format!("{pname} > 0"))
-                        || body.contains(&format!("max(1, {pname})"))
-                        || body.contains(&format!("{pname}.max(1"));
-                    if local_guard {
-                        push_cert(ProofCertificate {
-                            law: ProofLaw::DomainEmptiness,
-                            status: FormalStatus::Discharged,
-                            file: file.rel_path.clone(),
-                            line: func.start_line + off + 1,
-                            symbol: func.name.clone(),
-                            summary: format!("Division by `{pname}` guarded locally"),
-                            rme_verification: "DISCHARGED".into(),
-                            discharge_reason: "Local non-zero denominator check present".into(),
-                        });
-                    } else if !func.is_public {
-                        let cinfo = inspect_repo_callers(
-                            files,
-                            &func.name,
-                            fidx,
-                            func.start_line,
-                            func.end_line,
-                            &[],
-                        );
-                        if cinfo.all_callers_guard_positive_or_nonzero {
-                            push_cert(ProofCertificate {
-                                law: ProofLaw::DomainEmptiness,
-                                status: FormalStatus::Discharged,
-                                file: file.rel_path.clone(),
-                                line: func.start_line + off + 1,
-                                symbol: func.name.clone(),
-                                summary: format!(
-                                    "Private division by `{pname}` discharged by caller guards"
-                                ),
-                                rme_verification: "INTERPROCEDURAL DISCHARGE".into(),
-                                discharge_reason: format!(
-                                    "All {} callers enforce non-zero/positive precondition before calling `{}`",
-                                    cinfo.callsite_count, func.name
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-
             // -----------------------------------------------------------------
             // LAW 5 is handled by the dual AST matcher in symbolic.
             // LAW 6a is checked at each Go map write by symbolic::laws::nil_map.
             // Only path replay can distinguish a guarded write from a subsequent reset.
-            // LAW 6b: JS/TS PrototypeLookup (`obj[key]` on plain `{}` without Object.hasOwn/create(null))
+            // LAW 6b (prototype lookups) is decided by symbolic::laws::prototype.
             // -----------------------------------------------------------------
             if matches!(file.lang, "typescript" | "javascript") {
-                let has_proto_guard = file_text.contains("Object.create(null)")
-                    || body.contains("Object.hasOwn(")
-                    || body.contains("hasOwnProperty")
-                    || body.contains("new Map(")
-                    || file_text.contains("new Map<");
-                let has_plain_dict = file_text.contains("= {}")
-                    || file_text.contains(": Record<")
-                    || func.header.contains("Record<");
-                if has_plain_dict {
-                    for (off, raw) in body_lines.iter().enumerate() {
-                        let t = raw.trim();
-                        if is_comment_line(t, file.lang) {
-                            continue;
-                        }
-                        let looks_dynamic_lookup = func.params.iter().any(|(pname, _)| {
-                            !pname.is_empty()
-                                && (t.contains(&format!("[{pname}]"))
-                                    || t.contains(&format!("{pname} in ")))
-                        });
-                        // Ensure we aren't indexing an array with a numeric index like `arr[i]`
-                        let is_numeric_idx = func.params.iter().any(|(pname, pty)| {
-                            t.contains(&format!("[{pname}]")) && pty.contains("number")
-                        });
-                        if looks_dynamic_lookup && !is_numeric_idx {
-                            if has_proto_guard {
-                                push_cert(ProofCertificate {
-                                    law: ProofLaw::PrototypeLookup,
-                                    status: FormalStatus::Discharged,
-                                    file: file.rel_path.clone(),
-                                    line: func.start_line + off + 1,
-                                    symbol: func.name.clone(),
-                                    summary: "Dynamic object lookup protected from Object.prototype collision".into(),
-                                    rme_verification: "DISCHARGED".into(),
-                                    discharge_reason: "`Object.create(null)`, `Object.hasOwn`, `hasOwnProperty`, or `Map` present".into(),
-                                });
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                // -----------------------------------------------------------------
                 // LAW 6d: JS/TS ShallowMutationEscape (`{ ...opts }` + mutating nested prop)
                 // -----------------------------------------------------------------
                 if let Some((spread_line, clone_var, src_var)) =
@@ -2406,10 +1771,18 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                             continue;
                         }
                         if let Some(nested_field) = detect_nested_prop_mutation(t, &clone_var) {
+                            // G3-S09: Scope `structuredClone(...)` strictly to `src_var` or its nested field,
+                            // never to an unrelated `structuredClone(other)` call.
                             let nested_cloned = body.contains(&format!("{nested_field}: {{ ..."))
                                 || body.contains(&format!("{nested_field}: {{..."))
                                 || body.contains(&format!("{nested_field}: [..."))
-                                || body.contains("structuredClone(")
+                                || body.contains(&format!("structuredClone({src_var})"))
+                                || body.contains(&format!(
+                                    "structuredClone({src_var}.{nested_field})"
+                                ))
+                                || body.contains(&format!(
+                                    "structuredClone({clone_var}.{nested_field})"
+                                ))
                                 || body.contains(&format!(
                                     "Object.assign({{}}, {src_var}.{nested_field}"
                                 ));
@@ -2460,7 +1833,7 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
             // LAW 7: IdempotenceViolation (Non-Idempotent Backup-Overwrite `f(f(x)) != f(x)`)
             // -----------------------------------------------------------------
             if let Some((line_off, backup_var, target_var, guarded)) =
-                detect_backup_overwrite_automaton(body_lines, file.lang)
+                detect_backup_overwrite_automaton(body_lines, file.lang, &file_text)
             {
                 if guarded {
                     push_cert(ProofCertificate {
@@ -2569,15 +1942,41 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                 || body.contains("sort.Slice(")
                 || body.contains(".sort(");
             if is_comparator_ctx {
-                let has_nan_guard = body.contains("is_nan(")
-                    || body.contains("is_finite(")
-                    || body.contains("total_cmp(");
+                // S-13b: Only count `is_nan`/`is_finite`/`total_cmp` as a real guard when it
+                // participates in control flow, filtering, or assertion — not dead `let _ = 0.0.is_nan()`.
+                let has_nan_guard = body_lines.iter().any(|raw| {
+                    let lt = raw.trim();
+                    if is_comment_line(lt, file.lang) || lt.starts_with("let _") {
+                        return false;
+                    }
+                    lt.contains("total_cmp(")
+                        || ((lt.contains("is_nan(") || lt.contains("is_finite("))
+                            && (lt.contains("if ")
+                                || lt.contains("filter")
+                                || lt.contains("retain")
+                                || lt.contains("assert")
+                                || lt.contains("match ")
+                                || lt.contains(".all(")
+                                || lt.contains(".any(")
+                                || lt.contains("while ")
+                                || lt.contains("return")
+                                || lt.contains("||")
+                                || lt.contains("&&")))
+                });
+                let cmp_params = extract_two_comparator_params(&func.header);
                 for (off, raw) in body_lines.iter().enumerate() {
                     let t = raw.trim();
                     if is_comment_line(t, file.lang) {
                         continue;
                     }
-                    if t.contains("partial_cmp(")
+                    // G3-S08: NaN transitivity failure applies ONLY to float slices/values (`f32`/`f64`),
+                    // NEVER to total integer orders like `&mut [i32]`.
+                    let float_cmp_ctx = func.header.contains("f64")
+                        || func.header.contains("f32")
+                        || body.contains("f64")
+                        || body.contains("f32");
+                    if float_cmp_ctx
+                        && t.contains("partial_cmp(")
                         && (t.contains("unwrap_or(Ordering::Equal)")
                             || t.contains("unwrap_or(std::cmp::Ordering::Equal)"))
                         && !has_nan_guard
@@ -2601,15 +2000,23 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
                             break;
                         }
                     }
-                    // Irreflexivity check: `a <= b ? -1 : 1` or `if a <= b { return -1 }`
-                    let breaks_irreflexivity = (t.contains("<=")
-                        && (t.contains("? -1")
-                            || t.contains("return -1")
-                            || t.contains("Ordering::Less")))
-                        || (t.contains(">=")
-                            && (t.contains("? 1")
-                                || t.contains("return 1")
-                                || t.contains("Ordering::Greater")));
+                    // S-12: Irreflexivity check ONLY when comparing two actual comparator parameters `(p1, p2)`
+                    // (from a 2-arg comparator function or a 2-arg sort closure `|a, b|` / `(a, b) =>`),
+                    // never on non-comparator sentinels like `if xs.len() <= 1 { return -1; }`.
+                    let line_params = cmp_params
+                        .clone()
+                        .or_else(|| extract_closure_comparator_params(t));
+                    let breaks_irreflexivity = line_params.as_ref().is_some_and(|(p1, p2)| {
+                        let op_hit = (t.contains("<=")
+                            && (t.contains("? -1")
+                                || t.contains("return -1")
+                                || t.contains("Ordering::Less")))
+                            || (t.contains(">=")
+                                && (t.contains("? 1")
+                                    || t.contains("return 1")
+                                    || t.contains("Ordering::Greater")));
+                        op_hit && line_compares_pair(t, p1, p2)
+                    });
                     if breaks_irreflexivity && !t.contains("==") {
                         push_cert(ProofCertificate {
                             law: ProofLaw::ComparatorAxiomViolation,
@@ -2673,7 +2080,7 @@ pub fn analyze_files(files: &[SourceFile]) -> RepoProofReport {
         }
     }
 
-    merge_symbolic(&mut certs, crate::symbolic::prove_sources(files));
+    merge_symbolic(&mut certs, crate::symbolic::prove(files, coverage));
     certs.sort_by(|a, b| {
         let rank = |s: FormalStatus| match s {
             FormalStatus::Proven => 0,
@@ -2747,8 +2154,17 @@ fn merge_symbolic(certs: &mut Vec<ProofCertificate>, report: crate::symbolic::Re
                         _ => false,
                     })
         };
+        // A minimum set by every constructor is evidence from outside the local path. It can settle
+        // an open question, never a proof.
+        let independent = |c: &ProofCertificate| {
+            c.status == FormalStatus::Discharged
+                && c.rme_verification.contains("INTERPROCEDURAL")
+                && o.law == Law::UnsignedUnderflow
+                && o.status != Status::Proved
+        };
         if o.status == Status::Open {
-            if matches!(
+            // An undecided obligation voids every textual discharge of the same operation.
+            let local = matches!(
                 o.law,
                 Law::Utf8Slice
                     | Law::PathPrefix
@@ -2756,17 +2172,15 @@ fn merge_symbolic(certs: &mut Vec<ProofCertificate>, report: crate::symbolic::Re
                     | Law::PrototypeKey
                     | Law::ZeroDivisor
                     | Law::UnsignedUnderflow
-            ) {
-                certs.retain(|c| !(same(c) && !c.rme_verification.contains("INTERPROCEDURAL")));
-            }
+            );
+            certs.retain(|c| {
+                !same(c) || independent(c) || !(local || c.status == FormalStatus::Discharged)
+            });
             continue;
         }
-        // The constructor/ASCII summaries have additional
-        // evidence outside the local path. Do not invalidate a stronger guard.
+        // Do not invalidate a stronger guard.
         if let Some(c) = certs.iter().find(|c| same(c)) {
-            if c.status == FormalStatus::Discharged
-                && c.rme_verification.contains("INTERPROCEDURAL")
-            {
+            if independent(c) {
                 continue;
             }
             certs.retain(|c| !same(c));
@@ -2786,7 +2200,7 @@ fn merge_symbolic(certs: &mut Vec<ProofCertificate>, report: crate::symbolic::Re
             rme_verification: if status == FormalStatus::Proven {
                 format!("{} | {}", o.witness, o.reason)
             } else {
-                "BOUNDED REPLAY".into()
+                "STRUCTURAL GUARD".into()
             },
             discharge_reason: if status == FormalStatus::Discharged {
                 o.reason
@@ -2795,107 +2209,6 @@ fn merge_symbolic(certs: &mut Vec<ProofCertificate>, report: crate::symbolic::Re
             },
         });
     }
-}
-
-fn detect_rust_str_slice(
-    trimmed: &str,
-    params: &[(String, String)],
-    body: &str,
-) -> Option<(String, String)> {
-    // Scan every `&var[..expr]` or `&var[a..b]` occurrence on the line (handles single-line fns).
-    for (pos, _) in trimmed.match_indices('&') {
-        let after = &trimmed[pos + 1..];
-        let Some(lb) = after.find('[') else {
-            continue;
-        };
-        let target = after[..lb].trim();
-        if target.is_empty()
-            || !target
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
-        {
-            continue;
-        }
-        let rest = &after[lb + 1..];
-        let Some(rb) = rest.find(']') else {
-            continue;
-        };
-        let slice_expr = rest[..rb].trim();
-        if !slice_expr.contains("..") {
-            continue;
-        }
-        // Verify `target` is string-typed (`&str` / `String`), NOT a byte/Vec slice!
-        let base_var = target.split('.').next().unwrap_or(target);
-        let is_str_param = params
-            .iter()
-            .any(|(n, ty)| n == base_var && (ty.contains("str") || ty.contains("String")));
-        let is_str_local = body.contains(&format!("let {base_var}: &str"))
-            || body.contains(&format!("let {base_var}: String"))
-            || body.contains(&format!("let {base_var} = format!("))
-            || body.contains(&format!("let mut {base_var} = String::"))
-            || body.lines().any(|l| {
-                let lt = l.trim();
-                (lt.starts_with(&format!("let {base_var} = "))
-                    || lt.starts_with(&format!("let mut {base_var} = ")))
-                    && (lt.contains(".trim(")
-                        || lt.contains(".trim_start(")
-                        || lt.contains(".trim_end(")
-                        || lt.contains(".as_str(")
-                        || lt.contains(".to_string(")
-                        || lt.contains(".to_lowercase(")
-                        || lt.contains(".to_uppercase("))
-            });
-        let is_non_str = params.iter().any(|(n, ty)| {
-            n == base_var && (ty.contains("Vec<") || ty.contains("[u8]") || ty.contains("&["))
-        });
-        if (!is_str_param && !is_str_local) || is_non_str {
-            continue;
-        }
-        // Skip trivial `&s[..]` full slice or `&s[..0]`
-        if slice_expr == ".." || slice_expr == "..0" || slice_expr == "0.." {
-            continue;
-        }
-        // UTF-8 Char-Boundary Theorem:
-        // 1. If `pos` comes from `str::find(pat)` / `rfind(pat)`, BOTH `pos` and `pos + pat.len()`
-        //    are guaranteed UTF-8 char boundaries.
-        // 2. If `len` comes from counting a leading run of ASCII bytes (`bytes().take_while(...is_ascii...)`),
-        //    `len` is guaranteed a UTF-8 char boundary.
-        // 3. If `i` is the byte offset of a matched ASCII byte (`b'{'`, `b'}'`, `b':'`, `b'"'`, `b'['`, `b']'`, `b','`),
-        //    then `i`, `..=i`, and `i + 1` are guaranteed UTF-8 char boundaries.
-        let single_bound_var = slice_expr
-            .strip_suffix("..")
-            .or_else(|| slice_expr.strip_prefix(".."))
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_'));
-        if let Some(bv) = single_bound_var {
-            let from_find = body.contains(&format!("Some({bv}) ="))
-                && (body.contains(".find(") || body.contains(".rfind("));
-            let from_ascii_bytes = body.contains(&format!("let {bv} ="))
-                && body.contains(".bytes()")
-                && body.contains(".take_while(")
-                && body.contains("is_ascii");
-            if from_find || from_ascii_bytes {
-                continue;
-            }
-        }
-        if (slice_expr.contains(".len()..") || slice_expr.ends_with(".len()"))
-            && body.contains(".find(")
-            && !slice_expr.contains(" + 1")
-        {
-            continue;
-        }
-        if (slice_expr.ends_with("..=i") || slice_expr == "i + 1.." || slice_expr.ends_with("..i"))
-            && (body.contains("as_bytes()")
-                && (body.contains("b'{")
-                    || body.contains("b'}")
-                    || body.contains("b':")
-                    || body.contains("b'\"")))
-        {
-            continue;
-        }
-        return Some((target.to_string(), slice_expr.to_string()));
-    }
-    None
 }
 
 fn detect_js_shallow_spread(body_lines: &[String]) -> Option<(usize, String, String)> {
@@ -2951,10 +2264,96 @@ fn detect_nested_prop_mutation(trimmed: &str, clone_var: &str) -> Option<String>
     if mutates { Some(nested_field) } else { None }
 }
 
+/// Extract two parameter names `(p1, p2)` from a comparator function header (skipping `self`/`this`).
+fn extract_two_comparator_params(header: &str) -> Option<(String, String)> {
+    let open = header.find('(')?;
+    let close = header[open + 1..].find(')')? + open + 1;
+    let params: Vec<String> = header[open + 1..close]
+        .split(',')
+        .filter_map(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("&self")
+                || trimmed.starts_with("&mut self")
+                || trimmed == "self"
+                || trimmed == "this"
+            {
+                return None;
+            }
+            let head = trimmed.split(':').next().unwrap_or(trimmed).trim();
+            let name = head
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_start_matches(['&', '*']);
+            (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                .then(|| name.to_string())
+        })
+        .collect();
+    (params.len() == 2).then(|| (params[0].clone(), params[1].clone()))
+}
+
+/// Extract `(a, b)` from an inline comparator closure (`|a, b|` or `(a, b) =>`).
+fn extract_closure_comparator_params(line: &str) -> Option<(String, String)> {
+    if let Some(p1) = line.find('|')
+        && let Some(rel_end) = line[p1 + 1..].find('|')
+    {
+        let inner = &line[p1 + 1..p1 + 1 + rel_end];
+        let parts: Vec<&str> = inner
+            .split(',')
+            .map(|s| s.split(':').next().unwrap_or(s).trim())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .collect();
+        if parts.len() == 2 {
+            return Some((parts[0].to_string(), parts[1].to_string()));
+        }
+    }
+    if let Some(arrow) = line.find("=>")
+        && let Some(close) = line[..arrow].rfind(')')
+        && let Some(open) = line[..close].rfind('(')
+    {
+        let inner = &line[open + 1..close];
+        let parts: Vec<&str> = inner
+            .split(',')
+            .map(|s| s.split(':').next().unwrap_or(s).trim())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .collect();
+        if parts.len() == 2 {
+            return Some((parts[0].to_string(), parts[1].to_string()));
+        }
+    }
+    None
+}
+
+fn contains_ident(text: &str, ident: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|w| w == ident)
+}
+
+/// Verify the `<=` or `>=` comparison on `line` actually compares comparator params `p1` and `p2`.
+/// WR-4 S2 / G3-S08: Reject compound predicates (`&&`/`||`) like `if a >= 0 && b < 0` or `if *a <= 0 && *b > 0`.
+fn line_compares_pair(line: &str, p1: &str, p2: &str) -> bool {
+    if line.contains("&&") || line.contains("||") {
+        return false;
+    }
+    for op in ["<=", ">="] {
+        if let Some((lhs, rhs)) = line.split_once(op) {
+            let rhs_expr = rhs.split(['?', '{', ';', ')']).next().unwrap_or(rhs).trim();
+            if (contains_ident(lhs, p1) && contains_ident(rhs_expr, p2))
+                || (contains_ident(lhs, p2) && contains_ident(rhs_expr, p1))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Law 7: Detect `backup = target` followed by `target = replacement` (non-idempotent state backup).
 fn detect_backup_overwrite_automaton(
     body_lines: &[String],
     lang: &str,
+    file_text: &str,
 ) -> Option<(usize, String, String, bool)> {
     let mut global_vars: BTreeSet<String> = BTreeSet::new();
     for raw in body_lines {
@@ -3000,6 +2399,23 @@ fn detect_backup_overwrite_automaton(
             && rhs != lhs;
         if !lhs_persistent || !rhs_is_ref {
             continue;
+        }
+        // T-01: Same-object field shifts like `self.prev2 = self.prev; self.prev = Some(v);`
+        // are 2-lag shift registers / history buffers unless the file actually restores `rhs`
+        // from `lhs` (e.g. `self.handler = self.orig_handler`).
+        let same_receiver = (lhs.starts_with("self.") && rhs.starts_with("self."))
+            || (lhs.starts_with("this.") && rhs.starts_with("this."));
+        if same_receiver {
+            let restore_pat = format!("{rhs} = ");
+            let has_restore = file_text.lines().any(|fl| {
+                let ft = fl.trim();
+                !is_comment_line(ft, lang)
+                    && ft.starts_with(&restore_pat)
+                    && ft[restore_pat.len()..].contains(lhs)
+            });
+            if !has_restore {
+                continue;
+            }
         }
         // Check if `rhs` is subsequently overwritten in the same function: `<rhs> = ...`
         let overwrite_pat = format!("{rhs} = ");
@@ -3158,12 +2574,9 @@ fn detect_post_fallible_state_commit(
         "queued",
         "in_flight",
     ];
-    let has_rollback = body_lines.iter().any(|l| {
+    let has_scoped_defer = body_lines.iter().any(|l| {
         let t = l.trim();
-        t.contains("mem::take(")
-            || t.contains("mem::replace(")
-            || t.starts_with("defer ")
-            || t.starts_with("finally:")
+        t.starts_with("defer ") || t.starts_with("finally:")
     });
 
     // Find first fallible I/O line in function
@@ -3224,7 +2637,16 @@ fn detect_post_fallible_state_commit(
         if !STAGING_HINTS.iter().any(|h| fl.contains(h)) {
             continue;
         }
-        if i < f_idx || has_rollback {
+        let stem = fl.trim_end_matches("_len").trim_end_matches("_count");
+        // S-13a: Scope `mem::take`/`mem::replace` rollback strictly to THIS staging field (before `f_idx`).
+        let taken_this_field = body_lines[..f_idx].iter().any(|l| {
+            let lt = l.trim();
+            !is_comment_line(lt, lang)
+                && (lt.contains("mem::take(") || lt.contains("mem::replace("))
+                && (lt.contains(&format!(".{field}"))
+                    || (!stem.is_empty() && lt.to_ascii_lowercase().contains(&format!(".{stem}"))))
+        });
+        if i < f_idx || has_scoped_defer || taken_this_field {
             return Some((
                 i,
                 field,
@@ -3249,6 +2671,16 @@ pub fn analyze_repo(repo_dir: &Path) -> RepoProofReport {
     let mut files = Vec::new();
     slicer::collect_all_sources_pub(repo_dir, &mut files);
     analyze_files(&files)
+}
+
+/// Analyze a repository directory, or one source file by itself. Nothing is known about callers in
+/// other files, so a single file is never discharged by the calls it contains.
+pub fn analyze_path(path: &Path) -> Result<RepoProofReport, String> {
+    if !path.is_file() {
+        return Ok(analyze_repo(path));
+    }
+    let file = slicer::read_source_file(path)?;
+    Ok(analyze(std::slice::from_ref(&file), Coverage::SingleFile))
 }
 
 /// Build a compact prompt-injection summary of formal proofs & discharges for a specific file,
@@ -3914,12 +3346,6 @@ mod tests {
 
     #[test]
     fn neon_review_regressions_all_twelve_proof_engine_fixes() {
-        // 1. UTF-8 multibyte contains_word must never panic and must respect Unicode word boundaries
-        assert!(!contains_word("xα", "α"));
-        assert!(!contains_word("αx", "x"));
-        assert!(contains_word("a + α + b", "α"));
-        assert!(contains_word("한글_x + y", "y"));
-
         // 2. Per-branch anchored regex alternations (`^foo$|^bar$`, `^foo|^bar`, `foo$|bar$`) are valid,
         // while escaped backslash before `$` (`foo|bar\\$`) IS an ungrouped end anchor!
         assert!(!has_unparenthesized_anchored_alternation("^foo$|^bar$"));
@@ -4212,19 +3638,7 @@ mod tests {
         );
         assert_eq!(rep_py1.certificates[0].symbol, "check_path");
 
-        // 4. P1: Go `<-chan` / `chan<-` and TS/Rust `=>`/`->` must NOT break param splitting
-        let go_chan = parse_params_between_parens(
-            "func Handle(done <-chan struct{}, m map[string]int, out chan<- string)",
-            "go",
-        );
-        assert_eq!(go_chan.len(), 3, "Go channel params: {go_chan:?}");
-        assert_eq!(go_chan[1], ("m".into(), "map[string]int".into()));
-        let ts_cb = parse_params_between_parens(
-            "export function f(opts: { cb: () => void, path: string }, base: string)",
-            "typescript",
-        );
-        assert_eq!(ts_cb.len(), 2, "TS arrow inside object param: {ts_cb:?}");
-        assert_eq!(ts_cb[1].0, "base");
+        // 4. P1: Parameters are read by symbolic alone; see its test of channels and callbacks.
 
         // 5. P2: Regex leading inline flag `(?i)` works for both safe and unsafe alternations
         assert!(!has_unparenthesized_anchored_alternation("(?i)^foo$|^bar$"));
@@ -4391,5 +3805,76 @@ mod tests {
             ],
         }];
         assert_eq!(analyze_files(&rs_tail).proven_count, 1);
+    }
+
+    #[test]
+    fn pass10_prove_accepts_one_source_file() {
+        let root = crate::execution::Scratch::new().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = root.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let proven = |path: &Path| {
+            let report = analyze_path(path).unwrap();
+            assert_eq!(report.files_analyzed, 1, "{}", path.display());
+            report.proven_count
+        };
+        let rust = write("a.rs", "pub fn f(x: u32, d: u32) -> u32 { x / d }\n");
+        assert_eq!(proven(&rust), 1);
+        for (name, text) in [
+            ("b.py", "def f(xs):\n    return sum(xs) / len(xs)\n"),
+            ("c.go", "package p\nfunc F(x, d int) int { return x / d }\n"),
+            (
+                "d.ts",
+                "export function f(k: string) { const m: Record<string, number> = {}; return m[k]; }\n",
+            ),
+            (
+                "e.js",
+                "export function f(k) { const m = { a: 1 }; return m[k]; }\n",
+            ),
+        ] {
+            let path = write(name, text);
+            proven(&path);
+        }
+        // Inline tests are left out, as in the repository walk.
+        let tested = write(
+            "t.rs",
+            "pub fn ok() {}\n#[cfg(test)]\nmod tests {\n pub fn f(x: u32, d: u32) -> u32 { x / d }\n}\n",
+        );
+        assert_eq!(proven(&tested), 0);
+
+        // Another file may call a private function, so its visible callers prove nothing.
+        let private = write(
+            "p.rs",
+            "fn h(x: u32, d: u32) -> u32 { x / d }\npub fn f(x: u32) -> u32 { if x == 0 { return 0; } h(x, 2) }\n",
+        );
+        assert_eq!(analyze_path(&private).unwrap().discharged_count, 0);
+
+        // A directory is walked as before.
+        assert_eq!(analyze_path(root.path()).unwrap().files_analyzed, 7);
+        assert_eq!(analyze_repo(root.path()).files_analyzed, 7);
+        let notes = write("notes.txt", "x");
+        assert!(analyze_path(&notes).is_err());
+    }
+
+    #[test]
+    fn pass10_nearby_text_does_not_outrank_the_replay() {
+        let source = |text: &str| SourceFile {
+            rel_path: "m.rs".into(),
+            lang: "rust",
+            lines: text.lines().map(str::to_string).collect(),
+        };
+        // The caller tests `x`, and passes zero as the divisor.
+        let report = analyze_files(&[source(
+            "fn h(x: u32, d: u32) -> u32 {\n    x / d\n}\npub fn f(x: u32) -> u32 {\n    if x == 0 { return 0; }\n    h(x, 0)\n}\n",
+        )]);
+        assert_eq!(report.discharged_count, 0, "{report:?}");
+        assert_eq!(report.proven_count, 1, "{report:?}");
+        // The guard is there, but the divisor is another value.
+        let report = analyze_files(&[source(
+            "pub fn f(x: u32, d: u32) -> u32 {\n    if d == 0 { return 0; }\n    x / (d / 2)\n}\n",
+        )]);
+        assert_eq!(report.discharged_count, 0, "{report:?}");
     }
 }

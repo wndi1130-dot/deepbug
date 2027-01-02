@@ -1,7 +1,7 @@
 //! Lift straight-line, same-width unsigned Rust expressions to Nat. For
 //! ordinary subtraction and addition include *separate* no-wrap goals.
 //! Saturating subtraction has Nat semantics, so it needs no such premise.
-use super::lex::{Kind, close_of};
+use super::lex::{self, Kind, close_of};
 use super::module::{Func, Module};
 use crate::slicer::SourceFile;
 
@@ -11,7 +11,6 @@ pub(super) fn max_value(ty: &str) -> Option<u64> {
         "u16" => u16::MAX.into(),
         "u32" => u32::MAX.into(),
         "u64" => u64::MAX,
-        "usize" => usize::MAX as u64,
         _ => return None,
     })
 }
@@ -70,7 +69,7 @@ impl Expression<'_, '_> {
             self.total_primitive = true;
             return Some(match m.text(k + 1) {
                 name @ ("max" | "min") => format!("{name}({l},{r})"),
-                "saturating_sub" => format!("({l}-{r})"),
+                "saturating_sub" => format!("sat_sub({l},{r})"),
                 _ => return None,
             });
         }
@@ -133,6 +132,31 @@ fn goals(m: &Module<'_>, f: &Func<'_>, ensures: Option<&str>) -> Option<Vec<Stri
             (Some(a), None) => (&contract[..a], &contract[a + 2..]),
             (None, None) => ("", contract),
         };
+        // Reject unbound variables in `deepbug-ensures:` premises/post (e.g. `z < 0 -> ...`
+        // where `z` is not a function parameter), which would otherwise be universally quantified
+        // and allow vacuous proofs.
+        let idents_bound = |text: &str, allow_result: bool| -> bool {
+            let mut word = String::new();
+            for c in text.chars().chain([' ']) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    word.push(c);
+                    continue;
+                }
+                if !word.is_empty() && !word.as_bytes()[0].is_ascii_digit() {
+                    let allowed = matches!(word.as_str(), "max" | "min" | "sat_sub")
+                        || (allow_result && word == "result")
+                        || f.params.iter().any(|p| p.name == word);
+                    if !allowed {
+                        return false;
+                    }
+                }
+                word.clear();
+            }
+            true
+        };
+        if !idents_bound(premises, false) || !idents_bound(post, true) {
+            return None;
+        }
         if !premises.is_empty() {
             assumptions.push_str(&format!("{premises} -> "));
         }
@@ -178,12 +202,8 @@ pub(crate) fn contracts(file: &SourceFile) -> Result<Vec<(String, String)>, Stri
     };
     let mut out = Vec::new();
     let mut attached = 0;
-    fn strip_ensures(line: &str) -> Option<&str> {
-        line.trim_start()
-            .strip_prefix("//")
-            .and_then(|s| s.trim_start().strip_prefix("deepbug-ensures:"))
-    }
-    let annotation = |line: &String| strip_ensures(line).is_some();
+    // Only the lexer tells a comment from the same text inside a raw string.
+    let annotations = lex::annotations(file.lang, &src, &["deepbug-ensures:"]);
     for f in &m.funcs {
         // For an n-bit signed input the largest magnitude is 2^(n-1).
         if let [arg] = f.params.as_slice()
@@ -208,11 +228,23 @@ pub(crate) fn contracts(file: &SourceFile) -> Result<Vec<(String, String)>, Stri
                 ),
             ));
         }
-        let ensures = f
-            .line
-            .checked_sub(1)
-            .and_then(|i| file.lines.get(i))
-            .and_then(|s| strip_ensures(s));
+        // S-14b: Allow blank lines, `#[...]` attributes (e.g. `#[inline]`), and `///` doc comments
+        // between `// deepbug-ensures:` and the attached function signature.
+        let ensures = annotations
+            .iter()
+            .find(|(line, ..)| {
+                if *line >= f.line {
+                    return false;
+                }
+                ((*line + 1)..f.line).all(|mid| {
+                    let t = file.lines.get(mid).map_or("", |l| l.trim());
+                    t.is_empty()
+                        || t.starts_with("#[")
+                        || t.starts_with("///")
+                        || t.starts_with("//!")
+                })
+            })
+            .map(|(.., text)| *text);
         let origin = format!("{}:{} {}", file.rel_path, f.line + 1, f.name);
         if ensures.is_some() {
             attached += 1;
@@ -227,7 +259,7 @@ pub(crate) fn contracts(file: &SourceFile) -> Result<Vec<(String, String)>, Stri
             _ => {}
         }
     }
-    if attached != file.lines.iter().filter(|s| annotation(s)).count() {
+    if attached != annotations.len() {
         return Err(format!("{}: unattached deepbug-ensures", file.rel_path));
     }
     Ok(out)
@@ -252,7 +284,10 @@ mod tests {
         assert!(checked.iter().any(|(_, s)| s.contains("x >= 1")));
         let sat = parse("x.saturating_sub(1)").unwrap();
         assert!(!sat.iter().any(|(_, s)| s.contains("x >= 1")));
-        assert!(sat.iter().any(|(_, s)| s == "x <= 255 -> (x-1) <= x"));
+        assert!(
+            sat.iter()
+                .any(|(_, s)| s == "x <= 255 -> sat_sub(x,1) <= x")
+        );
         assert!(parse("unsafe_unknown(x)").is_err());
         assert!(
             parse("x.max(1) - 1")

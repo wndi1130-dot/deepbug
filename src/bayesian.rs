@@ -339,6 +339,12 @@ pub fn calibrate_with_confounder(
     alibi_d4_stripped_flagged: Option<bool>,
 ) -> CalibrationResult {
     let prior_prob = clamp_finite(policy.prior_bug_prob, 0.01, 0.99, 0.25);
+    // W3-S6: Sanitize all EVOI policy thresholds so NaN/Inf never silently bypasses
+    // Alibi-D4 comment ceilings, FormalStatus::Discharged pruning, or entropy escalation.
+    let confirm_threshold = clamp_finite(policy.confirm_prob_threshold, 0.01, 0.999, 0.85);
+    let prune_threshold = clamp_finite(policy.prune_prob_threshold, 0.001, 0.99, 0.15);
+    let escalate_entropy_threshold =
+        clamp_finite(policy.escalate_entropy_threshold, 0.0, 1.0, 0.50);
     let prior_log_odds = logit(prior_prob);
 
     // Interventional Alibi-D4 Attenuation: if stripping comments flips verdict to clean
@@ -463,9 +469,9 @@ pub fn calibrate_with_confounder(
     let comment_capped = formal != FormalStatus::Proven
         && comment_confounder
         && alibi_d4_stripped_flagged.is_none()
-        && posterior_prob >= policy.confirm_prob_threshold;
+        && posterior_prob >= confirm_threshold;
     if comment_capped {
-        let ceiling = clamp_finite(policy.confirm_prob_threshold - 0.06, 0.51, 0.84, 0.79);
+        let ceiling = clamp_finite(confirm_threshold - 0.06, 0.51, 0.84, 0.79);
         posterior_prob = posterior_prob.min(ceiling);
         posterior_log_odds = logit(posterior_prob);
     }
@@ -476,13 +482,13 @@ pub fn calibrate_with_confounder(
         EvoiAction::AutoConfirm
     } else if comment_capped {
         EvoiAction::EscalateFalsifier
-    } else if formal == FormalStatus::Discharged && posterior_prob < policy.confirm_prob_threshold {
+    } else if formal == FormalStatus::Discharged && posterior_prob < confirm_threshold {
         EvoiAction::AutoPruneFp
-    } else if posterior_prob >= policy.confirm_prob_threshold {
+    } else if posterior_prob >= confirm_threshold {
         EvoiAction::AutoConfirm
-    } else if posterior_prob <= policy.prune_prob_threshold {
+    } else if posterior_prob <= prune_threshold {
         EvoiAction::AutoPruneFp
-    } else if epistemic_entropy_bits >= policy.escalate_entropy_threshold {
+    } else if epistemic_entropy_bits >= escalate_entropy_threshold {
         EvoiAction::EscalateFalsifier
     } else if posterior_prob >= 0.50 {
         EvoiAction::AutoConfirm

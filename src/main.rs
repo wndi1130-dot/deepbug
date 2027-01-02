@@ -35,7 +35,7 @@ fn print_usage() {
         "deepbug {} — Autonomous Neuro-Symbolic Open-Weight OSS Bug Hunter\n\
          USAGE:\n\
          \x20 deepbug doctor [<repo_dir>]\n\
-         \x20 deepbug prove <repo_dir> [--json]\n\
+         \x20 deepbug prove <repo_dir|source> [--json]\n\
          \x20 deepbug lean-verify <dir|source|spec.json> [--json] [--emit file.lean] [--timeout-ms N]\n\
          \x20 deepbug solve [repo|source] [--file REL] [--task TEXT] [--candidates K] [--max-rounds N] [--dry-run] [--json]\n\
          \x20     See deepbug solve --help for providers, pinned commands, property cases and the Lean gate.\n\
@@ -114,7 +114,7 @@ fn main() -> ExitCode {
                 print_usage();
                 return ExitCode::from(2);
             }
-            let repo_dir = PathBuf::from(&args[2]);
+            let path = PathBuf::from(&args[2]);
             let mut as_json = false;
             for flag in args.iter().skip(3) {
                 match flag.as_str() {
@@ -125,7 +125,13 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            let rep = proof::analyze_repo(&repo_dir);
+            let rep = match proof::analyze_path(&path) {
+                Ok(rep) => rep,
+                Err(e) => {
+                    eprintln!("prove: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             if as_json {
                 println!("{}", proof::report_to_json(&rep));
             } else {

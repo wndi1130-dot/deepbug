@@ -1,9 +1,11 @@
 //! Functions, parameters, declared types and call sites on top of [`crate::symbolic::lex`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::slicer::SourceFile;
 use crate::symbolic::lex::{Kind, Lang, Tok, close_of, lex};
+use crate::symbolic::replay::collect_names;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
@@ -30,6 +32,8 @@ pub struct Param<'a> {
     pub class: Ty,
     pub optional: bool,
     pub default: Option<(usize, usize)>,
+    /// `*args`, `**kwargs`, `...rest` or Go `xs ...T`: it collects any number of arguments.
+    pub variadic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +51,8 @@ pub struct Func<'a> {
     pub public: bool,
     pub line: usize,
     pub end_line: usize,
+    /// Integers outside this range may wrap in some fixed-width type the function names.
+    pub int_range: (f64, f64),
 }
 
 impl Func<'_> {
@@ -58,6 +64,7 @@ impl Func<'_> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ConstVal {
     Int(f64),
+    Uint(f64),
     Real(f64),
     Opaque,
 }
@@ -65,10 +72,21 @@ pub enum ConstVal {
 impl ConstVal {
     pub fn as_f64(self) -> Option<f64> {
         match self {
-            Self::Int(n) | Self::Real(n) => Some(n),
+            Self::Int(n) | Self::Uint(n) | Self::Real(n) => Some(n),
             Self::Opaque => None,
         }
     }
+}
+
+/// Names of one function body that a replay treats with care. Every replay of the body needs the
+/// same three sets, so they are collected once.
+#[derive(Debug)]
+pub struct Names<'a> {
+    pub single_precision: HashSet<&'a str>,
+    /// Another reference or a closure can change these at any time.
+    pub unstable: HashSet<&'a str>,
+    /// Rust names that can change in place.
+    pub mutable: HashSet<&'a str>,
 }
 
 pub struct Module<'a> {
@@ -81,6 +99,10 @@ pub struct Module<'a> {
     /// Module-level constants and globals (`Int`/`Real` for immutable `const` literals, `Opaque` for
     /// `f32`, non-literal consts, and mutable `static`/`var`/`let` globals so they taint rather than becoming `Free`).
     pub consts: HashMap<&'a str, ConstVal>,
+    /// Functions of the repository by name: whether a call may fail to come back.
+    pub halts: Arc<HashMap<&'a str, bool>>,
+    /// Per function, in the order of `funcs`.
+    pub names: Vec<Arc<Names<'a>>>,
     /// Token positions of every identifier, ascending.
     places: HashMap<&'a str, Vec<usize>>,
 }
@@ -244,6 +266,93 @@ fn strip_wrapper<'t>(ty: &'t str, names: &[&str], open: char, close: char) -> Op
         .find_map(|n| ty.strip_prefix(n)?.strip_prefix(open)?.strip_suffix(close))
 }
 
+/// `Cow<'_, str>`, `Arc<str>`, `Box<str>`: a string behind a smart pointer is sliced like any other.
+/// The lexer has dropped the lifetime.
+fn shared_text(ty: &str) -> bool {
+    let Some((path, rest)) = ty.split_once('<') else {
+        return false;
+    };
+    let pointer = path.rsplit("::").next().unwrap_or(path);
+    let inner = rest.strip_suffix('>').unwrap_or(rest);
+    matches!(pointer, "Cow" | "Arc" | "Rc" | "Box")
+        && matches!(inner.trim_start_matches([',', ' ']), "str" | "String")
+}
+
+/// A value of the declared type can hold an element. `[T; 0]`, the tuple type `[]` and a collection
+/// of `never` cannot, and nothing is known about a type of the program.
+pub fn holds_elements(ty: &str, lang: Lang) -> bool {
+    let mut t = ty.trim();
+    loop {
+        let before = t;
+        t = t.trim_start_matches(['&', ' ']);
+        t = t.strip_prefix("mut ").unwrap_or(t);
+        t = t
+            .strip_prefix("mut")
+            .filter(|r| r.starts_with('['))
+            .unwrap_or(t);
+        t = t.strip_prefix("readonly ").unwrap_or(t);
+        t = strip_wrapper(t, &["Option"], '<', '>').unwrap_or(t);
+        t = strip_wrapper(t, &["Optional", "typing.Optional"], '[', ']').unwrap_or(t);
+        for suffix in ["|None", "|undefined", "|null"] {
+            t = t.strip_suffix(suffix).unwrap_or(t);
+        }
+        if t == before {
+            break;
+        }
+    }
+    let inner = t.find(['<', '[']).map_or("", |at| &t[at + 1..]);
+    let inner = inner.trim_end_matches(['>', ']']);
+    let mut words = inner.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '!')));
+    if words.any(|w| matches!(w, "!" | "Infallible" | "never" | "Never" | "NoReturn")) {
+        return false;
+    }
+    if !matches!(classify(ty, lang).0, Ty::Other)
+        && !matches!(t, "[]" | "never[]")
+        && !t.ends_with("[()]")
+    {
+        return true;
+    }
+    let head = t.split(['<', '[']).next().unwrap_or(t);
+    let head = head
+        .trim_start_matches("impl ")
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(head);
+    let known = |names: &[&str]| names.contains(&head);
+    let fixed = |n: &str| parse_num(n.trim(), lang).is_some_and(|n| n > 0.0);
+    match lang {
+        Lang::Rust => match t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            Some(array) => array.rsplit_once(';').is_none_or(|(_, n)| fixed(n)),
+            None => known(&[
+                "HashSet",
+                "BTreeSet",
+                "BinaryHeap",
+                "LinkedList",
+                "Iterator",
+                "IntoIterator",
+                "ExactSizeIterator",
+                "DoubleEndedIterator",
+            ]),
+        },
+        Lang::Go => match t.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            Some((n, _)) => n.is_empty() || fixed(n),
+            None => known(&["chan"]) || t.starts_with("...") || t.starts_with("chan "),
+        },
+        Lang::Web => t != "[]" && (t.starts_with('[') || known(&["Set", "Iterable", "Generator"])),
+        Lang::Python => {
+            !t.ends_with("[()]")
+                && known(&[
+                    "Iterator",
+                    "Generator",
+                    "deque",
+                    "frozenset",
+                    "FrozenSet",
+                    "ndarray",
+                ])
+        }
+    }
+}
+
 /// Map a declared type to `(class, optional)`.
 pub fn classify(ty: &str, lang: Lang) -> (Ty, bool) {
     let mut t = ty.trim();
@@ -273,7 +382,8 @@ pub fn classify(ty: &str, lang: Lang) -> (Ty, bool) {
                 "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => Ty::Int,
                 "f32" | "f64" => Ty::Float,
                 "bool" => Ty::Bool,
-                "str" | "String" | "impl AsRef<str>" | "impl Into<String>" | "Cow<str>" => Ty::Str,
+                "str" | "String" | "impl AsRef<str>" | "impl Into<String>" => Ty::Str,
+                _ if shared_text(t) => Ty::Str,
                 _ => {
                     let inner = t
                         .strip_prefix('[')
@@ -451,8 +561,16 @@ impl<'a> Builder<'a, '_> {
                 lo += 1;
             }
             let first = self.ident(lo).unwrap_or("");
-            if index == 0 && matches!(first, "self" | "cls") && self.lang != Lang::Go {
+            if index == 0
+                && matches!(first, "self" | "cls")
+                && matches!(self.lang, Lang::Rust | Lang::Python)
+            {
                 has_receiver = true;
+                continue;
+            }
+            // TypeScript's `this: T` declares the receiver type. It is not an argument slot, and
+            // `self` or `cls` are ordinary names there.
+            if index == 0 && first == "this" && self.lang == Lang::Web {
                 continue;
             }
             if self.lang == Lang::Go {
@@ -507,6 +625,7 @@ impl<'a> Builder<'a, '_> {
             let default = equals.map(|e| (e + 1, b));
             let mut param = self.param(first, ty, default);
             param.optional |= self.text(lo + 1) == "?";
+            param.variadic = (a..lo).any(|k| matches!(self.text(k), "*" | "**" | "..."));
             out.push(param);
         }
         (out, has_receiver)
@@ -515,6 +634,7 @@ impl<'a> Builder<'a, '_> {
     fn param(&self, name: &'a str, ty: String, default: Option<(usize, usize)>) -> Param<'a> {
         let (class, optional) = classify(&ty, self.lang);
         Param {
+            variadic: self.lang == Lang::Go && ty.starts_with("..."),
             name,
             ty,
             class,
@@ -797,6 +917,7 @@ impl<'a> Builder<'a, '_> {
                 public,
                 line: self.toks[sig].line,
                 end_line,
+                int_range: int_range(&self.toks[sig..body.1], self.lang),
             });
         }
         // Closures and local functions are only reachable through their parent.
@@ -1019,6 +1140,49 @@ pub fn is_exact_f64_int(raw: &str) -> bool {
     body.parse::<u128>().is_ok_and(|n| n < (1u128 << 53))
 }
 
+/// Narrowest range shared by every fixed-width integer type of at most 32 bits that the code names.
+/// A replayed integer does not carry its width, so a result outside this range may have wrapped.
+/// Element types of slices are skipped: elements are never concrete in a replay.
+fn int_range(toks: &[Tok<'_>], lang: Lang) -> (f64, f64) {
+    let wide = (f64::NEG_INFINITY, f64::INFINITY);
+    let width = |word: &str| -> Option<(f64, f64)> {
+        let unsigned = |max: u32| (f64::NEG_INFINITY, f64::from(max));
+        let signed = |min: i32, max: i32| (f64::from(min), f64::from(max));
+        Some(match (lang, word) {
+            (Lang::Rust, "u8") | (Lang::Go, "uint8" | "byte") => unsigned(u8::MAX.into()),
+            (Lang::Rust, "u16") | (Lang::Go, "uint16") => unsigned(u16::MAX.into()),
+            (Lang::Rust, "u32") | (Lang::Go, "uint32") => unsigned(u32::MAX),
+            (Lang::Rust, "i8") | (Lang::Go, "int8") => signed(i8::MIN.into(), i8::MAX.into()),
+            (Lang::Rust, "i16") | (Lang::Go, "int16") => signed(i16::MIN.into(), i16::MAX.into()),
+            (Lang::Rust, "i32") | (Lang::Go, "int32" | "rune") => signed(i32::MIN, i32::MAX),
+            _ => return None,
+        })
+    };
+    if !matches!(lang, Lang::Rust | Lang::Go) {
+        return wide;
+    }
+    let before = |i: usize, back: usize| i.checked_sub(back).map_or("", |k| toks[k].text);
+    let mut range = wide;
+    for (i, t) in toks.iter().enumerate() {
+        let word = match t.kind {
+            Kind::Ident => t.text,
+            Kind::Num => t
+                .text
+                .find(['u', 'i'])
+                .map_or("", |suffix| &t.text[suffix..]),
+            _ => continue,
+        };
+        let element = match lang {
+            Lang::Rust => before(i, 1) == "[" || (before(i, 1) == "<" && before(i, 2) == "Vec"),
+            _ => before(i, 1) == "]",
+        };
+        if let Some((min, max)) = width(word).filter(|_| !element) {
+            range = (range.0.max(min), range.1.min(max));
+        }
+    }
+    range
+}
+
 /// Scan only module statements. Skip entire balanced groups (including
 /// multiline parameter lists and synthetic Python suites) before looking
 /// for declarations. Parse each declaration from the name forwards so a
@@ -1054,25 +1218,46 @@ fn module_consts<'a>(
         if lang == Lang::Rust && toks.get(lo).is_some_and(|t| t.is("mut")) {
             lo += 1;
         }
-        if !toks.get(lo).is_some_and(Tok::is_ident) {
+        // `const ( A = 1; B; C = iota )`: one specification per line.
+        let block = (lang == Lang::Go && toks.get(lo).is_some_and(|t| t.is("(")))
+            .then(|| close_of(toks, lo))
+            .flatten();
+        if block.is_none() && !toks.get(lo).is_some_and(Tok::is_ident) {
             i += 1;
             continue;
         }
-        let mut end = lo;
-        while end < toks.len() && !toks[end].is(";") {
-            if toks[end].kind == Kind::Layout && toks[end].is("{") {
-                break;
+        let statement_end = |from: usize, limit: usize| {
+            let mut end = from;
+            while end < limit && !toks[end].is(";") {
+                if toks[end].kind == Kind::Layout && toks[end].is("{") {
+                    break;
+                }
+                end = if group(end) {
+                    close_of(toks, end).unwrap_or(limit)
+                } else {
+                    end + 1
+                };
             }
-            end = if group(end) {
-                close_of(toks, end).unwrap_or(toks.len())
-            } else {
-                end + 1
-            };
-        }
-        let slots = if lang == Lang::Web {
-            split_params(toks, lo, end, true)
+            end
+        };
+        let (slots, end) = if let Some(close) = block {
+            let mut specs = Vec::new();
+            let mut from = lo + 1;
+            while from < close - 1 {
+                let stop = statement_end(from, close - 1);
+                specs.push((from, stop));
+                from = stop + 1;
+            }
+            (specs, close)
         } else {
-            vec![(lo, end)]
+            let end = statement_end(lo, toks.len());
+            (
+                match lang {
+                    Lang::Web => split_params(toks, lo, end, true),
+                    _ => vec![(lo, end)],
+                },
+                end,
+            )
         };
         for (start, stop) in slots {
             if start >= stop || !toks[start].is_ident() {
@@ -1087,6 +1272,12 @@ fn module_consts<'a>(
                 };
             }
             if eq >= stop {
+                // A bare name in a constant block repeats the previous expression, which may
+                // depend on `iota`. It is a fixed value, never a free input.
+                if block.is_some() {
+                    let names = toks[start..stop].iter().filter(|t| t.is_ident());
+                    out.extend(names.map(|t| (t.text, ConstVal::Opaque)));
+                }
                 continue;
             }
             if matches!(lang, Lang::Python | Lang::Go) {
@@ -1126,6 +1317,16 @@ fn numeric_const(ty: &[Tok<'_>], raw: &str, lang: Lang) -> ConstVal {
     let decimal = !["0x", "0X", "0b", "0B", "0o", "0O"]
         .iter()
         .any(|s| clean.starts_with(s));
+    let unsigned = match lang {
+        Lang::Rust => {
+            let names = ["usize", "u128", "u64", "u32", "u16", "u8"];
+            ty.iter().any(|t| names.contains(&t.text)) || names.iter().any(|s| clean.ends_with(s))
+        }
+        Lang::Go => ty
+            .iter()
+            .any(|t| t.is("byte") || (t.is_ident() && t.text.starts_with("uint"))),
+        _ => false,
+    };
     if ty.iter().any(|t| t.is("f32") || t.is("float32")) || (decimal && clean.ends_with("f32")) {
         ConstVal::Opaque
     } else if ty.iter().any(|t| t.is("f64") || t.is("float64"))
@@ -1133,7 +1334,11 @@ fn numeric_const(ty: &[Tok<'_>], raw: &str, lang: Lang) -> ConstVal {
     {
         ConstVal::Real(value)
     } else if is_exact_f64_int(raw) {
-        ConstVal::Int(value)
+        if unsigned {
+            ConstVal::Uint(value)
+        } else {
+            ConstVal::Int(value)
+        }
     } else {
         ConstVal::Opaque
     }
@@ -1149,8 +1354,10 @@ impl<'a> Module<'a> {
         for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.is_ident()) {
             places.entry(t.text).or_default().push(i);
         }
-        Some(Self {
+        let mut m = Self {
             places,
+            halts: Arc::default(),
+            names: Vec::new(),
             rel: &file.rel_path,
             tag: file.lang,
             lang,
@@ -1158,7 +1365,10 @@ impl<'a> Module<'a> {
             toks,
             funcs,
             consts,
-        })
+        };
+        let names = m.funcs.iter().map(|f| Arc::new(collect_names(&m, f.body)));
+        m.names = names.collect();
+        Some(m)
     }
 
     /// Text of a structural token; literal bodies never match syntax checks.
@@ -1303,7 +1513,7 @@ const TABLE: [u8; 2] = [1, 2];"#,
                 assert!(m.funcs[0].params[1].optional);
                 assert_eq!(m.funcs[1].owner, Some("Foo"));
                 assert_eq!(m.funcs[2].params[0].class, Ty::FloatSeq);
-                assert_eq!(m.consts.get("MAX"), Some(&ConstVal::Int(80.0)));
+                assert_eq!(m.consts.get("MAX"), Some(&ConstVal::Uint(80.0)));
             },
         );
         with_module(
@@ -1344,6 +1554,70 @@ const TABLE: [u8; 2] = [1, 2];"#,
     fn script_without_exports_is_globally_reachable() {
         with_module("javascript", "function g(x) { return x }\n", |m| {
             assert!(m.funcs[0].public);
+        });
+    }
+
+    #[test]
+    fn pass10_self_is_an_ordinary_web_parameter() {
+        for name in ["self", "cls"] {
+            with_module(
+                "javascript",
+                &format!("function f({name}, k) {{ return {name}[k]; }}"),
+                |m| {
+                    let names: Vec<_> = m.funcs[0].params.iter().map(|p| p.name).collect();
+                    assert_eq!(names, [name, "k"]);
+                    assert!(!m.funcs[0].has_receiver);
+                },
+            );
+        }
+        with_module("typescript", "function f(this: Foo, k: string) {}", |m| {
+            assert_eq!(m.funcs[0].params.len(), 1);
+            assert_eq!(m.funcs[0].params[0].name, "k");
+        });
+        with_module("python", "def f(self, k):\n    return k\n", |m| {
+            assert!(m.funcs[0].has_receiver);
+            assert_eq!(m.funcs[0].params.len(), 1);
+        });
+    }
+
+    #[test]
+    fn pass10_constant_blocks_and_unsigned_constants_keep_their_type() {
+        with_module(
+            "go",
+            "package p\nconst (\n\tA = 1\n\tB uint = 2\n\tC\n\tD = iota\n\tE, F = 3, 4\n\tG float64 = 5\n)\nvar (\n\tV = 6\n)\nfunc f(x int) int {\n\treturn x / A\n}\n",
+            |m| {
+                for (name, want) in [
+                    ("A", ConstVal::Int(1.0)),
+                    ("B", ConstVal::Uint(2.0)),
+                    ("C", ConstVal::Opaque),
+                    ("D", ConstVal::Opaque),
+                    ("E", ConstVal::Opaque),
+                    ("F", ConstVal::Opaque),
+                    ("G", ConstVal::Real(5.0)),
+                    ("V", ConstVal::Opaque),
+                ] {
+                    assert_eq!(m.consts.get(name), Some(&want), "{name}");
+                }
+                assert_eq!(m.funcs.len(), 1);
+            },
+        );
+        for ty in ["usize", "u8", "u16", "u32", "u64", "u128"] {
+            with_module("rust", &format!("const X: {ty} = 3;"), |m| {
+                assert_eq!(m.consts.get("X"), Some(&ConstVal::Uint(3.0)), "{ty}");
+            });
+        }
+        with_module("rust", "const X: i32 = 3;", |m| {
+            assert_eq!(m.consts.get("X"), Some(&ConstVal::Int(3.0)));
+        });
+    }
+
+    #[test]
+    fn pass10_integer_ranges_follow_the_narrowest_named_type() {
+        with_module("rust", "fn f(a: u8, b: i32, c: &[u8]) {}", |m| {
+            assert_eq!(m.funcs[0].int_range, (f64::from(i32::MIN), 255.0));
+        });
+        with_module("rust", "fn f(a: usize, c: &[u8], d: Vec<u8>) {}", |m| {
+            assert!(m.funcs[0].int_range.1.is_infinite());
         });
     }
 }

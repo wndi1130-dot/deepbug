@@ -201,6 +201,13 @@ const NO_COAUTHOR_PATTERNS: &[&str] = &[
     "do not include ai agents as a commit author",
     "do not add co-authored-by: trailers for an ai",
     "llms must not be included as an author or co-author",
+    "do not add co-authored-by",
+    "don't add co-authored-by",
+    "never add co-authored-by",
+    "do not include co-authored-by",
+    "never include co-authored-by",
+    "must not include co-authored-by",
+    "no co-authored-by",
 ];
 
 const ISSUE_FIRST_PATTERNS: &[&str] = &[
@@ -341,7 +348,10 @@ fn extract_relative_md_policy_links(content: &str) -> Vec<String> {
             break;
         };
         let href = after[..end].trim();
-        let target = href.split('#').next().unwrap_or("").trim();
+        // W4-S2: Strip Markdown link titles (`./docs/ai.md "Title"`), `<...>`, `?query`, and `#anchor`.
+        let raw_url = href.split_whitespace().next().unwrap_or("");
+        let raw_url = raw_url.trim_start_matches('<').trim_end_matches('>');
+        let target = raw_url.split(['#', '?']).next().unwrap_or("").trim();
         let lower = target.to_ascii_lowercase();
         if !lower.starts_with("http://")
             && !lower.starts_with("https://")
@@ -650,7 +660,30 @@ fn is_partial_unmaintained_line(lower: &str) -> bool {
                     | "apis"
             )
         });
-        if !prev_is_relative && !has_partial_scope {
+        // W4-S1: Do not exempt whole-repository unmaintained statements solely because of a
+        // relative pronoun (`"This project, which is no longer maintained, ..."`).
+        let antecedent_whole_repo = prev_is_relative
+            && tokens.len() >= 2
+            && matches!(
+                tokens[tokens.len() - 2],
+                "project" | "repository" | "repo" | "crate" | "library" | "package"
+            );
+        let has_whole_repo_subject = tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "project" | "repository" | "repo" | "crate" | "library" | "package"
+            )
+        });
+        let mentions_external_dep = tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "depends" | "dependency" | "replaces" | "fork" | "uses" | "inspired"
+            )
+        });
+        let relative_exempt = prev_is_relative
+            && !antecedent_whole_repo
+            && !(has_whole_repo_subject && !mentions_external_dep);
+        if !relative_exempt && !has_partial_scope {
             return false;
         }
         search_from = match_idx + needle_len;
@@ -747,6 +780,92 @@ fn scan_policy_content(
             }
         }
     }
+
+    // W4-S2: Also scan paragraph-joined text (consecutive non-blank lines joined with ' ')
+    // so 80-column hard-wrapped ban phrases cannot bypass policy-gate.
+    let mut para_lines: Vec<&str> = Vec::new();
+    let mut para_start_line = 0usize;
+    let flush_para = |para_lines: &mut Vec<&str>,
+                      start_line: usize,
+                      flags: &mut PolicyFlags,
+                      matched_rules: &mut Vec<String>| {
+        if para_lines.len() >= 2 {
+            let joined = para_lines.join(" ");
+            let lower = normalize_policy_line(&joined);
+            if !flags.hard_blocked {
+                for pat in HARD_BLOCK_PATTERNS {
+                    if lower.contains(pat) {
+                        if *pat == "only maintainers" && is_dep_bump_only_maintainers_line(&lower) {
+                            continue;
+                        }
+                        if matches!(
+                            *pat,
+                            "is no longer maintained" | "is no longer actively maintained"
+                        ) && is_partial_unmaintained_line(&lower)
+                        {
+                            continue;
+                        }
+                        flags.hard_blocked = true;
+                        matched_rules.push(format!(
+                            "HARD_BLOCK [{display_rel}:{start_line}] {}",
+                            joined.trim()
+                        ));
+                        break;
+                    }
+                }
+            }
+            if !flags.human_desc {
+                for pat in HUMAN_DESC_PATTERNS {
+                    if lower.contains(pat) {
+                        flags.human_desc = true;
+                        matched_rules.push(format!(
+                            "HUMAN_DESC [{display_rel}:{start_line}] {}",
+                            joined.trim()
+                        ));
+                        break;
+                    }
+                }
+            }
+            if !flags.ai_disclosure {
+                for pat in AI_DISCLOSURE_PATTERNS {
+                    if lower.contains(pat) {
+                        flags.ai_disclosure = true;
+                        matched_rules.push(format!(
+                            "AI_DISCLOSE [{display_rel}:{start_line}] {}",
+                            joined.trim()
+                        ));
+                        break;
+                    }
+                }
+            }
+            if !flags.no_llm_coauthor && NO_COAUTHOR_PATTERNS.iter().any(|pat| lower.contains(pat))
+            {
+                flags.no_llm_coauthor = true;
+            }
+            if !flags.requires_issue_first
+                && ISSUE_FIRST_PATTERNS.iter().any(|pat| lower.contains(pat))
+            {
+                flags.requires_issue_first = true;
+            }
+            if !flags.requires_gpg_signing
+                && GPG_SIGNING_PATTERNS.iter().any(|pat| lower.contains(pat))
+            {
+                flags.requires_gpg_signing = true;
+            }
+        }
+        para_lines.clear();
+    };
+    for (idx, line) in content.lines().enumerate() {
+        if line.trim().is_empty() {
+            flush_para(&mut para_lines, para_start_line, flags, matched_rules);
+        } else {
+            if para_lines.is_empty() {
+                para_start_line = idx + 1;
+            }
+            para_lines.push(line.trim());
+        }
+    }
+    flush_para(&mut para_lines, para_start_line, flags, matched_rules);
 }
 
 /// Audits a policy document fetched remotely (e.g. `docs/CONTRIBUTING.md` omitted by a

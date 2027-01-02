@@ -49,7 +49,7 @@
 1. **Windows 1-Line Git Symlink Policy Trap**: `pydantic/pydantic` `CONTRIBUTING.md` is a 1-line stub (`docs/contributing.md`) hiding a Nov 2026 permanent-ban policy against external PRs → **`deepbug policy-gate`** now resolves Windows git symlink stubs automatically.
 2. **Scoped AI Prohibitions**: `clap-rs/clap` `AI_POLICY.md` prohibits autonomous PRs and AI-generated shell completion scripts; `tokio-rs/axum` forbids AI-written PR descriptions; `honojs/hono` restricts PRs to maintainers; `vitest-dev/vitest` auto-closes first-timer AI PRs → all caught deterministically by **`deepbug policy-gate`** before spending compute.
 3. **Daybreak Cyber Classifier (`F-SAFETY`)**: GPT-6.3 Astra blocks open-ended third-party "bug hunt" prompts at turn 1, but executes localized defect-fix specs cleanly → decouple Discovery (`GLM-5.4` + `DeepSeek 1214` + `Vertex`) from Reproduction/Fixing (`Astra` + `Neon XHigh`).
-4. **Shared Host Queue Contention**: When another session saturates `codex-worker.exe` RAM queue, Lead smoothly executes surgical verified fixes directly + gates every PR through **Neon XHigh (`agy-worker.exe review`)**.
+4. **Shared Host Queue Contention**: When another session saturates the external Codex worker queue, Lead smoothly executes surgical verified fixes directly + gates every PR through an **independent Neon XHigh diff reviewer**.
 
 ---
 
@@ -68,7 +68,7 @@ Stage 3: `deepbug falsify-packet` -> Vertex `gemini-3-flash-preview` 6-Gate Adve
    ↓  (1 NO = KILL; only CONFIRMED_BUG survives)
 Stage 4: Execution-Grounded Patch Loop (Fail-first test -> minimal fix via Astra or Lead -> full test + clippy + fmt)
    ↓
-Stage 5: Independent Diff Review Gate (`agy-worker.exe review` Neon XHigh, P0=0 & P1=0) -> Pre-push Dupe Check -> Upstream PR
+Stage 5: Independent Diff Review Gate (Neon XHigh, P0=0 & P1=0) -> Pre-push Dupe Check -> Upstream PR
    ↓
 Stage 6: `deepbug bench` (`telemetry.jsonl` -> Precision@K, FP Taxonomy, Model Overlap, Merge Rate -> Iterate!)
 ```
@@ -120,7 +120,7 @@ Every single class below was observed and defeated live during this 2026-12-29/3
 | Wave 9 Part 1–3 | `GLM-5.4` (`max 16k`) × `DeepSeek` (`high 8k`) + `deepbug` v0.7 | **260 shards** (`ratatui`/`difftastic`/`gitoxide`/`nushell`, ★103.9k) | **260/260 (100.0%!)** | `48.8–60.0s` / `46.1–69.9s` | **90.0–91.4%** / 80.0–86.7% | `ratatui` `constraints!` comma, `gitoxide` `gix-parallel` release div-by-zero, `nushell` 2/2 `[BOTH]` (100% TP: `open.rs` + `explore_config`), `difftastic` `env::vars()` panic |
 | Wave 7 3rd Family | `gpt-6-luna` / `kimi` | 70 shards | `429` / `F-BUDGET` | — | — | Rate-limit/budget exhaustion logged cleanly |
 | Stage 3 Falsifier | Vertex `gemini-3-flash-preview` (6-Gate) | 12 ground-truth cases (6 TP / 6 FP) | 9/9 HTTP 200 | ~2s | — | **100.0% (9/9) accuracy** at **~₩15 ($0.01)/finding** |
-| Stage 4 Independent Review | **Neon XHigh** (`agy-worker.exe review`) | `bug-ops/exarch#1613` (after 5h Astra `persistent` patch) | `findings=3` | `11.9m` | — | **Caught 2 P1 security bypasses** (pending hardlink collision + implied directory symlink) + 1 P2 test bug missed by Astra! |
+| Stage 4 Independent Review | **Neon XHigh** (independent review) | `bug-ops/exarch#1613` (after 5h Astra `persistent` patch) | `findings=3` | `11.9m` | — | **Caught 2 P1 security bypasses** (pending hardlink collision + implied directory symlink) + 1 P2 test bug missed by Astra! |
 
 ---
 
@@ -219,7 +219,7 @@ Real upstream PR feedback is the highest-signal training data for improving our 
 
 ### B. Empirical Independent Reviewer ROI (`Neon XHigh` vs `CodeRabbit`)
 
-Across our 5 newly shipped Wave 18–21 Tier-0 PRs (`qdrant#12453`, `helix#16619`, `deno#37472`, `bat#4391`, `ast-grep#3257`), running mandatory independent **Neon XHigh** (`agy-worker.exe review`) BEFORE PR submission prevented real defects in **3 of 5 PRs (60% catch rate!)**:
+Across our 5 newly shipped Wave 18–21 Tier-0 PRs (`qdrant#12453`, `helix#16619`, `deno#37472`, `bat#4391`, `ast-grep#3257`), running mandatory independent **Neon XHigh** review BEFORE PR submission prevented real defects in **3 of 5 PRs (60% catch rate!)**:
 1. **`helix-editor/helix#16619`** (P2 caught): `Range::point(p)` with `saturating_sub(1)` matched an unrelated pair ending at `p - 1` before the cursor → fixed via `.max(range.from())`.
 2. **`denoland/deno#37472`** (P2 caught): Nested `sub/package.json` with `"main": ".."` needed `legacy_index_resolve` before falling back to `package_path` → fixed + 4th regression test added.
 3. **`ast-grep/ast-grep#3257`** (4 rounds: **3 P1s + 2 P2s caught**): `ComputeEnd(Option<usize>)` truncation on `Ast` `""` match, `SkipBoth` trailing delimiter drop on `foo(b,)`, `SkipGoal`/`SkipBoth` advancing onto ellipsis without returning to `may_match_ellipsis_impl`, mismatched bracket closing fallback (`vec![$A]` on `vec!(1,)`), and exhausted candidate skipping named ellipsis binding validation (`print($$$A, b, $$$A)` on `print(a, b)`). After submission, CodeRabbit caught 1 orthogonal Major case (`ComputeEnd` binding-blind repeated `$X` across empty ellipsis) → fixed in `e1d99da` (`ComputeEnd { end, env: Cow<'t, MetaVarEnv<'t, D>> }`) → **CodeRabbit re-review `COMPLETED SUCCESS` (0 findings)**.

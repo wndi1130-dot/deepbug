@@ -18,6 +18,7 @@ use crate::json;
 const SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
+    "tmp",
     "node_modules",
     "__pycache__",
     ".venv",
@@ -237,20 +238,124 @@ fn is_skipped_file(rel: &Path) -> bool {
         || name == "types.ts"
 }
 
-fn strip_rust_cfg_test(lines: Vec<String>) -> Vec<String> {
-    if lines.iter().take(24).any(|l| l.trim() == "#![cfg(test)]") {
-        return Vec::new();
+/// W4-S3: Lexer-aware `#[cfg(test)]` module excision.
+/// Ignores string literals and comments, and blanks ONLY the brace-matched `mod` span
+/// so production code appearing after a mid-file `#[cfg(test)] mod helper {}` stays intact
+/// with exact 1-based line numbers preserved.
+fn strip_rust_cfg_test(raw: &str) -> Vec<String> {
+    use crate::symbolic::lex::{Lang, close_of, lex};
+
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    if lines.is_empty() {
+        return lines;
     }
-    for (idx, line) in lines.iter().enumerate() {
-        if line.trim() == "#[cfg(test)]" {
-            let end = (idx + 4).min(lines.len());
-            let lookahead = lines[idx..end].join(" ");
-            if lookahead.contains("mod test") || lookahead.contains("mod tests") {
-                return lines[..idx].to_vec();
-            }
+    let toks = lex(raw, Lang::Rust);
+    let is = |idx: usize, text: &str| toks.get(idx).is_some_and(|t| t.is(text));
+
+    // Inner crate/file attribute `#![cfg(test)]` near top of file (real tokens, not strings).
+    for (i, t) in toks.iter().enumerate() {
+        if t.line > 24 {
+            break;
+        }
+        if t.is("#")
+            && is(i + 1, "!")
+            && is(i + 2, "[")
+            && is(i + 3, "cfg")
+            && is(i + 4, "(")
+            && is(i + 5, "test")
+            && is(i + 6, ")")
+            && is(i + 7, "]")
+        {
+            return Vec::new();
         }
     }
+
+    let mut blanked = vec![false; lines.len()];
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].is("#")
+            && is(i + 1, "[")
+            && is(i + 2, "cfg")
+            && is(i + 3, "(")
+            && is(i + 4, "test")
+            && is(i + 5, ")")
+            && is(i + 6, "]")
+        {
+            let attr_start_line = toks[i].line;
+            let mut k = i + 7;
+            // Skip any stacked outer attributes `#[...]` before `mod`.
+            while k + 1 < toks.len() && is(k, "#") && is(k + 1, "[") {
+                if let Some(end_attr) = close_of(&toks, k + 1) {
+                    k = end_attr;
+                } else {
+                    break;
+                }
+            }
+            // Skip optional visibility (`pub` or `pub(...)`).
+            if is(k, "pub") {
+                k += 1;
+                if is(k, "(")
+                    && let Some(end_vis) = close_of(&toks, k)
+                {
+                    k = end_vis;
+                }
+            }
+            if is(k, "mod") && toks.get(k + 1).is_some_and(|t| t.is_ident()) {
+                let end_span = if is(k + 2, "{") {
+                    close_of(&toks, k + 2).map(|close| (toks[close - 1].line, close))
+                } else if is(k + 2, ";") {
+                    Some((toks[k + 2].line, k + 3))
+                } else {
+                    None
+                };
+                if let Some((end_line, next_i)) = end_span {
+                    // `Tok::line` is 0-based (src/symbolic/lex.rs:49); blank `[attr_start_line..=end_line]`.
+                    let lo = attr_start_line.min(lines.len());
+                    let hi = end_line.saturating_add(1).min(lines.len());
+                    for (line, flag) in lines[lo..hi].iter_mut().zip(&mut blanked[lo..hi]) {
+                        line.clear();
+                        *flag = true;
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Trim trailing lines ONLY where a `#[cfg(test)] mod` sat at the end of the file,
+    // preserving exact line numbers for any production code after a mid-file test helper module.
+    while blanked.last().copied().unwrap_or(false) {
+        lines.pop();
+        blanked.pop();
+    }
     lines
+}
+
+/// Production lines of one source file. Inline Rust tests are not part of them.
+fn production_lines(raw: &str, lang: &str) -> Vec<String> {
+    if lang == "rust" {
+        strip_rust_cfg_test(raw)
+    } else {
+        raw.lines().map(str::to_string).collect()
+    }
+}
+
+/// Read one source file that the user named. Unlike the repository walk it skips nothing.
+pub(crate) fn read_source_file(path: &Path) -> Result<SourceFile, String> {
+    let lang = detect_lang(path).ok_or_else(|| {
+        format!(
+            "{}: expected a directory or a .rs, .py, .ts, .js or .go file",
+            path.display()
+        )
+    })?;
+    let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(SourceFile {
+        rel_path: path.to_string_lossy().replace('\\', "/"),
+        lang,
+        lines: production_lines(&raw, lang),
+    })
 }
 
 fn walk_sources(dir: &Path, root: &Path, out: &mut Vec<SourceFile>) {
@@ -285,10 +390,7 @@ fn walk_sources(dir: &Path, root: &Path, out: &mut Vec<SourceFile>) {
         let Ok(raw) = fs::read_to_string(&p) else {
             continue;
         };
-        let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
-        if lang == "rust" {
-            lines = strip_rust_cfg_test(lines);
-        }
+        let lines = production_lines(&raw, lang);
         // Index every non-empty production source file (including short Rust helper modules like `src/fs.rs`)
         // so interprocedural symbol & callsite resolution never misses helper invariants (FP-1).
         let min_lines = 1usize;

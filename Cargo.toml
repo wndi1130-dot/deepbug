@@ -1,8 +1,8 @@
 [package]
 name = "deepbug"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2024"
-description = "Zero-unsafe, zero-dependency neuro-symbolic OSS bug hunter with pure-Rust formal proof certificates (PCBC/RME), finite-state temporal automata, dual-entropy hotspot ranking, and correlated Bayesian EVOI calibration"
+description = "Zero-unsafe, zero-dependency neuro-symbolic OSS bug hunter with closed-world symbolic prover, Lean 4.35 kernel bridge, fail-first synthesis loop, dual-entropy ranking, and correlated Bayesian EVOI"
 repository = "https://github.com/wndi1130-dot/deepbug"
 readme = "README.md"
 keywords = ["bug-hunting", "static-analysis", "sarif", "open-weight", "verification"]
